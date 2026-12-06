@@ -63,6 +63,7 @@ from dwrs import (
     normalize_pos_familiarity_scope,
 )
 from qt_ui.columns import PRIVACY_HIDDEN_ATTR_META, SHORT_LABEL, format_tooltip_html
+from setup_helper import clean_path_text, resolve_app_path
 from qt_ui.theme import THEMES
 
 _SHORT_EXTRA_LABELS = {
@@ -3168,7 +3169,9 @@ class SettingsDialog(QDialog):
             self.le_accent.setText(col.name())
 
     def _browse_facepack(self) -> None:
-        start = self.le_facepack.text().strip() or str(Path.home())
+        raw = clean_path_text(self.le_facepack.text())
+        start_path = resolve_app_path(raw) if raw else Path.home()
+        start = str(start_path) if start_path.is_dir() else str(Path.home())
         chosen = QFileDialog.getExistingDirectory(self, "Select Player Facepack Folder", start)
         if chosen:
             self.le_facepack.setText(chosen)

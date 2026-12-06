@@ -193,8 +193,11 @@ def load_config(path: Path) -> dict[str, Any]:
     base = default_universal_config()
     if not path.is_file():
         return base
-    with open(path, encoding="utf-8") as f:
-        loaded = json.load(f)
+    try:
+        with open(path, encoding="utf-8") as f:
+            loaded = json.load(f)
+    except (OSError, ValueError):
+        return base
     if not isinstance(loaded, dict):
         return base
     for k, v in loaded.items():

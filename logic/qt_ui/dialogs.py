@@ -75,10 +75,13 @@ from setup_helper import (
     DEFAULT_EXPORTS_REL,
     SLIDES_DIR,
     VIEWS_DIR,
+    clean_path_text,
     default_games_dir,
     detect_fm_game_dir,
     has_bepinex_core,
+    has_fmviewexporter_plugin,
     install_uid_view,
+    normalize_fm_game_dir,
     open_folder_in_os,
     probe_setup_status,
     resolve_app_path,
@@ -3210,6 +3213,7 @@ class SetupWizardDialog(QDialog):
         self._read_unlocked: bool = not self._first_run
         self._bep_skip_warn_acknowledged: bool = False
         self._init_persisted: bool = False
+        self._skipped_silent: bool = False
         self._mutated_setup: bool = False
         self._slide_idx = 1
         self._guide_os = str(self.setup.get("os_key") or "windows").lower()
@@ -3367,13 +3371,19 @@ class SetupWizardDialog(QDialog):
         d3.setObjectName("MutedLabel")
         d3.setWordWrap(True)
         l3.addWidget(d3)
+        self.lbl_facepack_stat = QLabel("", c3)
+        self.lbl_facepack_stat.setObjectName("MutedLabel")
+        self.lbl_facepack_stat.setWordWrap(True)
+        l3.addWidget(self.lbl_facepack_stat)
         r3 = QHBoxLayout()
         self.le_facepack = QLineEdit(c3)
         self.le_facepack.setPlaceholderText("Optional — leave blank if unused")
+        self.le_facepack.textEdited.connect(self._schedule_reprobe)
+        self.le_facepack.editingFinished.connect(self._reprobe_live_paths)
         b_fb = QPushButton("Browse…", c3)
         b_fc = QPushButton("Clear", c3)
         b_fb.clicked.connect(lambda: self._browse_into(self.le_facepack, "Select Player Facepack Folder"))
-        b_fc.clicked.connect(lambda: self.le_facepack.clear())
+        b_fc.clicked.connect(self._clear_facepack_dir)
         r3.addWidget(self.le_facepack, 1)
         r3.addWidget(b_fb)
         r3.addWidget(b_fc)
@@ -4012,7 +4022,8 @@ class SetupWizardDialog(QDialog):
             self.lbl_read_gate.setText("⚡ Click 'Write Fast-Scan Config Now' above to update your BepInEx config.")
         elif hasattr(self, "btn_auto_bep"):
             self.btn_auto_bep.setFocus()
-            self.lbl_read_gate.setText("⚡ Click 'Auto-Setup & Install BepInEx For Me' above to install now.")
+            btn_lbl = self.btn_auto_bep.text().replace("&&", "&").lstrip("⚡✓ ").strip()
+            self.lbl_read_gate.setText(f"⚡ Click '{btn_lbl}' above to install now.")
         self.lbl_read_gate.setObjectName("PillWarn")
         self.lbl_read_gate.style().unpolish(self.lbl_read_gate)
         self.lbl_read_gate.style().polish(self.lbl_read_gate)
@@ -4023,6 +4034,7 @@ class SetupWizardDialog(QDialog):
         if not self._first_run or self._init_persisted:
             return
         self._init_persisted = True
+        self._skipped_silent = True
         try:
             res = self.state.save_setup_config({"initialized": True})
             self.setupSaved.emit(res["state"])
@@ -4139,6 +4151,13 @@ class SetupWizardDialog(QDialog):
         fp = st.get("facepack", {})
         if "facepack" not in keep:
             self.le_facepack.setText(fp.get("raw") or "")
+        if hasattr(self, "lbl_facepack_stat"):
+            if not fp.get("enabled"):
+                self.lbl_facepack_stat.setText("Not configured (optional — portraits hidden until a facepack folder is selected).")
+            elif fp.get("exists"):
+                self.lbl_facepack_stat.setText(f"✓ Facepack folder found: {fp.get('resolved', '')}")
+            else:
+                self.lbl_facepack_stat.setText(f"⚠️ Facepack folder not found: {fp.get('resolved', '')}")
 
         # Step 2 UID view status
         uv = st.get("uid_view", {})
@@ -4163,7 +4182,7 @@ class SetupWizardDialog(QDialog):
         cfg_matches = bool(bep.get("cfg_matches_exports"))
         cfg_fast = bool(bep.get("cfg_fast_tweaks"))
         fully_ready = bool(bep.get("fully_ready"))
-        bep_ok = bool(has_core or bep.get("has_bepinex"))
+        bep_ok = has_core
         checks = [
             f"FM27 Folder: {'✓' if bep.get('fm_exists') else '✕'}",
             f"BepInEx Loader: {'✓' if bep_ok else '✕'}",
@@ -4278,8 +4297,14 @@ class SetupWizardDialog(QDialog):
         except Exception:
             pass
 
+    def _clear_facepack_dir(self) -> None:
+        self.le_facepack.clear()
+        self._reprobe_live_paths()
+
     def _browse_into(self, target: QLineEdit, title: str) -> None:
-        start = target.text().strip() or str(Path.home())
+        raw = clean_path_text(target.text())
+        start_path = resolve_app_path(raw) if raw else Path.home()
+        start = str(start_path) if start_path.is_dir() else str(Path.home())
         chosen = QFileDialog.getExistingDirectory(self, title, start)
         if chosen:
             target.setText(chosen)
@@ -4322,10 +4347,10 @@ class SetupWizardDialog(QDialog):
         if hasattr(self, "btn_copy_proton"):
             self.btn_copy_proton.setText("✓ Copied!")
         if hasattr(self, "lbl_linux_cmd_hint"):
-            self.lbl_linux_cmd_hint.setObjectName("PillOk")
+            is_light = self.palette().window().color().lightness() > 140
+            ok_col = "#15803d" if is_light else "#4ade80"
             self.lbl_linux_cmd_hint.setText("✓ Copied to clipboard! Paste into Steam → Football Manager 27 → Properties → General → Launch Options.")
-            self.lbl_linux_cmd_hint.style().unpolish(self.lbl_linux_cmd_hint)
-            self.lbl_linux_cmd_hint.style().polish(self.lbl_linux_cmd_hint)
+            self.lbl_linux_cmd_hint.setStyleSheet(f"color: {ok_col}; font-weight: 700; background: transparent;")
         if hasattr(self, "_copy_reset_timer"):
             self._copy_reset_timer.start()
 
@@ -4333,10 +4358,8 @@ class SetupWizardDialog(QDialog):
         if hasattr(self, "btn_copy_proton"):
             self.btn_copy_proton.setText("Copy Command")
         if hasattr(self, "lbl_linux_cmd_hint"):
-            self.lbl_linux_cmd_hint.setObjectName("MutedLabel")
             self.lbl_linux_cmd_hint.setText("Paste into Steam → Football Manager 27 → Properties → General → Launch Options.")
-            self.lbl_linux_cmd_hint.style().unpolish(self.lbl_linux_cmd_hint)
-            self.lbl_linux_cmd_hint.style().polish(self.lbl_linux_cmd_hint)
+            self.lbl_linux_cmd_hint.setStyleSheet("")
 
     def _set_bep_busy(self, busy: bool, msg: str = "", pct: int = 0) -> None:
         self._bep_installing = bool(busy)
@@ -4371,7 +4394,8 @@ class SetupWizardDialog(QDialog):
                 pass
             self._bep_worker = None
 
-        fm_raw = self.le_fm_game.text().strip() or str(self.setup.get("bepinex", {}).get("detected_fm_game_dir") or "").strip()
+        prev_fm_txt = self.le_fm_game.text().strip()
+        fm_raw = prev_fm_txt or str(self.setup.get("bepinex", {}).get("detected_fm_game_dir") or "").strip()
         if not fm_raw:
             chosen = QFileDialog.getExistingDirectory(
                 self,
@@ -4382,11 +4406,17 @@ class SetupWizardDialog(QDialog):
                 return
             fm_raw = chosen
         self.le_fm_game.setText(fm_raw)
+        if fm_raw != prev_fm_txt:
+            self._reprobe_live_paths()
 
         force_full = False
-        fm_path = resolve_app_path(fm_raw)
+        fm_path = normalize_fm_game_dir(fm_raw) or resolve_app_path(fm_raw)
+        if fm_path != resolve_app_path(fm_raw):
+            fm_raw = str(fm_path)
+            self.le_fm_game.setText(fm_raw)
+            self._reprobe_live_paths()
         existing_core = has_bepinex_core(fm_path)
-        existing_plugin = (fm_path / "BepInEx" / "plugins" / "FMViewExporter" / "FMViewExporter.dll").is_file()
+        existing_plugin = has_fmviewexporter_plugin(fm_path)
         if existing_core and existing_plugin:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
@@ -4469,12 +4499,20 @@ class SetupWizardDialog(QDialog):
         self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
         self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
         self.lbl_bep_progress.show()
-        if self._first_run and not self._step2_done:
-            self._complete_step2()
+        if self._first_run:
+            if not self._step2_done:
+                self._complete_step2()
+            else:
+                self._sync_first_run_gate()
         mode_hdr = (
             f"Existing BepInEx installation preserved — FM View Exporter ({ver}){sha_txt} was placed cleanly into BepInEx/plugins/FMViewExporter/ without modifying your BepInEx core or other mods!"
             if plugin_only
             else f"BepInEx 6 + FM View Exporter ({ver}){sha_txt} has been automatically installed and configured!"
+        )
+        next_step_txt = (
+            "Next step: Launch Football Manager 27, filter players in FM27's Player Database, select the 1-column Unique ID view, and press "
+            if plugin_only
+            else "Next step: Launch Football Manager 27 once (first launch initializes BepInEx in ~1–2 min). Then filter players in FM27's Player Database, select the 1-column Unique ID view, and press "
         )
         QMessageBox.information(
             self,
@@ -4484,8 +4522,7 @@ class SetupWizardDialog(QDialog):
             f"• Exporter config: {info.get('cfg_path', '')}\n"
             f"• Fast-scan tweaks applied: RowsPerStep = 400 (2× speed), Formats = CsvOnly, ScanColumns = false, FramesPerStep = 1, Export = {self.le_hotkey.text().strip() or 'F8'}"
             f"{view_line}\n\n"
-            f"Next step: Launch Football Manager 27 once (first launch initializes BepInEx in ~1–2 min). "
-            f"Then filter players in FM27's Player Database, select the 1-column Unique ID view, and press {self.le_hotkey.text().strip() or 'F8'}."
+            f"{next_step_txt}{self.le_hotkey.text().strip() or 'F8'}."
             f"{linux_line}",
         )
 
@@ -4509,8 +4546,12 @@ class SetupWizardDialog(QDialog):
             })
             self._mutated_setup = True
             self._sync_from_setup(res["setup"], preserve_keys={"games", "facepack"})
-            if self._first_run and not self._step2_done and bool(self.setup.get("bepinex", {}).get("fully_ready")):
-                self._complete_step2()
+            self._reprobe_live_paths()
+            if self._first_run:
+                if not self._step2_done and bool(self.setup.get("bepinex", {}).get("fully_ready")):
+                    self._complete_step2()
+                else:
+                    self._sync_first_run_gate()
             QMessageBox.information(
                 self,
                 "BepInEx Fast-Scan Config Written",
@@ -4522,11 +4563,11 @@ class SetupWizardDialog(QDialog):
             QMessageBox.warning(self, "Write Config Failed", str(exc))
 
     def _open_fm_folder(self) -> None:
-        raw = self.le_fm_game.text().strip()
+        raw = clean_path_text(self.le_fm_game.text())
         if not raw:
             QMessageBox.information(self, "FM27 Folder", "Select or auto-detect your FM27 folder first.")
             return
-        p = Path(raw).expanduser()
+        p = normalize_fm_game_dir(raw) or resolve_app_path(raw)
         if p.is_dir():
             open_folder_in_os(p)
         else:
@@ -4539,6 +4580,7 @@ class SetupWizardDialog(QDialog):
         if not self._confirm_bepinex_skip_if_needed():
             return
         try:
+            self._skipped_silent = False
             res = self.state.save_setup_config({
                 "games_dir": self.le_games.text().strip(),
                 "exports_dir": self.le_exports.text().strip(),

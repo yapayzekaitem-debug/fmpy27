@@ -26,6 +26,7 @@ UID_VIEW_FILENAME = "FOREXPORTPLAYERDATABASEUIDONLY.fmf"
 UID_VIEW_SRC = VIEWS_DIR / UID_VIEW_FILENAME if (VIEWS_DIR / UID_VIEW_FILENAME).is_file() else (GUIDE_DIR / UID_VIEW_FILENAME)
 BEPINEX_CFG_REL = Path("BepInEx") / "config" / "de.electrohugin.fmviewexporter.cfg"
 BEPINEX_PLUGIN_REL = Path("BepInEx") / "plugins" / "FMViewExporter" / "FMViewExporter.dll"
+BEPINEX_PLUGIN_FLAT_REL = Path("BepInEx") / "plugins" / "FMViewExporter.dll"
 FM_VIEW_EXPORTER_REPO = "ElectroHugin/FM-View-Exporter"
 FM_VIEW_EXPORTER_RELEASES_API = f"https://api.github.com/repos/{FM_VIEW_EXPORTER_REPO}/releases/latest"
 FM_VIEW_EXPORTER_RELEASES_URL = f"https://github.com/{FM_VIEW_EXPORTER_REPO}/releases"
@@ -86,9 +87,20 @@ class FacepackResolver:
             with os.scandir(root) as it:
                 for entry in it:
                     if entry.is_dir(follow_symlinks=False):
-                        sub_xml = Path(entry.path) / "config.xml"
+                        sub_dir = Path(entry.path)
+                        sub_xml = sub_dir / "config.xml"
                         if sub_xml.is_file():
                             xml_targets.append((sub_xml, entry.name))
+                        if entry.name.lower() == "faces":
+                            try:
+                                with os.scandir(sub_dir) as sub_it:
+                                    for sub_entry in sub_it:
+                                        if sub_entry.is_dir(follow_symlinks=False):
+                                            deep_xml = Path(sub_entry.path) / "config.xml"
+                                            if deep_xml.is_file():
+                                                xml_targets.append((deep_xml, f"{entry.name}/{sub_entry.name}"))
+                            except OSError:
+                                pass
 
             for xml_path, prefix in xml_targets:
                 try:
@@ -174,12 +186,31 @@ def os_label(os_key: str) -> str:
     return {"windows": "Windows", "macos": "macOS", "linux": "Linux"}.get(os_key, "Linux")
 
 
+def clean_path_text(raw: str | Path | None) -> str:
+    """Trim whitespace and matching surrounding quotes (e.g. Windows Explorer 'Copy as path')."""
+    text = str(raw or "").strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    return text
+
+
 def resolve_app_path(raw: str | Path | None, default_rel: str = "") -> Path:
-    text = str(raw or "").strip() or default_rel
+    text = clean_path_text(raw) or default_rel
     p = Path(text).expanduser()
     if not p.is_absolute():
         p = APP_ROOT / p
     return p.resolve()
+
+
+def normalize_fm_game_dir(raw: str | Path | None) -> Path | None:
+    """Resolve an FM27 game folder path, cleanly mapping pasted fm.exe / GameAssembly.dll paths to their folder."""
+    text = clean_path_text(raw)
+    if not text:
+        return None
+    p = resolve_app_path(text)
+    if p.is_file() and p.name.lower() in ("fm.exe", "gameassembly.dll", "winhttp.dll"):
+        return p.parent
+    return p
 
 
 def resolve_exports_dir(cfg: dict[str, Any]) -> Path:
@@ -197,13 +228,60 @@ def is_inside_app(path: Path) -> bool:
         return False
 
 
+def _windows_reg_str(hive_name: str, subkey: str, value_name: str) -> str:
+    if not sys.platform.startswith("win"):
+        return ""
+    try:
+        import winreg
+        hive = getattr(winreg, hive_name, None)
+        if hive is None:
+            return ""
+        with winreg.OpenKey(hive, subkey) as key:
+            val, _ = winreg.QueryValueEx(key, value_name)
+            return os.path.expandvars(str(val or "")).strip()
+    except OSError:
+        return ""
+
+
+def _epic_fm27_install_dirs() -> list[Path]:
+    out: list[Path] = []
+    prog_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+    manifest = Path(prog_data) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
+    if not manifest.is_file():
+        return out
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8", errors="ignore"))
+        for entry in (data.get("InstallationList") or []):
+            if not isinstance(entry, dict):
+                continue
+            loc = str(entry.get("InstallLocation") or "").strip()
+            app_name = str(entry.get("AppName") or "").strip().lower()
+            if not loc:
+                continue
+            low = loc.lower()
+            if ("football manager 27" in low or "footballmanager27" in low or "footballmanager27" in app_name or "fm27" in app_name):
+                out.append(Path(loc))
+    except Exception:
+        pass
+    return out
+
+
 def _steam_library_roots(os_key: str) -> list[Path]:
     home = Path.home()
     roots: list[Path] = []
     if os_key == "windows":
+        candidates: list[Path] = []
+        for hive_name, subkey, val_name in (
+            ("HKEY_CURRENT_USER", r"Software\Valve\Steam", "SteamPath"),
+            ("HKEY_LOCAL_MACHINE", r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            ("HKEY_LOCAL_MACHINE", r"SOFTWARE\Valve\Steam", "InstallPath"),
+        ):
+            reg_steam = _windows_reg_str(hive_name, subkey, val_name)
+            if reg_steam:
+                candidates.append(Path(reg_steam))
         pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
         pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
-        candidates = [Path(pf86) / "Steam", Path(pf) / "Steam"]
+        candidates.extend([Path(pf86) / "Steam", Path(pf) / "Steam"])
     elif os_key == "macos":
         candidates = [home / "Library" / "Application Support" / "Steam"]
     else:
@@ -211,6 +289,7 @@ def _steam_library_roots(os_key: str) -> list[Path]:
             home / ".local" / "share" / "Steam",
             home / ".steam" / "steam",
             home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+            home / "snap" / "steam" / "common" / ".local" / "share" / "Steam",
         ]
 
     seen: set[str] = set()
@@ -242,6 +321,13 @@ def candidate_games_dirs(os_key: str | None = None) -> list[Path]:
     home = Path.home()
     candidates: list[Path] = []
     if key == "windows":
+        reg_docs = _windows_reg_str(
+            "HKEY_CURRENT_USER",
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            "Personal",
+        )
+        if reg_docs:
+            candidates.append(Path(reg_docs) / "Sports Interactive" / "Football Manager 27" / "games")
         candidates.append(home / "Documents" / "Sports Interactive" / "Football Manager 27" / "games")
         onedrive = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer")
         if onedrive:
@@ -295,6 +381,7 @@ def detect_fm_game_dir(os_key: str | None = None) -> Path | None:
     for lib in _steam_library_roots(key):
         candidates.append(lib / "steamapps" / "common" / "Football Manager 27")
     if key == "windows":
+        candidates.extend(_epic_fm27_install_dirs())
         candidates.extend([
             Path(r"C:\Program Files\Epic Games\FootballManager27"),
             Path(r"C:\Program Files\Epic Games\Football Manager 27"),
@@ -369,6 +456,8 @@ def _read_cfg_key(cfg_text: str, section: str, key: str) -> str | None:
 
 
 def write_bepinex_cfg(fm_game_dir: Path, exports_dir: Path, hotkey: str = "F8", os_key: str | None = None) -> Path:
+    if fm_game_dir and fm_game_dir.is_file() and fm_game_dir.name.lower() in ("fm.exe", "gameassembly.dll", "winhttp.dll"):
+        fm_game_dir = fm_game_dir.parent
     if not fm_game_dir.is_dir():
         raise FileNotFoundError(f"FM27 game folder not found: {fm_game_dir}")
     if fm_game_dir.suffix.lower() == ".app":
@@ -384,46 +473,98 @@ def write_bepinex_cfg(fm_game_dir: Path, exports_dir: Path, hotkey: str = "F8", 
         )
     exports_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = fm_game_dir / BEPINEX_CFG_REL
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    except PermissionError as exc:
+        raise PermissionError(
+            f"No write permission in:\n{fm_game_dir}\n\n"
+            "Close Football Manager 27 if it is running, or run FMPY27 as Administrator to write the BepInEx config."
+        ) from exc
     out_folder = format_bepinex_output_folder(exports_dir, os_key)
     clean_hotkey = (hotkey or "F8").strip() or "F8"
 
+    def _save_cfg(content: str) -> None:
+        try:
+            cfg_path.write_text(content, encoding="utf-8")
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Cannot write BepInEx config:\n{cfg_path}\n\n"
+                "Close Football Manager 27 if it is running, or run FMPY27 as Administrator."
+            ) from exc
+
     if cfg_path.is_file():
-        # Preserve existing comments/extra keys while updating the essential export settings cleanly.
+        # Preserve existing comments/extra keys while updating or inserting the essential export settings cleanly.
         updates = {
-            ("export", "csvstyle"): "English",
-            ("export", "outputfolder"): out_folder,
-            ("export", "timestamp"): "true",
-            ("export", "formats"): "CsvOnly",
-            ("export", "scancolumns"): "false",
-            ("export", "framesperstep"): "1",
-            ("export", "rowsperstep"): "400",
-            ("hotkeys", "export"): clean_hotkey,
+            ("export", "csvstyle"): ("Export", "CsvStyle", "English"),
+            ("export", "outputfolder"): ("Export", "OutputFolder", out_folder),
+            ("export", "timestamp"): ("Export", "Timestamp", "true"),
+            ("export", "formats"): ("Export", "Formats", "CsvOnly"),
+            ("export", "scancolumns"): ("Export", "ScanColumns", "false"),
+            ("export", "framesperstep"): ("Export", "FramesPerStep", "1"),
+            ("export", "rowsperstep"): ("Export", "RowsPerStep", "400"),
+            ("hotkeys", "export"): ("Hotkeys", "Export", clean_hotkey),
         }
         lines = cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines()
         seen: set[tuple[str, str]] = set()
+        seen_sections: set[str] = set()
         cur_sec = ""
         new_lines: list[str] = []
+
+        def _flush_missing_for_section(sec_low: str) -> None:
+            if not sec_low:
+                return
+            missing_items = [
+                (canon_key, val)
+                for (s_low, k_low), (_s_name, canon_key, val) in updates.items()
+                if s_low == sec_low and (s_low, k_low) not in seen
+            ]
+            if not missing_items:
+                return
+            trailing_blanks: list[str] = []
+            while new_lines and not new_lines[-1].strip():
+                trailing_blanks.append(new_lines.pop())
+            for canon_key, val in missing_items:
+                new_lines.append(f"{canon_key} = {val}")
+                seen.add((sec_low, canon_key.lower()))
+            new_lines.extend(reversed(trailing_blanks))
+
         for line in lines:
             s = line.strip()
             if s.startswith("[") and s.endswith("]"):
+                _flush_missing_for_section(cur_sec)
                 cur_sec = s[1:-1].strip().lower()
+                seen_sections.add(cur_sec)
                 new_lines.append(line)
                 continue
             if not s.startswith("#") and not s.startswith(";") and "=" in s:
                 k = s.split("=", 1)[0].strip()
                 pair = (cur_sec, k.lower())
                 if pair in updates:
-                    new_lines.append(f"{k} = {updates[pair]}")
+                    new_lines.append(f"{k} = {updates[pair][2]}")
                     seen.add(pair)
                     continue
             new_lines.append(line)
-        if len(seen) < len(updates):
-            cfg_path.write_text(render_bepinex_cfg(out_folder, clean_hotkey), encoding="utf-8")
-        else:
-            cfg_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        _flush_missing_for_section(cur_sec)
+
+        for sec_low, sec_title in (("export", "Export"), ("hotkeys", "Hotkeys")):
+            if sec_low in seen_sections:
+                continue
+            rem = [
+                (canon_key, val)
+                for (s_low, k_low), (_s_name, canon_key, val) in updates.items()
+                if s_low == sec_low and (s_low, k_low) not in seen
+            ]
+            if rem:
+                if new_lines and new_lines[-1].strip():
+                    new_lines.append("")
+                new_lines.append(f"[{sec_title}]")
+                for canon_key, val in rem:
+                    new_lines.append(f"{canon_key} = {val}")
+                    seen.add((sec_low, canon_key.lower()))
+
+        _save_cfg("\n".join(new_lines) + "\n")
     else:
-        cfg_path.write_text(render_bepinex_cfg(out_folder, clean_hotkey), encoding="utf-8")
+        _save_cfg(render_bepinex_cfg(out_folder, clean_hotkey))
     return cfg_path
 
 
@@ -462,6 +603,10 @@ def has_bepinex_core(fm_dir: Path) -> bool:
     if (fm_dir / "winhttp.dll").is_file():
         return (fm_dir / "doorstop_config.ini").is_file() and (fm_dir / "dotnet").is_dir()
     return (fm_dir / "libdoorstop.dylib").is_file() or (fm_dir / "run_bepinex.sh").is_file()
+
+
+def has_fmviewexporter_plugin(fm_dir: Path) -> bool:
+    return (fm_dir / BEPINEX_PLUGIN_REL).is_file() or (fm_dir / BEPINEX_PLUGIN_FLAT_REL).is_file()
 
 
 _fm_dir_has_bepinex_core = has_bepinex_core
@@ -664,6 +809,9 @@ def auto_install_bepinex(
         if on_progress is not None:
             on_progress(msg, pct)
 
+    if fm_game_dir and fm_game_dir.is_file() and fm_game_dir.name.lower() in ("fm.exe", "gameassembly.dll", "winhttp.dll"):
+        fm_game_dir = fm_game_dir.parent
+
     if not fm_game_dir or not fm_game_dir.is_dir():
         raise FileNotFoundError(
             f"FM27 install folder not found: {fm_game_dir}\n\n"
@@ -707,9 +855,9 @@ def auto_install_bepinex(
 
     # Detect locked DLLs early (FM27 currently running) before downloading.
     lock_targets = (
-        (fm_game_dir / BEPINEX_PLUGIN_REL,)
+        (fm_game_dir / BEPINEX_PLUGIN_REL, fm_game_dir / BEPINEX_PLUGIN_FLAT_REL)
         if use_plugin_only
-        else (fm_game_dir / "winhttp.dll", fm_game_dir / BEPINEX_PLUGIN_REL)
+        else (fm_game_dir / "winhttp.dll", fm_game_dir / BEPINEX_PLUGIN_REL, fm_game_dir / BEPINEX_PLUGIN_FLAT_REL)
     )
     for locked_cand in lock_targets:
         if locked_cand.is_file():
@@ -776,6 +924,14 @@ def auto_install_bepinex(
         on_progress=_emit,
     )
 
+    # Remove any stray manual flat copy at BepInEx/plugins/FMViewExporter.dll so BepInEx never loads duplicate GUIDs.
+    flat_plugin = fm_game_dir / BEPINEX_PLUGIN_FLAT_REL
+    if (fm_game_dir / BEPINEX_PLUGIN_REL).is_file() and flat_plugin.is_file():
+        try:
+            flat_plugin.unlink()
+        except OSError:
+            pass
+
     _emit("Writing BepInEx Exporter config (pointing to logic/exports)…", 94)
     cfg_path = write_bepinex_cfg(fm_game_dir, exports_dir, hotkey=hotkey, os_key=key)
 
@@ -838,12 +994,12 @@ def probe_setup_status(
             export_count = 0
 
     detected_game = detect_fm_game_dir(key)
-    fm_raw = str(cfg.get("fm_game_dir") or "").strip()
-    fm_resolved = resolve_app_path(fm_raw) if fm_raw else detected_game
+    fm_raw = clean_path_text(cfg.get("fm_game_dir"))
+    fm_resolved = normalize_fm_game_dir(fm_raw) if fm_raw else detected_game
     fm_exists = bool(fm_resolved and fm_resolved.is_dir())
     has_fm_exe = bool(fm_exists and fm_resolved and _fm_dir_looks_valid(fm_resolved))
     has_bepinex_core = bool(fm_exists and fm_resolved and _fm_dir_has_bepinex_core(fm_resolved))
-    has_plugin = bool(fm_exists and fm_resolved and (fm_resolved / BEPINEX_PLUGIN_REL).is_file())
+    has_plugin = bool(fm_exists and fm_resolved and has_fmviewexporter_plugin(fm_resolved))
     has_bepinex = bool(has_bepinex_core or has_plugin)
     cfg_path = (fm_resolved / BEPINEX_CFG_REL) if fm_resolved else None
     cfg_exists = bool(cfg_path and cfg_path.is_file())
@@ -956,7 +1112,8 @@ def probe_setup_status(
 def pick_folder(title: str, initial_dir: str = "") -> str:
     """Open a native OS folder selection dialog across Windows, macOS, and Linux."""
     os_key = detect_os_key()
-    init_path = Path(initial_dir).expanduser() if initial_dir else Path.home()
+    cleaned_init = clean_path_text(initial_dir)
+    init_path = resolve_app_path(cleaned_init) if cleaned_init else Path.home()
     init_str = str(init_path) if init_path.is_dir() else str(Path.home())
 
     if os_key == "macos":

@@ -8,7 +8,38 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 
-_UID_HEADERS = ("unique id", "unique_id", "uniqueid", "uid", "id")
+_UID_HEADERS = (
+    "unique id",
+    "unique_id",
+    "uniqueid",
+    "uid",
+    "id",
+    # Localized Football Manager "Unique ID" column headers
+    "eindeutige id",
+    "einmalige id",
+    "özel id",
+    "ozel id",
+    "özel kimlik",
+    "ozel kimlik",
+    "benzersiz kimlik",
+    "benzersiz id",
+    "id unique",
+    "id único",
+    "id unico",
+    "id univoco",
+    "unikalny id",
+    "unikalne id",
+    "unieke id",
+    "уникальный id",
+    "고유 id",
+    "唯一id",
+    "唯一编号",
+    "固有id",
+    "jedinečné id",
+    "jedinecne id",
+    "μοναδικό id",
+    "unikt id",
+)
 
 
 class _TableParser(HTMLParser):
@@ -76,11 +107,44 @@ def _read_text_with_fallback(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def _find_uid_column(headers: list[str]) -> int:
-    normalized = [re.sub(r"\s+", " ", h.strip().lower()) for h in headers]
+def _column_looks_like_uids(data_rows: list[list[str]], col_idx: int) -> bool:
+    """Return True if sampled non-empty cells in col_idx are overwhelmingly positive numeric UIDs."""
+    checked = 0
+    numeric_ok = 0
+    for row in data_rows:
+        if col_idx >= len(row):
+            continue
+        raw = row[col_idx].strip()
+        if not raw:
+            continue
+        checked += 1
+        # Pure integer (optionally with grouping separators/whitespace, never decimals/currency/letters)
+        cleaned = raw.replace(" ", "").replace("\u00a0", "").replace(",", "").replace(".", "")
+        if cleaned.isascii() and cleaned.isdigit() and int(cleaned) > 0:
+            numeric_ok += 1
+        if checked >= 50:
+            break
+    return checked > 0 and (numeric_ok / checked) >= 0.8
+
+
+def _find_uid_column(headers: list[str], data_rows: list[list[str]] | None = None) -> int:
+    normalized = [re.sub(r"\s+", " ", h.lstrip("\ufeff").strip().lower()) for h in headers]
     for candidate in _UID_HEADERS:
         if candidate in normalized:
             return normalized.index(candidate)
+    if data_rows:
+        # Universal 1-column fallback (covers our bundled 1-column UID view in ANY FM27 language!)
+        if len(headers) == 1 and _column_looks_like_uids(data_rows, 0):
+            return 0
+        # Multi-column localized fallback: header mentions id/uid/unique/kimlik and values are pure positive integers
+        for idx, h in enumerate(normalized):
+            if (
+                "uid" in h
+                or "unique" in h
+                or "kimlik" in h
+                or re.search(r"(?:^|\W)id(?:\W|$)", h)
+            ) and _column_looks_like_uids(data_rows, idx):
+                return idx
     raise ValueError(
         f"No UID / Unique ID column found in export headers: {headers!r}. "
         "Include 'UID' or 'Unique ID' in your FM27 table view before pressing F8/F9."
@@ -125,12 +189,12 @@ def parse_export_text(text: str, ext: str, source_label: str = "export") -> Expo
                 break
         if first is None:
             raise ValueError(f"CSV export contains no data rows: {source_label}")
-        headers = [h.strip() for h in first]
+        headers = [h.lstrip("\ufeff").strip() for h in first]
         data_rows = [row for row in reader if any(cell.strip() for cell in row)]
         if not data_rows:
             raise ValueError(f"CSV export contains no data rows: {source_label}")
 
-    uid_idx = _find_uid_column(headers)
+    uid_idx = _find_uid_column(headers, data_rows)
     uids: set[int] = set()
     rows_by_uid: dict[int, dict[str, str]] = {}
     has_extra_cols = len(headers) > 1

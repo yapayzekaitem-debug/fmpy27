@@ -3321,7 +3321,7 @@ class ScoutMainWindow(QMainWindow):
 
     def _open_setup(self, _checked: bool = False, *, first_run: bool = False) -> None:
         dlg = SetupWizardDialog(self.state, self.state.setup_payload(), self, first_run=first_run)
-        dlg.setupSaved.connect(self._on_setup_saved)
+        dlg.setupSaved.connect(lambda st, d=dlg: self._on_setup_saved(st, silent=bool(getattr(d, "_skipped_silent", False))))
         mutated = False
         try:
             dlg.exec()
@@ -3332,12 +3332,21 @@ class ScoutMainWindow(QMainWindow):
             self.status = self.state.status_payload()
             self._sync_header_and_controls()
             self._update_match_status()
+            if self._active_drawer_uid is not None and self.drawer.isVisible():
+                self._open_player_drawer(self._active_drawer_uid)
 
-    def _on_setup_saved(self, new_status: dict[str, Any]) -> None:
+    def _on_setup_saved(self, new_status: dict[str, Any], *, silent: bool = False) -> None:
         self.status = new_status
         self._sync_header_and_controls()
         self._update_match_status()
-        self._show_toast("Setup paths saved — choose a .fm save to load")
+        if self._active_drawer_uid is not None and self.drawer.isVisible():
+            self._open_player_drawer(self._active_drawer_uid)
+        if silent:
+            return
+        if self.status.get("save"):
+            self._show_toast("Setup settings updated")
+        else:
+            self._show_toast("Setup paths saved — choose a .fm save to load")
 
     def _open_updates(self) -> None:
         self.update_banner.dismiss()

@@ -109,8 +109,10 @@ from setup_helper import (
     VIEWS_DIR,
     FacepackResolver,
     auto_install_bepinex,
+    clean_path_text,
     detect_fm_game_dir,
     install_uid_view,
+    normalize_fm_game_dir,
     open_folder_in_os,
     pick_folder,
     probe_setup_status,
@@ -2398,15 +2400,27 @@ class AnalyzerState:
         with self._lock:
             old_exports = resolve_exports_dir(self.config)
             old_facepack = str(self.config.get("facepack_dir") or "").strip()
+            # Validate & create the target exports directory BEFORE mutating config or writing config.json.
+            if "exports_dir" in payload:
+                cand_exports_raw = clean_path_text(payload["exports_dir"]) or DEFAULT_EXPORTS_REL
+            else:
+                cand_exports_raw = clean_path_text(self.config.get("exports_dir")) or DEFAULT_EXPORTS_REL
+            new_exports = resolve_app_path(cand_exports_raw, DEFAULT_EXPORTS_REL)
+            new_exports.mkdir(parents=True, exist_ok=True)
+
             disk = core_analyze.load_config(CONFIG_PATH)
             with self._meta_lock:
                 for key in ("games_dir", "exports_dir", "fm_game_dir", "bepinex_hotkey", "facepack_dir"):
                     if key in payload:
-                        val = str(payload[key] or "").strip()
+                        val = str(payload[key] or "").strip() if key == "bepinex_hotkey" else clean_path_text(payload[key])
                         if key == "exports_dir" and not val:
                             val = DEFAULT_EXPORTS_REL
                         if key == "bepinex_hotkey" and not val:
                             val = "F8"
+                        if key == "fm_game_dir" and val:
+                            norm_fm = normalize_fm_game_dir(val)
+                            if norm_fm is not None and norm_fm != resolve_app_path(val):
+                                val = str(norm_fm)
                         self.config[key] = val
                         disk[key] = val
                 if isinstance(payload.get("ui"), dict):
@@ -2429,8 +2443,6 @@ class AnalyzerState:
             if str(self.config.get("facepack_dir") or "").strip() != old_facepack:
                 self._facepack.clear()
 
-            new_exports = resolve_exports_dir(self.config)
-            new_exports.mkdir(parents=True, exist_ok=True)
             if payload.get("auto_install_view"):
                 try:
                     gdir = resolve_games_dir(self.config)
@@ -2447,12 +2459,14 @@ class AnalyzerState:
 
     def write_bepinex_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            raw_game = str(payload.get("fm_game_dir") or self.config.get("fm_game_dir") or "").strip()
+            raw_game = clean_path_text(payload.get("fm_game_dir") or self.config.get("fm_game_dir"))
             if not raw_game:
                 raise ValueError("Please select your Football Manager 27 game folder first.")
-            raw_exports = str(payload.get("exports_dir") or self.config.get("exports_dir") or DEFAULT_EXPORTS_REL).strip()
+            raw_exports = clean_path_text(payload.get("exports_dir") or self.config.get("exports_dir")) or DEFAULT_EXPORTS_REL
             hotkey = str(payload.get("hotkey") or self.config.get("bepinex_hotkey") or "F8").strip() or "F8"
-            fm_dir = resolve_app_path(raw_game)
+            fm_dir = normalize_fm_game_dir(raw_game) or resolve_app_path(raw_game)
+            if fm_dir != resolve_app_path(raw_game):
+                raw_game = str(fm_dir)
             exp_dir = resolve_app_path(raw_exports, DEFAULT_EXPORTS_REL)
             cfg_path = write_bepinex_cfg(fm_dir, exp_dir, hotkey=hotkey)
 
@@ -2482,21 +2496,23 @@ class AnalyzerState:
     ) -> dict[str, Any]:
         with self._meta_lock:
             cfg_snap = copy.deepcopy(self.config)
-        raw_game = str(payload.get("fm_game_dir") or cfg_snap.get("fm_game_dir") or "").strip()
+        raw_game = clean_path_text(payload.get("fm_game_dir") or cfg_snap.get("fm_game_dir"))
         if not raw_game:
             detected = detect_fm_game_dir()
             if detected is not None:
                 raw_game = str(detected)
         if not raw_game:
             raise ValueError("Please select your Football Manager 27 install folder first (contains fm.exe).")
-        raw_exports = str(payload.get("exports_dir") or cfg_snap.get("exports_dir") or DEFAULT_EXPORTS_REL).strip()
-        raw_games = str(payload.get("games_dir") or cfg_snap.get("games_dir") or "").strip()
+        raw_exports = clean_path_text(payload.get("exports_dir") or cfg_snap.get("exports_dir")) or DEFAULT_EXPORTS_REL
+        raw_games = clean_path_text(payload.get("games_dir") or cfg_snap.get("games_dir"))
         hotkey = str(payload.get("hotkey") or cfg_snap.get("bepinex_hotkey") or "F8").strip() or "F8"
         force_full = bool(payload.get("force_full", False))
         if raw_games:
             cfg_snap["games_dir"] = raw_games
         cfg_snap["exports_dir"] = raw_exports
-        fm_dir = resolve_app_path(raw_game)
+        fm_dir = normalize_fm_game_dir(raw_game) or resolve_app_path(raw_game)
+        if fm_dir != resolve_app_path(raw_game):
+            raw_game = str(fm_dir)
         exp_dir = resolve_app_path(raw_exports, DEFAULT_EXPORTS_REL)
 
         # Perform network download & extraction outside self._lock so UI/queries stay responsive.
