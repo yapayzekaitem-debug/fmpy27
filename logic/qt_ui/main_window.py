@@ -2423,7 +2423,7 @@ class ScoutMainWindow(QMainWindow):
         if hasattr(self, "btn_import_shortlist"):
             self.btn_import_shortlist.setVisible(is_sl)
         if hasattr(self, "btn_export_shortlist"):
-            self.btn_export_shortlist.setVisible(is_sl and len(self._shortlist_uids) > 0)
+            self.btn_export_shortlist.setVisible(is_sl)
         if hasattr(self, "btn_clear_shortlist"):
             self.btn_clear_shortlist.setVisible(is_sl and len(self._shortlist_uids) > 0)
         if hasattr(self, "lbl_row_hint"):
