@@ -1663,8 +1663,17 @@ class CompactPlayerStore:
         if len(fields_arr) < len(uids_arr) * len(RAW_STATS_FIELDS):
             raise ValueError("attach_stats_raw fields_arr shorter than len(uids_arr) * 56")
         with self._handle_lock:
-            if not self._handle or len(uids_arr) == 0:
+            if not self._handle:
                 return 0
+            if len(uids_arr) == 0:
+                # Attach a single non-matching sentinel UID so Rust drops any previously attached season matrix cleanly
+                z_u = array("q", [0])
+                z_f = array("H", [0] * len(RAW_STATS_FIELDS))
+                rc = int(_rlib().fm_cs_attach_stats_raw(
+                    ctypes.c_void_p(self._handle),
+                    _ptr_of(z_u), _ptr_of(z_f), 1, max(1, int(rating_scale)),
+                ))
+                return rc
             rc = int(_rlib().fm_cs_attach_stats_raw(
                 ctypes.c_void_p(self._handle),
                 _ptr_of(uids_arr), _ptr_of(fields_arr), len(uids_arr), max(1, int(rating_scale)),

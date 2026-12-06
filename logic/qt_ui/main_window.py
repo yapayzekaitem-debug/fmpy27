@@ -170,14 +170,15 @@ class _StatsLoadWorker(QThread):
     statsLoaded = Signal(int, dict)
     statsFailed = Signal(int, str)
 
-    def __init__(self, req_id: int, state: Any) -> None:
+    def __init__(self, req_id: int, state: Any, season: str | None = None) -> None:
         super().__init__()
         self.req_id = int(req_id)
         self.state = state
+        self.season = season
 
     def run(self) -> None:
         try:
-            res = self.state.ensure_advanced_stats()
+            res = self.state.ensure_advanced_stats(season=self.season)
             self.statsLoaded.emit(self.req_id, res)
         except Exception as exc:
             self.statsFailed.emit(self.req_id, str(exc))
@@ -816,6 +817,8 @@ class ScoutMainWindow(QMainWindow):
             return
         if self._active_tab == "statistics":
             if self.status.get("save"):
+                if self._stats_worker is not None and self._stats_worker.isRunning():
+                    return
                 if self._adv_stats_dataset and self._adv_stats_dataset.get("ready"):
                     self._stats_buffers_cleared = False
                     self.stats_workspace.set_dataset(self._adv_stats_dataset)
@@ -837,7 +840,12 @@ class ScoutMainWindow(QMainWindow):
             return
         if self._active_tab == "statistics" and hasattr(self, "stats_workspace") and self._stats_buffers_cleared:
             self._stats_buffers_cleared = False
-            if self._adv_stats_dataset is None or not self._adv_stats_dataset.get("ready"):
+            if self._stats_worker is not None and self._stats_worker.isRunning():
+                self.stats_workspace.show_loading(
+                    "Loading FM27 Match Statistics…",
+                    "Finishing the active season statistics request…",
+                )
+            elif self._adv_stats_dataset is None or not self._adv_stats_dataset.get("ready"):
                 self._ensure_stats_loaded_async()
             else:
                 self.stats_workspace.set_dataset(self._adv_stats_dataset)
@@ -1276,6 +1284,7 @@ class ScoutMainWindow(QMainWindow):
         self.stats_workspace.shortlistToggled.connect(self._on_shortlist_toggled)
         self.stats_workspace.copyNameRequested.connect(lambda name: self._copy_player_name(name, 0))
         self.stats_workspace.countChanged.connect(self._on_stats_count_changed)
+        self.stats_workspace.seasonChanged.connect(self._on_stats_season_changed)
 
         self.clubs_workspace = ClubsWorkspace(self.state, self.workspace_stack)
         self.clubs_workspace.openPlayerStatsRequested.connect(self._open_player_stats_modal)
@@ -1884,7 +1893,10 @@ class ScoutMainWindow(QMainWindow):
     def _update_match_status(self) -> None:
         if self._active_tab == "statistics":
             shown, total_n = self.stats_workspace.last_counts() if hasattr(self, "stats_workspace") else (0, 0)
-            self.lbl_match_stat.setText(f"Statistics · {shown:,} players" + (f" (of {total_n:,})" if total_n else ""))
+            s_lbl = str((self._adv_stats_dataset or {}).get("season_label") or "Current Season")
+            self.lbl_match_stat.setText(
+                f"Statistics · {s_lbl} · {shown:,} players" + (f" (of {total_n:,})" if total_n else "")
+            )
             self.btn_top.setEnabled(False)
             return
         if self._active_tab == "clubs":
@@ -2514,7 +2526,7 @@ class ScoutMainWindow(QMainWindow):
 
     def _on_stats_count_changed(self, shown: int, total: int) -> None:
         if self._active_tab == "statistics":
-            self.lbl_match_stat.setText(f"Statistics · {shown:,} players (of {total:,})")
+            self._update_match_status()
 
     def _on_clubs_count_changed(self, shown: int, total: int) -> None:
         if self._active_tab == "clubs":
@@ -2549,6 +2561,12 @@ class ScoutMainWindow(QMainWindow):
                 self.stats_workspace.show_loading(
                     "No Save Loaded",
                     "Pick an FM27 .fm save above to explore season statistics, radars & scatter plots.",
+                )
+            elif self._stats_worker is not None and self._stats_worker.isRunning():
+                # Keep loading banner intact while an in-flight season load/switch finishes
+                self.stats_workspace.show_loading(
+                    "Loading FM27 Match Statistics…",
+                    "Finishing the active season statistics request…",
                 )
             elif self._adv_stats_dataset is not None and self._adv_stats_dataset.get("ready"):
                 self._stats_buffers_cleared = False
@@ -2787,25 +2805,57 @@ class ScoutMainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Shortlist Import Failed", str(exc))
 
-    def _ensure_stats_loaded_async(self, *, pending_modal_uid: int | None = None) -> None:
+    def _on_stats_season_changed(self, season_key: str) -> None:
+        if self._closing or not self.status.get("save"):
+            if hasattr(self, "stats_workspace"):
+                self.stats_workspace._sync_season_combo()
+            return
+        self._ensure_stats_loaded_async(season=str(season_key or "current"))
+
+    def _ensure_stats_loaded_async(
+        self,
+        *,
+        pending_modal_uid: int | None = None,
+        season: str | None = None,
+    ) -> None:
         if pending_modal_uid is not None:
             self._pending_stats_modal_uid = int(pending_modal_uid)
-        if self._stats_worker is not None and self._stats_worker.isRunning() and getattr(self._stats_worker, "req_id", -1) == self._stats_req_id:
+        if (
+            self._stats_worker is not None
+            and self._stats_worker.isRunning()
+            and getattr(self._stats_worker, "req_id", -1) == self._stats_req_id
+            and getattr(self._stats_worker, "season", None) == season
+        ):
             return
         self._stats_req_id += 1
         req_id = self._stats_req_id
         if self._active_tab == "statistics" and pending_modal_uid is None:
-            self.stats_workspace.show_loading(
-                "Loading FM27 Match Statistics…",
-                "Extracting season match records, per-90 rates & percentiles (cached for this save).",
-            )
+            prev_ds = self._adv_stats_dataset or {}
+            if season is not None and season != "current" and not prev_ds.get("history_loaded"):
+                self.stats_workspace.show_loading(
+                    "Loading Archived Season History…",
+                    "Extracting completed past seasons from FM27 save (cached once per save for instant switching).",
+                )
+            elif season is not None:
+                s_lbl = "All Seasons (So Far)" if season == "all" else (
+                    f"Season {season[5:]}" if season.startswith("year:") else "Current Season"
+                )
+                self.stats_workspace.show_loading(
+                    f"Switching to {s_lbl}…",
+                    "Applying cached match statistics matrix & recalculating percentiles.",
+                )
+            else:
+                self.stats_workspace.show_loading(
+                    "Loading FM27 Match Statistics…",
+                    "Extracting season match records, per-90 rates & percentiles (cached for this save).",
+                )
         else:
             self._show_overlay(
                 "stats",
                 "Loading Match Statistics…",
                 "Preparing Statistical Radar, Position Benchmark & Per-90 Breakdown.",
             )
-        w = _StatsLoadWorker(req_id, self.state)
+        w = _StatsLoadWorker(req_id, self.state, season=season)
         w.statsLoaded.connect(self._on_stats_loaded)
         w.statsFailed.connect(self._on_stats_failed)
         w.finished.connect(self._on_worker_thread_finished)
@@ -2827,14 +2877,18 @@ class ScoutMainWindow(QMainWindow):
             self.stats_workspace.set_shortlist_uids(self._shortlist_uids, recompute=False)
             self._stats_buffers_cleared = False
             self.stats_workspace.set_dataset(dataset)
+            self._update_match_status()
         else:
             self.stats_workspace.set_shortlist_uids(self._shortlist_uids, recompute=False)
             self._stats_buffers_cleared = True
-            if puid is None and hasattr(self.state, "release_stats_cache"):
+            if puid is None and (not self._stats_modal_open) and hasattr(self.state, "release_stats_cache"):
                 self.state.release_stats_cache()
+        notice = str(dataset.get("history_notice") or "").strip()
+        if notice and not is_hidden:
+            self._show_toast(notice)
         if puid is not None and not is_hidden:
             self._show_player_stats_modal_now(puid)
-        elif puid is not None and hasattr(self.state, "release_stats_cache"):
+        elif puid is not None and (not self._stats_modal_open) and hasattr(self.state, "release_stats_cache"):
             self.state.release_stats_cache()
         self._schedule_mem_trim()
 
@@ -2843,13 +2897,32 @@ class ScoutMainWindow(QMainWindow):
             return
         self._hide_overlay_if("stats")
         self._pending_stats_modal_uid = None
-        self._stats_buffers_cleared = False
-        self.stats_workspace.show_loading("Statistics Unavailable", msg)
-        self._show_toast(f"Stats load failed: {msg}")
+        is_hidden = self.isMinimized() or not self.isVisible()
+        if self._adv_stats_dataset and self._adv_stats_dataset.get("ready") and self._active_tab == "statistics" and not is_hidden:
+            self._stats_buffers_cleared = False
+            self.stats_workspace.set_dataset(self._adv_stats_dataset)
+            self._update_match_status()
+        elif is_hidden:
+            # Preserve recovery flag so restoring from minimized reloads cleanly
+            self._stats_buffers_cleared = True
+        else:
+            self._stats_buffers_cleared = False
+            self.stats_workspace.show_loading("Statistics Unavailable", msg)
+        if not is_hidden:
+            self._show_toast(f"Stats load failed: {msg}")
 
     def _open_player_stats_modal(self, uid: int) -> None:
         if not self.status.get("save"):
             self._show_toast("Load a save first to view player statistics.")
+            return
+        # Wait for any in-flight season load/switch so modal never opens against a matrix about to be swapped
+        if self._stats_worker is not None and self._stats_worker.isRunning():
+            self._pending_stats_modal_uid = int(uid)
+            self._show_overlay(
+                "stats",
+                "Loading Match Statistics…",
+                "Finishing season statistics update before opening Player Radar.",
+            )
             return
         if not (self._adv_stats_dataset and self._adv_stats_dataset.get("ready")):
             self._ensure_stats_loaded_async(pending_modal_uid=int(uid))
@@ -2868,6 +2941,8 @@ class ScoutMainWindow(QMainWindow):
             currency=self.currency,
             eur_rate=self._eur_rate(),
             privacy=self._privacy(),
+            season_label=str(ds.get("season_label") or "Current Season"),
+            season_key=str(ds.get("season") or "current"),
             parent=self,
         )
         if not dlg._rec1:

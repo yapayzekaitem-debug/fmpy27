@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 import warnings
+import zlib
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from array import array
@@ -1477,6 +1478,15 @@ class AnalyzerState:
         self._adv_stats_cache: dict[str, Any] | None = None
         self._adv_stats_key: str = ""
         self._adv_stats_lock = threading.RLock()
+        self._stats_history_decode_lock = threading.Lock()
+        self._stats_season_gen: int = 0
+        self._stats_active_season: str = "current"
+        self._stats_active_real_count: int | None = None
+        self._stats_history_loaded: bool = False
+        self._stats_history_key: str = ""
+        self._stats_history_supported: bool = True
+        self._stats_available_years: list[dict[str, Any]] = []
+        self._stats_season_bundles_z: dict[str, tuple[bytes, bytes, int, int]] = {}
         self._query_cancel_lock = threading.Lock()
         self._active_query_token: CancelToken | None = None
         self._meta_lock = threading.RLock()
@@ -1920,10 +1930,13 @@ class AnalyzerState:
             if old_store is not None:
                 old_store.close()
             self._slab = None
+            self._player_count = 0
+            self.save_info = None
+            with self._meta_lock:
+                self.save_path = None
+            self._loaded_source_key = None
             self._clear_role_cache()
-            with self._adv_stats_lock:
-                self._adv_stats_cache = None
-                self._adv_stats_key = ""
+            self._clear_stats_season_cache_locked()
             self._facepack.clear()
             if self._parallel is not None:
                 self._parallel.close()
@@ -2018,9 +2031,7 @@ class AnalyzerState:
             self.managed_club_name = ""
             self.managed_club_nation_id = None
             self._clear_role_cache()
-            with self._adv_stats_lock:
-                self._adv_stats_cache = None
-                self._adv_stats_key = ""
+            self._clear_stats_season_cache_locked()
             if self._parallel is not None:
                 self._parallel.release_idle_workers()
             _trim_working_set()
@@ -2173,9 +2184,7 @@ class AnalyzerState:
             self.managed_club_name = club_name
             self.managed_club_nation_id = nation_id
             self._clear_role_cache()
-            with self._adv_stats_lock:
-                self._adv_stats_cache = None
-                self._adv_stats_key = ""
+            self._clear_stats_season_cache_locked()
             _trim_working_set()
 
     def export_database(self, dest_path: Path) -> dict[str, Any]:
@@ -2228,9 +2237,7 @@ class AnalyzerState:
         self._invalidate_db_sig()
         self._slab = None
         self._clear_role_cache()
-        with self._adv_stats_lock:
-            self._adv_stats_cache = None
-            self._adv_stats_key = ""
+        self._clear_stats_season_cache_locked()
         game_date = cached.get("game_date", "")
         parsed_gdate = None
         if game_date not in ("", "None"):
@@ -3417,6 +3424,9 @@ class AnalyzerState:
             hidden.update(("pace", "acc", "sta", "jmp"))
             if priv.get("mask_hide_unscouted_ratings", False):
                 hidden.update(("best_ip_score", "best_oop_score"))
+        # FM27 archived season history omits pressure counts -> hide pressure rates/pct on archived & all-season views
+        if self._stats_active_season != "current":
+            hidden.update(("press_att_p90", "press_comp_p90", "press_pct"))
         return hidden
 
     def _stats_hidden_ids(self) -> set[int]:
@@ -3434,44 +3444,260 @@ class AnalyzerState:
             source_key=skey,
         )
 
-    def ensure_advanced_stats(self) -> dict[str, Any]:
-        """Ensure derived scouting columns exist & return lightweight Rust stats metadata (< 5 ms, 0 Python dicts)."""
+    def _clear_stats_season_cache_locked(self) -> None:
+        with self._adv_stats_lock:
+            self._adv_stats_cache = None
+            self._adv_stats_key = ""
+            self._stats_season_gen += 1
+            self._stats_active_season = "current"
+            self._stats_active_real_count = None
+            self._stats_history_loaded = False
+            self._stats_history_key = ""
+            self._stats_history_supported = True
+            self._stats_available_years = []
+            self._stats_season_bundles_z.clear()
+
+    @staticmethod
+    def _stats_season_label(season_key: str) -> str:
+        sk = str(season_key or "current").strip()
+        if sk == "all":
+            return "All Seasons (So Far)"
+        if sk.startswith("year:"):
+            yr = sk[5:].strip()
+            return f"Season {yr}" if yr else "Past Season"
+        return "Current Season"
+
+    @staticmethod
+    def _attach_stats_bundle_z_locked(
+        store: CompactPlayerStore,
+        bundle_z: tuple[bytes, bytes, int, int] | None,
+    ) -> bool:
+        if bundle_z is None or not bundle_z[0]:
+            # Clear active match stats cleanly
+            return store.attach_stats_raw(array("q"), array("H"), 10) >= 0
+        z_uids, z_fields, rating_scale, _cnt = bundle_z
+        u_arr = array("q")
+        u_arr.frombytes(zlib.decompress(z_uids))
+        f_arr = array("H")
+        f_arr.frombytes(zlib.decompress(z_fields))
+        rc = store.attach_stats_raw(u_arr, f_arr, max(1, int(rating_scale)))
+        del u_arr, f_arr
+        return rc >= 0
+
+    def _extract_season_history_isolated(self, save_path: Path, exp_key: str) -> dict[str, Any]:
+        """Decode archived seasons in a short-lived subprocess when possible so fmsave never bloats GUI RAM."""
+        use_isolated_worker = (
+            isinstance(fmsave, _LazyFmsaveProxy)
+            and fmsave.open is _LazyFmsaveProxy.open
+            and "fmsave" not in sys.modules
+            and save_path.is_file()
+        )
+        if use_isolated_worker:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            env = dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            py_cli = self._cli_python_executable()
+            res = subprocess.run(
+                [
+                    str(py_cli),
+                    str(LOGIC_DIR / "save_importer.py"),
+                    "--season-history-pipe",
+                    str(save_path),
+                    str(exp_key),
+                ],
+                capture_output=True,
+                env=env,
+                creationflags=flags,
+                timeout=120,
+            )
+            if res.returncode == 0 and res.stdout:
+                return _save_importer.unpack_season_history_wire(res.stdout)
+            err_lines = (res.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+            err_msg = err_lines[-1] if err_lines else f"Season history worker exited ({res.returncode})."
+            raise ValueError(err_msg)
+        return _save_importer.extract_season_history_bundles(save_path, exp_key, reader=fmsave)
+
+    @staticmethod
+    def _empty_stats_payload() -> dict[str, Any]:
+        return {
+            "ready": False,
+            "has_match_stats": False,
+            "active_count": 0,
+            "total_with_mins": 0,
+            "stats_mem_bytes": 0,
+            "save_key": "",
+            "managed_uid": None,
+            "season": "current",
+            "season_label": "Current Season",
+            "history_supported": False,
+            "history_loaded": False,
+            "available_years": [],
+            "history_notice": "",
+        }
+
+    def ensure_advanced_stats(self, season: str | None = None) -> dict[str, Any]:
+        """Ensure derived scouting columns exist & attach the requested season stats matrix.
+
+        - 'current' (default): fast Rust SPAN_REGION path, zero historical overhead.
+        - 'all' / 'year:YYYY' / '__load_years__': lazily decodes player_season_history() once per
+          save in an isolated subprocess (0 MB fmsave bloat in GUI RAM) into compact zlib bundles so
+          subsequent season switches take ~5-35 ms.
+        - Generation-guarded so superseded out-of-order workers NEVER overwrite self._store or
+          self._stats_active_season behind a newer request's back.
+        """
+        req_raw = str(season).strip() if season is not None else ""
+        notice = ""
+
+        # Phase 1: Snapshot state under self._lock, bump generation, check if history decode is needed
+        need_history_decode = False
+        save_path_snap: Path | None = None
+        skey_snap = ""
+        loaded_key_snap = ""
+        store_snap: CompactPlayerStore | None = None
+
         with self._lock:
             if self._store is None or self.save_path is None:
-                return {
-                    "ready": False,
-                    "has_match_stats": False,
-                    "active_count": 0,
-                    "total_with_mins": 0,
-                    "stats_mem_bytes": 0,
-                    "save_key": "",
-                    "managed_uid": None,
-                }
+                return self._empty_stats_payload()
+            self._stats_season_gen += 1
+            my_gen = self._stats_season_gen
             skey = self._loaded_source_key or str(self.save_path)
             store = self._store
-            managed_uid = self.managed_club_uid
-            # Upgrade lazy-loaded (.fm with include_stats=False) stores on demand!
+            store_snap = store
+            loaded_key_snap = skey
+            skey_snap = store.meta.get("source_key", skey)
+            is_fm_save = self.save_path.suffix.lower() not in (".db", ".sqlite", ".sqlite3")
+
             if (
                 (store.meta.get("stats_ready") == "0" or store.meta.get("full_stats_ready") == "0")
-                and self.save_path.suffix.lower() not in (".db", ".sqlite", ".sqlite3")
+                and is_fm_save
             ):
                 _save_importer.attach_full_season_stats_to_store(
                     store,
                     self.save_path,
-                    store.meta.get("source_key", skey),
+                    skey_snap,
                     parser_mode=self.effective_save_parser_mode(),
                     reader=fmsave,
                 )
+
+            target_season = req_raw or self._stats_active_season or "current"
+            if target_season != "current":
+                if not is_fm_save:
+                    target_season = "current"
+                    notice = "Past seasons require loading the FM27 .fm save directly."
+                elif not self._stats_history_loaded or self._stats_history_key != skey:
+                    need_history_decode = True
+                    save_path_snap = self.save_path
+
+        # Phase 2: Serialized, lock-free one-time history decode (never holds self._lock, never duplicates decodes)
+        hist_res: dict[str, Any] | None = None
+        if need_history_decode and save_path_snap is not None:
+            with self._stats_history_decode_lock:
+                # Re-check under self._lock in case another thread already decoded or switched saves
+                with self._lock:
+                    cur_skey = (
+                        self._store.meta.get("source_key", self._loaded_source_key or str(self.save_path))
+                        if (self._store is not None and self.save_path is not None)
+                        else ""
+                    )
+                    if self._store is not store_snap or cur_skey != skey_snap:
+                        return self._empty_stats_payload()
+                    already_done = bool(
+                        self._stats_history_loaded and self._stats_history_key == loaded_key_snap
+                    )
+                if not already_done:
+                    hist_res = self._extract_season_history_isolated(save_path_snap, skey_snap)
+
+        # Phase 3 (atomic with Phase 2 write-back under ONE self._lock acquire — zero lock gap!):
+        with self._lock:
+            if self._store is None or self.save_path is None:
+                return self._empty_stats_payload()
+            skey = self._loaded_source_key or str(self.save_path)
+            store = self._store
+            cur_skey = store.meta.get("source_key", skey)
+            if store is not store_snap or cur_skey != skey_snap:
+                # Save changed while this worker ran — do NOT mutate the newly loaded save!
+                return self._empty_stats_payload()
+
+            if hist_res is not None and (not self._stats_history_loaded or self._stats_history_key != skey):
+                self._stats_available_years = list(hist_res.get("years") or [])
+                self._stats_season_bundles_z = (
+                    dict(hist_res.get("bundles_z") or {}) if self._stats_available_years else {}
+                )
+                self._stats_history_supported = bool(hist_res.get("history_supported", True))
+                self._stats_history_loaded = True
+                self._stats_history_key = skey
+
+            managed_uid = self.managed_club_uid
+            is_fm_save = self.save_path.suffix.lower() not in (".db", ".sqlite", ".sqlite3")
+
+            # Only switch active Rust matrix if this request has NOT been superseded by a newer one!
+            if my_gen == self._stats_season_gen:
+                target_season = req_raw or self._stats_active_season or "current"
+                if not is_fm_save:
+                    target_season = "current"
+                elif target_season == "__load_years__":
+                    if self._stats_available_years:
+                        best_yr = max(
+                            self._stats_available_years,
+                            key=lambda y: (int(y.get("player_count") or 0) >= 500, int(y.get("year") or 0)),
+                        )
+                        target_season = str(best_yr.get("key") or "current")
+                    else:
+                        target_season = "current"
+                        notice = "No completed past seasons with match minutes in this save yet."
+                elif target_season != "current":
+                    if not self._stats_available_years:
+                        target_season = "current"
+                        notice = "No completed past seasons with match minutes in this save yet."
+                    elif target_season not in self._stats_season_bundles_z:
+                        target_season = "current"
+
+                if target_season != self._stats_active_season:
+                    attached_ok = False
+                    real_cnt_override: int | None = None
+                    if target_season in self._stats_season_bundles_z:
+                        bz = self._stats_season_bundles_z.get(target_season)
+                        attached_ok = self._attach_stats_bundle_z_locked(store, bz)
+                        real_cnt_override = int(bz[3]) if bz is not None else 0
+                    elif target_season == "current" and is_fm_save:
+                        attached_ok = bool(
+                            _save_importer.attach_full_season_stats_to_store(
+                                store,
+                                self.save_path,
+                                cur_skey,
+                                parser_mode=self.effective_save_parser_mode(),
+                                reader=fmsave,
+                            )
+                        )
+                        real_cnt_override = None
+                    if attached_ok:
+                        self._stats_active_season = target_season
+                        self._stats_active_real_count = real_cnt_override
+                    else:
+                        raise RuntimeError(f"Failed to attach {self._stats_season_label(target_season)} stats matrix.")
+
             self._ensure_stats_derived_locked(store)
-            has_ms, active_cnt, mem_bytes = store.stats_meta()
+            has_ms_raw, active_cnt_raw, mem_bytes = store.stats_meta()
+            if self._stats_active_real_count is not None:
+                active_cnt = int(self._stats_active_real_count)
+                has_ms = bool(active_cnt > 0)
+            else:
+                active_cnt = int(active_cnt_raw)
+                has_ms = bool(has_ms_raw)
             payload = {
                 "ready": True,
-                "has_match_stats": bool(has_ms),
-                "active_count": int(active_cnt),
-                "total_with_mins": int(active_cnt),
+                "has_match_stats": has_ms,
+                "active_count": active_cnt,
+                "total_with_mins": active_cnt,
                 "stats_mem_bytes": int(mem_bytes),
                 "save_key": skey,
                 "managed_uid": managed_uid,
+                "season": self._stats_active_season,
+                "season_label": self._stats_season_label(self._stats_active_season),
+                "history_supported": bool(is_fm_save and self._stats_history_supported),
+                "history_loaded": bool(self._stats_history_loaded and self._stats_history_key == skey),
+                "available_years": list(self._stats_available_years) if self._stats_history_key == skey else [],
+                "history_notice": notice,
             }
             with self._adv_stats_lock:
                 self._adv_stats_cache = payload
@@ -3814,7 +4040,14 @@ class AnalyzerState:
             "columns": ["name", "age", "club", "positions", "ca", "proj_ca", "nation"],
             "use_export": False,
         }, cancel_existing=False)
-        return list(res.get("rows") or [])
+        rows = list(res.get("rows") or [])
+        if self._stats_active_season != "current":
+            # Prevent Current Season base avg_rating from leaking onto 0-minute archived-season fallback rows
+            for r in rows:
+                if isinstance(r, dict):
+                    r["avg_rating"] = None
+                    r["minutes"] = 0
+        return rows
 
     def _ensure_active_save_db(self, *, include_stats: bool = False) -> None:
         if self.save_path is None or not self._loaded_source_key:

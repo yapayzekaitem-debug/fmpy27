@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import sys
 import warnings
+import zlib
 from array import array
 from collections.abc import Iterable, Iterator
 from contextlib import closing
@@ -1040,51 +1041,51 @@ def import_save(
     return info, count, managed_uid, club_name, nation_id, used_parser
 
 
-def _extract_raw_stats_py(save: Any, records: Iterable[Any] | None = None) -> tuple[array, array, int]:
-    """Python fallback: extract 56-field raw u16 season stats matrix for store.attach_stats_raw()."""
+def _safe_source_key_matches(path: Path, expected_source_key: str, reader: Any = core_analyze.fmsave) -> bool:
+    try:
+        return bool(path.is_file() and source_key(path, reader) == expected_source_key)
+    except OSError:
+        return False
+
+
+def _pack_raw_stats_records(by_uid_recs: dict[int, list[Any]]) -> tuple[array, array, int]:
+    """Pack per-UID season stat record lists into the 56-field u16 matrix for store.attach_stats_raw()."""
     from compact_store import RAW_STATS_FIELDS
 
-    by_uid: dict[int, dict[str, list[Any]]] = {}
-    src = save.player_season_stats() if records is None else records
-    for st in src:
-        uid = int(getattr(st, "player_uid", 0) or 0)
-        if uid <= 0:
-            continue
-        kind_val = str(getattr(st.kind, "value", st.kind)).lower()
-        if kind_val in ("overall", "league", "cup", "continental", "calendar_year_overall"):
-            bucket = by_uid.setdefault(uid, {})
-            bucket.setdefault(kind_val, []).append(st)
+    # Paired attempt/completed groups that must scale together if attempt exceeds u16 (preserves exact % & shares)
+    _RATIO_GROUPS: tuple[tuple[int, ...], ...] = (
+        (16, 17, 18),              # shots, shots_on_target, shots_outside_box
+        (23, 24, 25, 26, 27),      # passes_att, passes_comp, prog_pass, key_pass, op_key_pass
+        (28, 29, 30, 31),          # crosses_att/comp, op_crosses_att/comp
+        (32, 33, 34),              # tackles_att/comp, key_tackles
+        (36, 37),                  # pressures_att/comp
+        (41, 42, 43),              # aerials_att, headers_won, key_headers
+    )
 
     uids_arr = array("q")
     fields_arr = array("H")
-    for uid, kinds in by_uid.items():
-        ov = kinds.get("overall") or []
-        chosen = ov if sum(int(getattr(r, "minutes", 0) or 0) for r in ov) > 0 else None
-        if not chosen:
-            chosen = (kinds.get("league") or []) + (kinds.get("cup") or []) + (kinds.get("continental") or [])
-        if not chosen:
-            chosen = kinds.get("calendar_year_overall") or []
-        if not chosen and ov:
-            chosen = ov
+    for uid, chosen in by_uid_recs.items():
         if not chosen:
             continue
         mins_tot = sum(int(getattr(r, "minutes", 0) or 0) for r in chosen)
-        apps_tot = sum(int(getattr(r, "starts", 0) or 0) + int(getattr(r, "substitute_appearances", 0) or 0) for r in chosen)
+        apps_tot = sum(
+            int(getattr(r, "starts", 0) or 0) + int(getattr(r, "substitute_appearances", 0) or 0)
+            for r in chosen
+        )
         if mins_tot <= 0 and apps_tot <= 0:
             continue
         row = [0] * 56
         r_sum_x10 = 0.0
         r_cnt = 0
-        has_npxg = False
         for rec in chosen:
             for fi, fname in enumerate(RAW_STATS_FIELDS):
                 if fname == "_rating_sum":
                     continue
                 val = getattr(rec, fname, None)
+                if val is None and fname == "non_penalty_expected_goals":
+                    val = getattr(rec, "expected_goals", None)
                 if val is None:
                     continue
-                if fname == "non_penalty_expected_goals":
-                    has_npxg = True
                 if fi in (13, 14, 15, 49):
                     try:
                         fv = float(val)
@@ -1111,13 +1112,36 @@ def _extract_raw_stats_py(save: Any, records: Iterable[Any] | None = None) -> tu
             if ar is not None and r_w > 0:
                 try:
                     ar_f = float(ar)
-                    if math.isfinite(ar_f):
+                    # Reject non-positive / out-of-range ratings (e.g. sparse 0.0) so weighted avg_rating isn't poisoned
+                    if math.isfinite(ar_f) and 0.0 < ar_f <= 10.0:
                         r_sum_x10 += ar_f * 10.0 * r_w
                         r_cnt += r_w
                 except (TypeError, ValueError):
                     pass
-        if not has_npxg:
-            row[14] = row[13]
+
+        # If career minutes exceeds u16 (65,535m ~= 728 full games), scale all volume/rate fields together
+        # so every per-90 rate & completion % stays exact rather than inflating by minutes clamping.
+        if row[0] > 65535:
+            scale_m = 65535.0 / float(row[0])
+            for fi in range(56):
+                if fi in (3, 4):
+                    continue
+                row[fi] = int(round(row[fi] * scale_m))
+
+        # Preserve exact completion percentages & passing shares if any denominator exceeds u16
+        for grp in _RATIO_GROUPS:
+            lead = row[grp[0]]
+            if lead > 65535:
+                sc_g = 65535.0 / float(lead)
+                for fi in grp:
+                    row[fi] = int(round(row[fi] * sc_g))
+
+        # Preserve exact avg_rating across long multi-season careers without u16 overflow
+        if r_cnt > 0 and (r_sum_x10 > 65535.0 or r_cnt > 65535):
+            avg_r = r_sum_x10 / (10.0 * r_cnt)
+            max_cnt = min(65535, int(65535.0 / max(avg_r * 10.0, 1e-6)))
+            r_cnt = max(1, max_cnt)
+            r_sum_x10 = min(65535.0, avg_r * 10.0 * r_cnt)
         row[3] = max(0, min(65535, r_cnt))
         row[4] = max(0, min(65535, int(round(r_sum_x10))))
         uids_arr.append(uid)
@@ -1127,6 +1151,434 @@ def _extract_raw_stats_py(save: Any, records: Iterable[Any] | None = None) -> tu
             else:
                 fields_arr.append(max(0, min(65535, int(v))))
     return uids_arr, fields_arr, 10
+
+
+def _extract_raw_stats_py(save: Any, records: Iterable[Any] | None = None) -> tuple[array, array, int]:
+    """Python fallback: extract 56-field raw u16 season stats matrix for store.attach_stats_raw()."""
+    by_uid: dict[int, dict[str, list[Any]]] = {}
+    src = save.player_season_stats() if records is None else records
+    for st in src:
+        uid = int(getattr(st, "player_uid", 0) or 0)
+        if uid <= 0:
+            continue
+        kind_val = str(getattr(st.kind, "value", st.kind)).lower()
+        if kind_val in ("overall", "league", "cup", "continental", "calendar_year_overall"):
+            bucket = by_uid.setdefault(uid, {})
+            bucket.setdefault(kind_val, []).append(st)
+
+    def _sum_mins(rs: list[Any]) -> int:
+        return sum(int(getattr(r, "minutes", 0) or 0) for r in rs)
+
+    def _sum_apps(rs: list[Any]) -> int:
+        return sum(
+            int(getattr(r, "starts", 0) or 0) + int(getattr(r, "substitute_appearances", 0) or 0)
+            for r in rs
+        )
+
+    chosen_by_uid: dict[int, list[Any]] = {}
+    for uid, kinds in by_uid.items():
+        ov = kinds.get("overall") or []
+        comp = (kinds.get("league") or []) + (kinds.get("cup") or []) + (kinds.get("continental") or [])
+        cyo = kinds.get("calendar_year_overall") or []
+        chosen: list[Any] | None = None
+        if _sum_mins(ov) > 0:
+            chosen = ov
+        elif _sum_mins(comp) > 0:
+            chosen = comp
+        elif _sum_mins(cyo) > 0:
+            chosen = cyo
+        elif _sum_apps(ov) > 0:
+            chosen = ov
+        elif _sum_apps(comp) > 0:
+            chosen = comp
+        elif _sum_apps(cyo) > 0:
+            chosen = cyo
+        if chosen:
+            chosen_by_uid[uid] = chosen
+    return _pack_raw_stats_records(chosen_by_uid)
+
+
+def _compress_stats_bundle(
+    u_arr: array,
+    f_arr: array,
+    rating_scale: int,
+    *,
+    real_active_count: int | None = None,
+    zero_pad_uids: Iterable[int] | None = None,
+) -> tuple[bytes, bytes, int, int]:
+    """Compress raw stats arrays (~0.3-0.7 MB per season) for low-RAM instant season switching.
+
+    When zero_pad_uids is supplied (UIDs with current-season base stats absent from this season),
+    appends explicit 56-zero rows so Rust FmStore never leaks Current Season base apps/goals/avg_rating
+    for players who played 0 minutes in the selected past season, while preserving exact cohort math
+    and returning the true active player count in tuple element [3].
+    """
+    real_cnt = int(len(u_arr) if real_active_count is None else real_active_count)
+    if zero_pad_uids:
+        present = set(u_arr)
+        missing = [int(u) for u in zero_pad_uids if int(u) > 0 and int(u) not in present]
+        if missing:
+            u_out = array("q", u_arr)
+            f_out = array("H", f_arr)
+            u_out.extend(missing)
+            f_out.extend([0] * (len(missing) * 56))
+            u_arr, f_arr = u_out, f_out
+    return (
+        zlib.compress(u_arr.tobytes(), 1) if len(u_arr) else b"",
+        zlib.compress(f_arr.tobytes(), 1) if len(f_arr) else b"",
+        int(rating_scale),
+        real_cnt,
+    )
+
+
+_SEASON_HIST_WIRE_MAGIC = b"FMSH"
+
+
+def pack_season_history_wire(res: dict[str, Any]) -> bytes:
+    """Serialize extract_season_history_bundles() result cleanly for subprocess pipe transport."""
+    bundles_z: dict[str, tuple[bytes, bytes, int, int]] = dict(res.get("bundles_z") or {})
+    bundle_meta: list[dict[str, Any]] = []
+    chunks: list[bytes] = []
+    for key, (zu, zf, rsc, cnt) in bundles_z.items():
+        zu_b = bytes(zu)
+        zf_b = bytes(zf)
+        bundle_meta.append({
+            "k": str(key),
+            "ulen": len(zu_b),
+            "flen": len(zf_b),
+            "rsc": int(rsc),
+            "cnt": int(cnt),
+        })
+        if zu_b:
+            chunks.append(zu_b)
+        if zf_b:
+            chunks.append(zf_b)
+    hdr = json.dumps({
+        "years": list(res.get("years") or []),
+        "has_history": bool(res.get("has_history")),
+        "history_supported": bool(res.get("history_supported", True)),
+        "bundles": bundle_meta,
+    }, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return _SEASON_HIST_WIRE_MAGIC + struct.pack("<I", len(hdr)) + hdr + b"".join(chunks)
+
+
+def unpack_season_history_wire(blob: bytes) -> dict[str, Any]:
+    """Deserialize pack_season_history_wire() bytes from --season-history-pipe."""
+    if not blob or len(blob) < 8 or blob[:4] != _SEASON_HIST_WIRE_MAGIC:
+        raise ValueError("Invalid season history wire payload.")
+    hdr_len = struct.unpack_from("<I", blob, 4)[0]
+    pos = 8 + hdr_len
+    if pos > len(blob):
+        raise ValueError("Truncated season history wire header.")
+    meta = json.loads(blob[8:pos].decode("utf-8"))
+    bundles_z: dict[str, tuple[bytes, bytes, int, int]] = {}
+    for item in meta.get("bundles") or ():
+        ul = int(item.get("ulen") or 0)
+        fl = int(item.get("flen") or 0)
+        if pos + ul + fl > len(blob):
+            raise ValueError("Truncated season history bundle payload.")
+        zu = blob[pos : pos + ul]
+        pos += ul
+        zf = blob[pos : pos + fl]
+        pos += fl
+        bundles_z[str(item["k"])] = (zu, zf, int(item.get("rsc") or 10), int(item.get("cnt") or 0))
+    return {
+        "bundles_z": bundles_z,
+        "years": list(meta.get("years") or []),
+        "has_history": bool(meta.get("has_history")),
+        "history_supported": bool(meta.get("history_supported", True)),
+    }
+
+
+def extract_season_history_bundles(
+    path: Path,
+    expected_source_key: str,
+    *,
+    reader: Any = core_analyze.fmsave,
+) -> dict[str, Any]:
+    """Decode archived past seasons + deduplicated All-Seasons totals into compact zlib bundles.
+
+    - Each archived year ('year:YYYY') aggregates club competitive kinds (league + cup + continental),
+      deduplicates exact twin archive lines FM27 can emit on mid-season moves, and zero-pads absent
+      base-stat players so FmStore never leaks Current Season base stats into past seasons.
+    - 'all' sums all archived club-competitive seasons plus any unarchived current-season rows grouped
+      per team (preserving transfers/A+B team separation and never double-counting rolling calendar_year_overall).
+    - 'current' packs the active season identically to _extract_raw_stats_py for instant switch-back.
+    """
+    if not _safe_source_key_matches(path, expected_source_key, reader):
+        raise ValueError("Reload the save to read historical season statistics for this version.")
+
+    comp_kinds = ("league", "cup", "continental")
+    by_year_uid: dict[int, dict[int, list[Any]]] = {}
+    all_by_uid: dict[int, list[Any]] = {}
+    player_max_yr: dict[int, int] = {}
+    max_hist_yr = 0
+    # Per-(uid, yr) archived rows kept briefly to build tight latest-year dedup signatures
+    archived_rows_by_uid_yr: dict[tuple[int, int], list[Any]] = {}
+    seen_archive_exact: set[tuple[Any, ...]] = set()
+    cur_recs: list[Any] = []
+    hist_supported = True
+
+    def _opt_int(obj: Any, attr: str) -> int | None:
+        v = getattr(obj, attr, None)
+        if v is None:
+            return None
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    def _opt_f100(obj: Any, attr: str) -> int | None:
+        v = getattr(obj, attr, None)
+        if v is None:
+            return None
+        try:
+            fv = float(v)
+            return int(round(fv * 100.0)) if math.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with core_analyze.open_save_in_memory(path, reader) as save:
+            cur_recs = list(save.player_season_stats())
+            try:
+                hist_recs = list(save.player_season_history())
+            except (KeyError, AttributeError, NotImplementedError):
+                hist_recs = []
+                hist_supported = False
+            except Exception as exc:
+                # Treat fmsave ReaderCheckError / unsupported archive cleanly; never swallow MemoryError/OSError
+                if exc.__class__.__name__ in ("ReaderCheckError", "UnsupportedSaveError", "UnsupportedBuildError"):
+                    hist_recs = []
+                    hist_supported = False
+                else:
+                    raise
+
+            for h in hist_recs:
+                uid = int(getattr(h, "player_uid", 0) or 0)
+                if uid <= 0:
+                    continue
+                kind_val = str(getattr(h.kind, "value", h.kind)).lower()
+                if kind_val not in comp_kinds:
+                    continue
+                mins = int(getattr(h, "minutes", 0) or 0)
+                starts = int(getattr(h, "starts", 0) or 0)
+                subs = int(getattr(h, "substitute_appearances", 0) or 0)
+                if mins <= 0 and (starts + subs) <= 0:
+                    continue
+                yr = int(getattr(h, "season_year", 0) or 0)
+                if yr <= 0:
+                    continue
+                club_uid = _opt_int(h, "club_uid")
+                team_id = _opt_int(h, "team_id")
+                comp_ref = _opt_int(h, "competition_reference")
+                goals = int(getattr(h, "goals", 0) or 0)
+                assists = int(getattr(h, "assists", 0) or 0)
+                shots = int(getattr(h, "shots", 0) or 0)
+                passes_att = int(getattr(h, "passes_attempted", 0) or 0)
+                passes_comp = int(getattr(h, "passes_completed", 0) or 0)
+                tackles_att = int(getattr(h, "tackles_attempted", 0) or 0)
+                exact_sig = (
+                    uid, yr, kind_val, club_uid, team_id, comp_ref,
+                    starts, subs, mins, goals, assists, shots, passes_att, passes_comp, tackles_att,
+                    _opt_f100(h, "average_rating"),
+                    _opt_f100(h, "expected_goals"),
+                    _opt_f100(h, "distance_km"),
+                    int(getattr(h, "clean_sheets", 0) or 0),
+                    int(getattr(h, "goals_allowed", 0) or 0),
+                    _opt_int(h, "saves_held"),
+                    int(getattr(h, "yellow_cards", 0) or 0),
+                    int(getattr(h, "red_cards", 0) or 0),
+                )
+                if exact_sig in seen_archive_exact:
+                    continue
+                seen_archive_exact.add(exact_sig)
+
+                by_year_uid.setdefault(yr, {}).setdefault(uid, []).append(h)
+                all_by_uid.setdefault(uid, []).append(h)
+                archived_rows_by_uid_yr.setdefault((uid, yr), []).append(h)
+                if yr > player_max_yr.get(uid, 0):
+                    player_max_yr[uid] = yr
+                if yr > max_hist_yr:
+                    max_hist_yr = yr
+
+    if not _safe_source_key_matches(path, expected_source_key, reader):
+        raise ValueError("The save changed while reading historical season statistics. Reload the save.")
+
+    # Build tight dedup signatures ONLY from each player's latest archived year (prevents cross-season collisions!)
+    hist_comp_sigs: dict[int, set[tuple[Any, ...]]] = {}
+    hist_team_tot_sigs: dict[int, set[tuple[Any, ...]]] = {}
+    for uid, latest_yr in player_max_yr.items():
+        latest_rows = archived_rows_by_uid_yr.get((uid, latest_yr)) or ()
+        u_csigs = hist_comp_sigs.setdefault(uid, set())
+        by_team_tot: dict[tuple[int | None, int | None], list[int]] = {}
+        for h in latest_rows:
+            k_val = str(getattr(h.kind, "value", h.kind)).lower()
+            t_id = _opt_int(h, "team_id")
+            c_uid = _opt_int(h, "club_uid")
+            st_i = int(getattr(h, "starts", 0) or 0)
+            sb_i = int(getattr(h, "substitute_appearances", 0) or 0)
+            mn_i = int(getattr(h, "minutes", 0) or 0)
+            gl_i = int(getattr(h, "goals", 0) or 0)
+            as_i = int(getattr(h, "assists", 0) or 0)
+            sh_i = int(getattr(h, "shots", 0) or 0)
+            pa_i = int(getattr(h, "passes_attempted", 0) or 0)
+            pc_i = int(getattr(h, "passes_completed", 0) or 0)
+            ta_i = int(getattr(h, "tackles_attempted", 0) or 0)
+            fm_i = int(getattr(h, "fouls_made", 0) or 0)
+            u_csigs.add((t_id, c_uid, k_val, st_i, sb_i, mn_i, gl_i, as_i, sh_i, pa_i, pc_i, ta_i, fm_i))
+            # Also match by (club_uid, ...) when team_id is absent on either side
+            if t_id is not None and c_uid is not None:
+                u_csigs.add((None, c_uid, k_val, st_i, sb_i, mn_i, gl_i, as_i, sh_i, pa_i, pc_i, ta_i, fm_i))
+            tot = by_team_tot.setdefault((t_id, c_uid), [0, 0, 0, 0, 0, 0, 0])
+            tot[0] += st_i
+            tot[1] += sb_i
+            tot[2] += mn_i
+            tot[3] += gl_i
+            tot[4] += as_i
+            tot[5] += sh_i
+            tot[6] += pa_i
+        u_tsigs = hist_team_tot_sigs.setdefault(uid, set())
+        for (t_id, c_uid), vals in by_team_tot.items():
+            u_tsigs.add((t_id, c_uid, *vals))
+            if t_id is not None and c_uid is not None:
+                u_tsigs.add((None, c_uid, *vals))
+    archived_rows_by_uid_yr.clear()
+
+    # Collect all UIDs that could have non-zero current-season base columns in FmStore (for zero-row padding)
+    base_stat_uids: set[int] = set()
+    # Group current-season records per player AND per (team_id, club_uid) so transfers & A+B teams stay exact
+    cur_teams_by_uid: dict[int, dict[tuple[int | None, int | None], dict[str, list[Any]]]] = {}
+    cur_cyo_by_uid: dict[int, list[Any]] = {}
+    for st in cur_recs:
+        uid = int(getattr(st, "player_uid", 0) or 0)
+        if uid <= 0:
+            continue
+        if (
+            int(getattr(st, "minutes", 0) or 0) > 0
+            or int(getattr(st, "starts", 0) or 0) > 0
+            or int(getattr(st, "substitute_appearances", 0) or 0) > 0
+            or int(getattr(st, "goals", 0) or 0) > 0
+            or int(getattr(st, "assists", 0) or 0) > 0
+            or getattr(st, "average_rating", None) is not None
+        ):
+            base_stat_uids.add(uid)
+        kind_val = str(getattr(st.kind, "value", st.kind)).lower()
+        if kind_val == "calendar_year_overall":
+            cur_cyo_by_uid.setdefault(uid, []).append(st)
+        elif kind_val in ("overall", "league", "cup", "continental"):
+            t_key = (_opt_int(st, "team_id"), _opt_int(st, "club_uid"))
+            cur_teams_by_uid.setdefault(uid, {}).setdefault(t_key, {}).setdefault(kind_val, []).append(st)
+
+    def _is_active_rec(rec: Any) -> bool:
+        return (
+            int(getattr(rec, "minutes", 0) or 0) > 0
+            or (int(getattr(rec, "starts", 0) or 0) + int(getattr(rec, "substitute_appearances", 0) or 0)) > 0
+        )
+
+    all_cur_uids = set(cur_teams_by_uid.keys()) | set(cur_cyo_by_uid.keys())
+    for uid in all_cur_uids:
+        had_team_season_rows = False
+        u_csigs = hist_comp_sigs.get(uid)
+        u_tsigs = hist_team_tot_sigs.get(uid)
+        for (t_id, c_uid), kinds in (cur_teams_by_uid.get(uid) or {}).items():
+            comp_active = [
+                r for r in ((kinds.get("league") or []) + (kinds.get("cup") or []) + (kinds.get("continental") or []))
+                if _is_active_rec(r)
+            ]
+            if comp_active:
+                had_team_season_rows = True
+                for rec in comp_active:
+                    k_val = str(getattr(rec.kind, "value", rec.kind)).lower()
+                    rt_id = _opt_int(rec, "team_id")
+                    rc_uid = _opt_int(rec, "club_uid")
+                    stat_tail = (
+                        k_val,
+                        int(getattr(rec, "starts", 0) or 0),
+                        int(getattr(rec, "substitute_appearances", 0) or 0),
+                        int(getattr(rec, "minutes", 0) or 0),
+                        int(getattr(rec, "goals", 0) or 0),
+                        int(getattr(rec, "assists", 0) or 0),
+                        int(getattr(rec, "shots", 0) or 0),
+                        int(getattr(rec, "passes_attempted", 0) or 0),
+                        int(getattr(rec, "passes_completed", 0) or 0),
+                        int(getattr(rec, "tackles_attempted", 0) or 0),
+                        int(getattr(rec, "fouls_made", 0) or 0),
+                    )
+                    if u_csigs and (
+                        (rt_id, rc_uid, *stat_tail) in u_csigs
+                        or (rc_uid is not None and (None, rc_uid, *stat_tail) in u_csigs)
+                    ):
+                        continue
+                    all_by_uid.setdefault(uid, []).append(rec)
+                continue
+
+            ov_active = [r for r in (kinds.get("overall") or []) if _is_active_rec(r)]
+            if ov_active:
+                had_team_season_rows = True
+                for rec in ov_active:
+                    rt_id = _opt_int(rec, "team_id")
+                    rc_uid = _opt_int(rec, "club_uid")
+                    ov_tail = (
+                        int(getattr(rec, "starts", 0) or 0),
+                        int(getattr(rec, "substitute_appearances", 0) or 0),
+                        int(getattr(rec, "minutes", 0) or 0),
+                        int(getattr(rec, "goals", 0) or 0),
+                        int(getattr(rec, "assists", 0) or 0),
+                        int(getattr(rec, "shots", 0) or 0),
+                        int(getattr(rec, "passes_attempted", 0) or 0),
+                    )
+                    if u_tsigs and (
+                        (rt_id, rc_uid, *ov_tail) in u_tsigs
+                        or (rc_uid is not None and (None, rc_uid, *ov_tail) in u_tsigs)
+                    ):
+                        continue
+                    all_by_uid.setdefault(uid, []).append(rec)
+
+        # Only include calendar_year_overall when player has no active current-season club rows AND
+        # no archived season in the recent cycle (avoids double-counting Jan-May of just-completed season!)
+        if not had_team_season_rows:
+            p_max_y = player_max_yr.get(uid, 0)
+            has_recent_archive = p_max_y > 0 and (max_hist_yr == 0 or p_max_y >= max_hist_yr - 1)
+            if not has_recent_archive:
+                cyo_active = [r for r in (cur_cyo_by_uid.get(uid) or ()) if _is_active_rec(r)]
+                if cyo_active:
+                    all_by_uid.setdefault(uid, []).extend(cyo_active)
+
+    bundles_z: dict[str, tuple[bytes, bytes, int, int]] = {}
+    u_cur, f_cur, r_cur = _extract_raw_stats_py(None, cur_recs)
+    bundles_z["current"] = _compress_stats_bundle(
+        u_cur, f_cur, r_cur, real_active_count=len(u_cur), zero_pad_uids=base_stat_uids,
+    )
+
+    u_all, f_all, r_all = _pack_raw_stats_records(all_by_uid)
+    bundles_z["all"] = _compress_stats_bundle(
+        u_all, f_all, r_all, real_active_count=len(u_all), zero_pad_uids=base_stat_uids,
+    )
+
+    years_meta: list[dict[str, Any]] = []
+    for yr in sorted(by_year_uid.keys(), reverse=True):
+        u_yr, f_yr, r_yr = _pack_raw_stats_records(by_year_uid[yr])
+        if len(u_yr) <= 0:
+            continue
+        yk = f"year:{yr}"
+        bundles_z[yk] = _compress_stats_bundle(
+            u_yr, f_yr, r_yr, real_active_count=len(u_yr), zero_pad_uids=base_stat_uids,
+        )
+        years_meta.append({
+            "key": yk,
+            "year": int(yr),
+            "label": f"Season {yr}",
+            "player_count": int(len(u_yr)),
+        })
+
+    return {
+        "bundles_z": bundles_z,
+        "years": years_meta,
+        "has_history": bool(years_meta),
+        "history_supported": bool(hist_supported),
+    }
 
 
 def _fast_managed_db_id_hint(save: Any) -> tuple[int, str] | None:
@@ -1551,7 +2003,7 @@ def attach_full_season_stats_to_store(
                     u_arr, f_arr, r_sc = _extract_raw_stats_py(save, py_recs)
                     if len(u_arr) > 0:
                         py_raw_payload = (u_arr, f_arr, r_sc)
-    if source_key(path, reader) != expected_source_key:
+    if not _safe_source_key_matches(path, expected_source_key, reader):
         raise ValueError("The save changed while reading season statistics. Reload the save.")
     attached = False
     if rust_frame_payload is not None:
@@ -1560,10 +2012,13 @@ def attach_full_season_stats_to_store(
     if not attached and py_raw_payload is not None:
         u_arr, f_arr, r_sc = py_raw_payload
         attached = store.attach_stats_raw(u_arr, f_arr, r_sc) >= 0
-    store.update_season_stats(basic_out)
     has_no_stats = (rust_frame_payload is None and py_raw_payload is None)
+    if not attached and has_no_stats:
+        # Clear any stale attached season stats on empty-season saves
+        attached = store.attach_stats_raw(array("q"), array("H"), 10) >= 0
+    store.update_season_stats(basic_out)
     store.meta["full_stats_ready"] = "1" if (attached or has_no_stats) else "0"
-    return attached
+    return bool(attached or has_no_stats)
 
 
 def ensure_season_stats_db(conn: sqlite3.Connection, meta: dict[str, str], parser_mode: str = "rust") -> None:
@@ -2214,6 +2669,25 @@ def attach_clubs_meta_to_store(
 
 
 def main(args: list[str]) -> int:
+    if args and args[0] == "--season-history-pipe" and len(args) >= 2:
+        sys.dont_write_bytecode = bool(sys.flags.dont_write_bytecode)
+        raw_out = sys.stdout.buffer
+        sys.stdout = sys.stderr
+        save_p = Path(args[1]).expanduser()
+        exp_key = args[2] if len(args) >= 3 else ""
+        if not save_p.is_file():
+            print("Save file not found on disk. Reload the save to inspect past seasons.", file=sys.stderr)
+            return 2
+        try:
+            eff_key = exp_key or source_key(save_p, core_analyze.fmsave)
+            res = extract_season_history_bundles(save_p, eff_key, reader=core_analyze.fmsave)
+            blob = pack_season_history_wire(res)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        raw_out.write(blob)
+        raw_out.flush()
+        return 0
     if args and args[0] == "--clubs-meta-pipe" and len(args) >= 2:
         sys.dont_write_bytecode = bool(sys.flags.dont_write_bytecode)
         raw_out = sys.stdout.buffer

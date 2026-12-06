@@ -205,9 +205,14 @@ def _short_axis_label(key: str) -> str:
     return custom.get(key, sd.short or sd.label)
 
 
+_PRESSURE_STAT_KEYS = frozenset({"press_att_p90", "press_comp_p90", "press_pct"})
+
+
 def _stat_allowed(key: str, privacy: dict[str, Any] | None) -> bool:
     if not privacy:
         return True
+    if key in _PRESSURE_STAT_KEYS and privacy.get("_hide_pressures"):
+        return False
     if key == "ca" and privacy.get("hide_ca"):
         return False
     if key == "pa" and privacy.get("hide_pa"):
@@ -703,6 +708,7 @@ class Per90BreakdownWidget(QWidget):
         *,
         rec2: dict[str, Any] | None = None,
         is_gk: bool = False,
+        omit_pressures: bool = False,
     ) -> None:
         while self._grid.count():
             item = self._grid.takeAt(0)
@@ -747,6 +753,17 @@ class Per90BreakdownWidget(QWidget):
                 f"font-size: 14px; padding-bottom: 3px;"
             )
             cl.addWidget(hdr)
+
+            eff_spec = [sp for sp in rows_spec if not (omit_pressures and sp[1] in _PRESSURE_STAT_KEYS)]
+            if not eff_spec:
+                na_lbl = QLabel("Unavailable in FM27 archived seasons\n(save history omits pressure counts).", card)
+                na_lbl.setWordWrap(True)
+                na_lbl.setStyleSheet(f"color: {pal.get('muted', '#96a4b8')}; font-size: 12px; padding-top: 6px;")
+                cl.addWidget(na_lbl)
+                cl.addStretch(1)
+                self._grid.addWidget(card, idx // cols, idx % cols)
+                continue
+            rows_spec = eff_spec
 
             # Compute consistent panel label width & unit-aware bar scaling (group f1/f2 into one 'rate' unit!)
             panel_lbl_w = max([84] + [fm_lbl.horizontalAdvance(r_lbl) + 10 for r_lbl, _, _ in rows_spec])
@@ -1632,6 +1649,8 @@ class PlayerStatsModal(QDialog):
         privacy: dict[str, Any] | None = None,
         compare_uid: int | None = None,
         dataset: dict[str, Any] | None = None,
+        season_label: str = "Current Season",
+        season_key: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1640,7 +1659,13 @@ class PlayerStatsModal(QDialog):
         self._sl: set[int] = set(shortlist_uids)
         self._currency = currency
         self._eur_rate = eur_rate
-        self._privacy = privacy or {}
+        self._season_label: str = str(season_label or "Current Season")
+        self._season_key: str = str(season_key or ("current" if self._season_label == "Current Season" else "archived"))
+        self._omit_pressures: bool = self._season_key != "current"
+        eff_priv = dict(privacy or {})
+        if self._omit_pressures:
+            eff_priv["_hide_pressures"] = True
+        self._privacy = eff_priv
 
         self._uid1: int = int(uid)
         self._uid2: int | None = int(compare_uid) if compare_uid is not None else None
@@ -1726,6 +1751,12 @@ class PlayerStatsModal(QDialog):
         else:
             cand = se.DEFAULT_RADAR_OUTFIELD
         out = [k for k in cand if _stat_allowed(k, self._privacy)]
+        # Keep outfield default radar a balanced 8-axis polygon when archived seasons omit pressures
+        if self._omit_pressures and cand is se.DEFAULT_RADAR_OUTFIELD and len(out) == 7:
+            for repl in ("interceptions_p90", "dribbles_p90", "shots_p90"):
+                if _stat_allowed(repl, self._privacy) and repl not in out:
+                    out.insert(1, repl)
+                    break
         if len(out) < 5:
             for sd in se.STAT_DEFS:
                 if _stat_allowed(sd.key, self._privacy) and sd.key not in out:
@@ -1774,6 +1805,19 @@ class PlayerStatsModal(QDialog):
         self.lbl_title.setStyleSheet("font-size: 21px; font-weight: 800; background: transparent;")
         self.lbl_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
+        acc_hex = pal.get("accent", "#60a5fa")
+        self.lbl_season_badge = QLabel(self._season_label, hdr)
+        self.lbl_season_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.lbl_season_badge.setStyleSheet(
+            f"font-size: 11.5px; font-weight: 700; color: {acc_hex}; "
+            f"background-color: rgba(88, 166, 255, 0.12); border: 1px solid rgba(88, 166, 255, 0.35); "
+            f"border-radius: 5px; padding: 3px 9px;"
+        )
+        if self._omit_pressures:
+            self.lbl_season_badge.setToolTip(
+                f"Viewing {self._season_label}. FM27 archived seasons omit pressure counts."
+            )
+
         self.btn_sl = QPushButton("☆ Shortlist", hdr)
         self.btn_sl.setAutoDefault(False)
         self.btn_sl.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1798,6 +1842,7 @@ class PlayerStatsModal(QDialog):
         btn_close.clicked.connect(self.accept)
 
         h_row1.addWidget(self.lbl_title, 1)
+        h_row1.addWidget(self.lbl_season_badge)
         h_row1.addWidget(self.btn_sl)
         h_row1.addWidget(self.btn_cmp)
         h_row1.addWidget(self.btn_clear_cmp)
@@ -2030,8 +2075,13 @@ class PlayerStatsModal(QDialog):
         r1 = self._rec1
         r2 = self._rec2
 
+        season_tag = self._season_label or "Current Season"
+        title_suffix = f" [{season_tag}]" if season_tag != "Current Season" else ""
+        if hasattr(self, "lbl_season_badge"):
+            self.lbl_season_badge.setText(season_tag)
+
         if r2 is not None:
-            self.setWindowTitle(f"Player Statistics — {r1.get('name') or 'Player'} vs {r2.get('name') or 'Player'}")
+            self.setWindowTitle(f"Player Statistics — {r1.get('name') or 'Player'} vs {r2.get('name') or 'Player'}{title_suffix}")
             n1_esc = html.escape(str(r1.get("name") or ""))
             n2_esc = html.escape(str(r2.get("name") or ""))
             self.lbl_title.setText(
@@ -2041,17 +2091,21 @@ class PlayerStatsModal(QDialog):
             )
             sub1 = f"{r1.get('club') or 'Free Agent'} · Age {r1.get('age') if r1.get('age') is not None else '—'} · {r1.get('positions') or r1.get('primary_pos', '')}"
             sub2 = f"{r2.get('club') or 'Free Agent'} · Age {r2.get('age') if r2.get('age') is not None else '—'} · {r2.get('positions') or r2.get('primary_pos', '')}"
-            self.lbl_sub.setText(f"{sub1}   |   {sub2}")
+            full_sub = f"{sub1}   |   {sub2}"
+            self.lbl_sub.setText(full_sub)
+            self.lbl_sub.setToolTip(f"{full_sub}\nScope: {season_tag}")
             self.btn_cmp.setText("Change Compare")
             self.btn_clear_cmp.show()
         else:
-            self.setWindowTitle(f"Player Statistics — {r1.get('name') or 'Player'}")
+            self.setWindowTitle(f"Player Statistics — {r1.get('name') or 'Player'}{title_suffix}")
             self.lbl_title.setText(html.escape(str(r1.get("name") or "Player")))
             mins = int(r1.get("minutes") or 0)
             mins_s = f" · {mins:,} mins ({int(r1.get('apps') or 0)} apps)" if mins > 0 else " · 0 mins played"
-            self.lbl_sub.setText(
+            full_sub = (
                 f"{r1.get('club') or 'Free Agent'} · Age {r1.get('age') if r1.get('age') is not None else '—'} · {r1.get('positions') or r1.get('primary_pos', '')}{mins_s}"
             )
+            self.lbl_sub.setText(full_sub)
+            self.lbl_sub.setToolTip(f"{full_sub}\nScope: {season_tag}")
             self.btn_cmp.setText("+ Compare")
             self.btn_clear_cmp.hide()
 
@@ -2173,16 +2227,36 @@ class PlayerStatsModal(QDialog):
         r2 = self._rec2
         pal = self._palette
 
-        if not r1.get("has_match_stats"):
+        season_tag = self._season_label or "Current Season"
+        n1_lbl = str(r1.get("name") or "this player")
+        if r2 is not None:
+            n2_lbl = str(r2.get("name") or "the compared player")
+            r1_ok = bool(r1.get("has_match_stats"))
+            r2_ok = bool(r2.get("has_match_stats"))
+            if (not r1_ok) and (not r2_ok):
+                self.lbl_no_mins.setText(
+                    f"No match minutes were recorded for {n1_lbl} or {n2_lbl} in {season_tag} — "
+                    "showing Scouting metrics & attributes (switch Radar axes via 'Edit Stats' anytime)."
+                )
+                self.lbl_no_mins.show()
+            elif not r1_ok:
+                self.lbl_no_mins.setText(
+                    f"No match minutes were recorded for {n1_lbl} in {season_tag} — "
+                    "match-based radar and Per-90 metrics show '—' for them."
+                )
+                self.lbl_no_mins.show()
+            elif not r2_ok:
+                self.lbl_no_mins.setText(
+                    f"No match minutes were recorded for {n2_lbl} in {season_tag} — "
+                    "match-based radar and Per-90 metrics show '—' for them."
+                )
+                self.lbl_no_mins.show()
+            else:
+                self.lbl_no_mins.hide()
+        elif not r1.get("has_match_stats"):
             self.lbl_no_mins.setText(
-                "No season match minutes were recorded for this player in the active save yet — "
+                f"No match minutes were recorded for {n1_lbl} in {season_tag} — "
                 "showing Scouting metrics & attributes (switch Radar axes via 'Edit Stats' anytime)."
-            )
-            self.lbl_no_mins.show()
-        elif r2 is not None and not r2.get("has_match_stats"):
-            self.lbl_no_mins.setText(
-                f"No season match minutes were recorded for {r2.get('name', 'the compared player')} yet — "
-                "match-based radar and Per-90 metrics show '—' for them."
             )
             self.lbl_no_mins.show()
         else:
@@ -2435,7 +2509,13 @@ class PlayerStatsModal(QDialog):
             self.lbl_p90_hint.setText(f"Top bar: {r1.get('name', '')}  ·  Bottom bar: {r2.get('name', '')}")
         else:
             self.lbl_p90_hint.setText("Values per 90 mins · Percentages show completion or action share")
-        self.per90_widget.populate(r1, pal, rec2=r2, is_gk=bool(r1.get("is_gk") and (r2 is None or r2.get("is_gk"))))
+        self.per90_widget.populate(
+            r1,
+            pal,
+            rec2=r2,
+            is_gk=bool(r1.get("is_gk") and (r2 is None or r2.get("is_gk"))),
+            omit_pressures=self._omit_pressures,
+        )
         self.per90_widget.updateGeometry()
         self._body_lay.activate()
         self._body_widget.updateGeometry()
@@ -2487,6 +2567,8 @@ class PlayerStatsModal(QDialog):
         if grp == "Passing":
             return f"{float(r.get('pass_pct') or 0.0):.0f}% pass · {float(r.get('prog_pass_p90') or 0.0):.2f} PrgP/90 · {float(r.get('key_pass_p90') or 0.0):.2f} KP/90"
         if grp == "Defending":
+            if self._omit_pressures:
+                return f"{float(r.get('tkl_comp_p90') or 0.0):.2f} Tkl/90 · {float(r.get('interceptions_p90') or 0.0):.2f} Int/90 · {float(r.get('clearances_p90') or 0.0):.2f} Clr/90"
             return f"{float(r.get('tkl_comp_p90') or 0.0):.2f} Tkl/90 · {float(r.get('interceptions_p90') or 0.0):.2f} Int/90 · {float(r.get('press_comp_p90') or 0.0):.2f} Prs/90"
         if grp == "Goalkeeping":
             return f"{int(r.get('clean_sheets') or 0)} CS · {float(r.get('save_pct') or 0.0):.0f}% Sv · {float(r.get('xg_prev_p90') or 0.0):.2f} xGP/90"
@@ -3477,12 +3559,18 @@ class StatisticsWorkspace(QWidget):
     shortlistToggled = Signal(int, str)
     copyNameRequested = Signal(str)
     countChanged = Signal(int, int)
+    seasonChanged = Signal(str)
 
     def __init__(self, state: Any = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._state: Any = state
         self._ready: bool = False
         self._has_match_stats: bool = False
+        self._season_key: str = "current"
+        self._season_label: str = "Current Season"
+        self._history_supported: bool = True
+        self._history_loaded: bool = False
+        self._available_years: list[dict[str, Any]] = []
         self._shown_count: int = 0
         self._total_count: int = 0
         self._palette: dict[str, Any] = {}
@@ -3543,6 +3631,11 @@ class StatisticsWorkspace(QWidget):
         """Reset per-save Statistics defaults and drop ALL stale filters/buffers when switching or unloading saves."""
         self._ready = False
         self._has_match_stats = False
+        self._season_key = "current"
+        self._season_label = "Current Season"
+        self._history_supported = True
+        self._history_loaded = False
+        self._available_years = []
         self._last_save_key = ""
         self._last_col_sig = ()
         self._shown_count = 0
@@ -3550,6 +3643,7 @@ class StatisticsWorkspace(QWidget):
         self._pending_club_search = False
         self._club_colors_by_name.clear()
         self._reset_filter_widgets()
+        self._sync_season_combo()
         self.clear_view_buffers()
 
     def _reset_filter_widgets(self) -> None:
@@ -3667,17 +3761,17 @@ class StatisticsWorkspace(QWidget):
         r1.addWidget(self.btn_export_stats)
         root.addWidget(row1_frame)
 
-        # ── ROW 2: Search + ★ Shortlist + Min mins + Position Pills + Clear + Matched Count ──
+        # ── ROW 2: Search + ★ Shortlist + Filters + Season Picker + Min mins + Clear + Count ──
         row2_frame = QFrame(self)
         row2_frame.setObjectName("FilterBar")
         row2_frame.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         r2 = QHBoxLayout(row2_frame)
         r2.setContentsMargins(12, 5, 12, 5)
-        r2.setSpacing(5)
+        r2.setSpacing(6)
 
         self.le_search = QLineEdit(row2_frame)
         self.le_search.setPlaceholderText("Search player / club…")
-        self.le_search.setMinimumWidth(160)
+        self.le_search.setMinimumWidth(145)
         self.le_search.setMaximumWidth(215)
         self.le_search.textEdited.connect(lambda: self._search_timer.start())
 
@@ -3693,46 +3787,72 @@ class StatisticsWorkspace(QWidget):
         )
         self.btn_quick_filters.clicked.connect(self._open_quick_filters)
 
+        self.cb_season = QComboBox(row2_frame)
+        self.cb_season.setMinimumWidth(160)
+        self.cb_season.setMaximumWidth(220)
+        self.cb_season.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.cb_season.setCursor(Qt.CursorShape.PointingHandCursor)
+        install_scrollable_combo(self.cb_season, max_visible=14)
+        self._season_wheel_guard = _NoWheelFilter(self.cb_season)
+        self.cb_season.installEventFilter(self._season_wheel_guard)
+        self.cb_season.activated.connect(self._on_season_combo_activated)
+
         lbl_mm = QLabel("Min mins", row2_frame)
         lbl_mm.setObjectName("MutedLabel")
         self.sp_min_mins = QSpinBox(row2_frame)
-        self.sp_min_mins.setRange(0, 6000)
+        self.sp_min_mins.setRange(0, 50000)
         self.sp_min_mins.setSingleStep(90)
         self.sp_min_mins.setValue(270)
         self.sp_min_mins.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.sp_min_mins.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sp_min_mins.setFixedWidth(56)
-        self.sp_min_mins.setToolTip("Minimum season minutes played (scroll wheel or type a value)")
+        self.sp_min_mins.setFixedWidth(62)
+        self.sp_min_mins.setToolTip("Minimum minutes played for the selected season scope (scroll wheel or type a value)")
         self.sp_min_mins.valueChanged.connect(lambda: self._search_timer.start())
-
-        r2.addWidget(self.le_search)
-        r2.addWidget(self.btn_sl_only)
-        r2.addWidget(self.btn_quick_filters)
-        r2.addWidget(lbl_mm)
-        r2.addWidget(self.sp_min_mins)
-        r2.addSpacing(4)
-
-        self._pos_btns: dict[str, QPushButton] = {}
-        for pos in POS_PILL_ORDER:
-            bp = QPushButton(pos, row2_frame)
-            bp.setCheckable(True)
-            bp.setCursor(Qt.CursorShape.PointingHandCursor)
-            bp.setMinimumWidth(34)
-            bp.setStyleSheet("QPushButton { padding: 3px 6px; font-size: 11px; }")
-            bp.toggled.connect(lambda checked, p=pos: self._on_pos_pill_toggled(p, checked))
-            self._pos_btns[pos] = bp
-            r2.addWidget(bp)
 
         self.btn_clear = QPushButton("Clear", row2_frame)
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.clicked.connect(self._clear_filters)
-        r2.addWidget(self.btn_clear)
-        r2.addStretch(1)
 
         self.lbl_count = QLabel("0 players", row2_frame)
         self.lbl_count.setObjectName("MutedLabel")
+
+        r2.addWidget(self.le_search)
+        r2.addWidget(self.btn_sl_only)
+        r2.addWidget(self.btn_quick_filters)
+        r2.addWidget(self.cb_season)
+        r2.addWidget(lbl_mm)
+        r2.addWidget(self.sp_min_mins)
+        r2.addWidget(self.btn_clear)
+        r2.addStretch(1)
         r2.addWidget(self.lbl_count)
+        self._sync_season_combo()
         root.addWidget(row2_frame)
+
+        # ── ROW 2b: Position Pills Strip (dedicated compact bar -> zero widget overlaps at any zoom/width) ──
+        row2b_frame = QFrame(self)
+        row2b_frame.setObjectName("FilterBar")
+        row2b_frame.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        r2b = QHBoxLayout(row2b_frame)
+        r2b.setContentsMargins(12, 3, 12, 4)
+        r2b.setSpacing(4)
+
+        lbl_pos = QLabel("Pos", row2b_frame)
+        lbl_pos.setObjectName("MutedLabel")
+        r2b.addWidget(lbl_pos)
+        r2b.addSpacing(2)
+
+        self._pos_btns: dict[str, QPushButton] = {}
+        for pos in POS_PILL_ORDER:
+            bp = QPushButton(pos, row2b_frame)
+            bp.setCheckable(True)
+            bp.setCursor(Qt.CursorShape.PointingHandCursor)
+            bp.setMinimumWidth(34)
+            bp.setStyleSheet("QPushButton { padding: 2px 6px; font-size: 11px; }")
+            bp.toggled.connect(lambda checked, p=pos: self._on_pos_pill_toggled(p, checked))
+            self._pos_btns[pos] = bp
+            r2b.addWidget(bp)
+        r2b.addStretch(1)
+        root.addWidget(row2b_frame)
 
         # ── ROW 3: Scatter Controls Bar (X Axis + Min/Max | Y Axis + Min/Max | Swap) ──
         self.scatter_bar = QFrame(self)
@@ -3849,9 +3969,17 @@ class StatisticsWorkspace(QWidget):
         self._populate_axis_combos()
         self._sync_toolbar_state()
 
+    def _eff_privacy(self) -> dict[str, Any]:
+        if self._season_key != "current":
+            p = dict(self._privacy)
+            p["_hide_pressures"] = True
+            return p
+        return self._privacy
+
     def _populate_axis_combos(self) -> None:
         cur_x = self.cb_x.currentData()
         cur_y = self.cb_y.currentData()
+        eff_priv = self._eff_privacy()
         self.cb_x.blockSignals(True)
         self.cb_y.blockSignals(True)
         self.cb_x.clear()
@@ -3859,7 +3987,7 @@ class StatisticsWorkspace(QWidget):
         for sd in se.STAT_DEFS:
             if sd.key in _SCATTER_AXIS_EXCLUDED_ATTRS:
                 continue
-            if not _stat_allowed(sd.key, self._privacy):
+            if not _stat_allowed(sd.key, eff_priv):
                 continue
             label = f"[{sd.group}]  {sd.label}"
             self.cb_x.addItem(label, sd.key)
@@ -3890,6 +4018,8 @@ class StatisticsWorkspace(QWidget):
 
     def show_loading(self, title: str, subtitle: str) -> None:
         self._ready = False
+        if hasattr(self, "cb_season"):
+            self.cb_season.setEnabled(False)
         self.lbl_state_title.setText(title)
         self.lbl_state_sub.setText(subtitle)
         self.stack.setCurrentIndex(0)
@@ -3903,6 +4033,17 @@ class StatisticsWorkspace(QWidget):
         rh = max(26, round(int(self._palette.get("row_h", 34)) * scale))
         if hasattr(self, "table_view"):
             self.table_view.verticalHeader().setDefaultSectionSize(rh)
+        if hasattr(self, "sp_min_mins"):
+            self.sp_min_mins.setFixedWidth(max(58, round(62 * scale)))
+        if hasattr(self, "cb_season"):
+            self.cb_season.setMinimumWidth(max(150, round(162 * scale)))
+            self.cb_season.setMaximumWidth(max(210, round(235 * scale)))
+        pill_px = max(10, round(11 * scale))
+        pill_w = max(32, round(34 * scale))
+        pill_qss = f"QPushButton {{ padding: 2px 6px; font-size: {pill_px}px; }}"
+        for bp in getattr(self, "_pos_btns", {}).values():
+            bp.setMinimumWidth(pill_w)
+            bp.setStyleSheet(pill_qss)
 
     def set_theme_context(
         self,
@@ -4013,19 +4154,107 @@ class StatisticsWorkspace(QWidget):
         yk = next((k for k in ("best_ip_score", "best_oop_score", "ca", "value_num", "age") if k != xk and _stat_allowed(k, self._privacy)), xk)
         return xk, yk
 
+    def _sync_season_combo(self) -> None:
+        if not hasattr(self, "cb_season"):
+            return
+        cb = self.cb_season
+        cb.blockSignals(True)
+        cb.clear()
+        cb.addItem("Current Season", "current")
+        cb.setItemData(0, "Active current-season match statistics (fastest default).", Qt.ItemDataRole.ToolTipRole)
+        if not self._history_supported:
+            cb.setEnabled(False)
+            cb.setToolTip("Past season history requires loading the FM27 .fm save directly.")
+        elif not self._history_loaded:
+            cb.addItem("All Seasons (So Far)", "all")
+            cb.setItemData(
+                1,
+                "Sum all completed club seasons plus in-progress current season (loads archive once per save).",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+            cb.addItem("Specific Year…", "__load_years__")
+            cb.setItemData(
+                2,
+                "Load completed season years from the save so you can pick a specific year (e.g. Season 2026).",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+            cb.setEnabled(self._ready)
+            cb.setToolTip(
+                "Choose Current Season, All Seasons (So Far), or a specific past season year.\n"
+                "Selecting All Seasons or Specific Year reads archived seasons once per save."
+            )
+        elif self._available_years:
+            cb.addItem("All Seasons (So Far)", "all")
+            cb.setItemData(
+                1,
+                "All completed club seasons + in-progress current season (deduplicated). Note: FM27 archives omit pressure counts.",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+            for y_info in self._available_years:
+                yk = str(y_info.get("key") or "")
+                ylbl = str(y_info.get("label") or yk)
+                ycnt = int(y_info.get("player_count") or 0)
+                if not yk:
+                    continue
+                cb.addItem(ylbl, yk)
+                cb.setItemData(
+                    cb.count() - 1,
+                    f"{ylbl} archived club stats (league + cup + continental) — {ycnt:,} players. Note: FM27 archives omit pressure counts.",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+            cb.setEnabled(self._ready)
+            if self._season_key == "current":
+                cb.setToolTip("Viewing Current Season match statistics.\nSwitch to All Seasons (So Far) or any archived season year.")
+            elif self._season_key == "all":
+                cb.setToolTip(
+                    "Viewing All Seasons (So Far): archived club seasons + deduplicated current season.\n"
+                    "Note: FM27 archived seasons omit pressure counts."
+                )
+            else:
+                cb.setToolTip(
+                    f"Viewing {self._season_label} archived club statistics (league + cup + continental).\n"
+                    "Note: FM27 archived seasons omit pressure counts."
+                )
+        else:
+            cb.setEnabled(False)
+            cb.setToolTip("Current Season (no completed past seasons with match minutes archived in this save yet).")
+
+        idx = cb.findData(self._season_key)
+        cb.setCurrentIndex(idx if idx >= 0 else 0)
+        cb.blockSignals(False)
+
+    def _on_season_combo_activated(self, idx: int) -> None:
+        if idx < 0 or not self._ready:
+            return
+        sk = str(self.cb_season.itemData(idx) or "current")
+        if sk == self._season_key and sk != "__load_years__":
+            return
+        self.seasonChanged.emit(sk)
+
     def set_dataset(self, dataset: dict[str, Any]) -> None:
         meta = dataset or {}
         ready = bool(meta.get("ready"))
         has_ms = bool(meta.get("has_match_stats"))
         skey = str(meta.get("save_key") or "")
         is_new_save = bool(ready and skey != self._last_save_key)
+        prev_has_ms = self._has_match_stats
+        prev_season = self._season_key
+        new_season = str(meta.get("season") or "current")
+        season_switched = bool(ready and (not is_new_save) and new_season != prev_season)
+
         self._ready = ready
         self._has_match_stats = has_ms
+        self._season_key = new_season
+        self._season_label = str(meta.get("season_label") or "Current Season")
+        self._history_supported = bool(meta.get("history_supported", True))
+        self._history_loaded = bool(meta.get("history_loaded", False))
+        self._available_years = list(meta.get("available_years") or [])
         self._total_count = int(meta.get("active_count") or meta.get("total_with_mins") or 0)
         if not ready:
             self._last_save_key = ""
             self._club_colors_by_name.clear()
             self.clear_view_buffers()
+            self._sync_season_combo()
             self._sync_toolbar_state()
             self.show_loading("No Save Loaded", "Open an FM27 .fm save to analyze match statistics, radars, and scatter plots.")
             return
@@ -4040,13 +4269,19 @@ class StatisticsWorkspace(QWidget):
             self.set_club_colors({})
         self._qf_cache_dirty = True
         self._populate_axis_combos()
-        if is_new_save:
+        eff_priv = self._eff_privacy()
+        need_defaults_reset = (
+            is_new_save
+            or (season_switched and (not prev_has_ms) and has_ms and self._active_cat == "Scouting" and self.sp_min_mins.value() == 0)
+            or (season_switched and prev_has_ms and (not has_ms))
+        )
+        if need_defaults_reset:
             if not self._pending_club_search:
                 self.sp_min_mins.blockSignals(True)
                 self.sp_min_mins.setValue(270 if has_ms else 0)
                 self.sp_min_mins.blockSignals(False)
             self._active_cat = "Attacking" if has_ms else "Scouting"
-            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, self._privacy)]
+            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, eff_priv)]
             self._sort_col, self._sort_key, self._sort_desc = self._default_sort_for_cols(self._active_cat, cols)
             xk, yk = self._pick_default_axes(has_ms)
             self.cb_x.blockSignals(True)
@@ -4061,7 +4296,13 @@ class StatisticsWorkspace(QWidget):
             self.cb_y.blockSignals(False)
             for le in (self.le_xmin, self.le_xmax, self.le_ymin, self.le_ymax):
                 le.clear()
+        elif season_switched and prev_season == "all" and new_season != "all" and self.sp_min_mins.value() > 3500:
+            # Avoid stranding a single-season view on 0 players after using a multi-season Min mins threshold
+            self.sp_min_mins.blockSignals(True)
+            self.sp_min_mins.setValue(270 if has_ms else 0)
+            self.sp_min_mins.blockSignals(False)
         self._pending_club_search = False
+        self._sync_season_combo()
         self._sync_toolbar_state()
         self._recompute_view()
 
@@ -4209,14 +4450,15 @@ class StatisticsWorkspace(QWidget):
             dlg.deleteLater()
 
     def _set_category(self, grp: str) -> None:
+        prev_cat = self._active_cat
         self._active_cat = grp
-        cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, self._privacy)]
+        cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, self._eff_privacy())]
         self._sort_col, self._sort_key, self._sort_desc = self._default_sort_for_cols(grp, cols)
         if grp == "Scouting" and self.sp_min_mins.value() > 0:
             self.sp_min_mins.blockSignals(True)
             self.sp_min_mins.setValue(0)
             self.sp_min_mins.blockSignals(False)
-        elif grp != "Scouting" and self._has_match_stats and self.sp_min_mins.value() == 0:
+        elif prev_cat == "Scouting" and grp != "Scouting" and self._has_match_stats and self.sp_min_mins.value() == 0:
             self.sp_min_mins.blockSignals(True)
             self.sp_min_mins.setValue(270)
             self.sp_min_mins.blockSignals(False)
@@ -4308,6 +4550,19 @@ class StatisticsWorkspace(QWidget):
         self.sp_min_mins.blockSignals(True)
         self.sp_min_mins.setValue(270 if (self._has_match_stats and self._active_cat != "Scouting") else 0)
         self.sp_min_mins.blockSignals(False)
+        if not self._has_match_stats:
+            self._active_cat = "Scouting"
+            xk, yk = self._pick_default_axes(False)
+            self.cb_x.blockSignals(True)
+            self.cb_y.blockSignals(True)
+            ix = self.cb_x.findData(xk)
+            iy = self.cb_y.findData(yk)
+            if ix >= 0:
+                self.cb_x.setCurrentIndex(ix)
+            if iy >= 0:
+                self.cb_y.setCurrentIndex(iy)
+            self.cb_x.blockSignals(False)
+            self.cb_y.blockSignals(False)
         self._sync_toolbar_state()
         self._recompute_view()
 
@@ -4381,7 +4636,7 @@ class StatisticsWorkspace(QWidget):
         pmask = self._pos_mask_filter()
 
         if self._view_mode == "table":
-            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, self._privacy)]
+            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, self._eff_privacy())]
             stat_ids = [se.STAT_ID_BY_KEY[k] for k in cols if k in se.STAT_ID_BY_KEY]
             sort_col, sort_desc = self._resolve_sort_for_cols(cols)
             rust_sort = sort_col - 4  # -4=name, -3=club, -2=age, -1=pos, 0..n_cols-1=stat col
@@ -4562,13 +4817,28 @@ class StatisticsWorkspace(QWidget):
             menu.deleteLater()
 
     def _export_csv(self) -> None:
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self._recompute_view()
         if not self._ready or self._state is None or self._shown_count <= 0:
             QMessageBox.information(self, "Export Statistics CSV", "No players in the current statistics view to export.")
             return
         is_scatter = self._view_mode == "scatter"
+        eff_priv = self._eff_privacy()
         xk = str(self.cb_x.currentData() or "goals_p90")
         yk = str(self.cb_y.currentData() or "xg_p90")
-        def_stem = f"fm27_scatter_{xk}_vs_{yk}" if is_scatter else f"fm27_stats_{self._active_cat.lower()}"
+        season_slug = ""
+        if self._season_key == "all":
+            season_slug = "_all_seasons"
+        elif self._season_key.startswith("year:"):
+            yr_part = self._season_key[5:].strip()
+            if yr_part:
+                season_slug = f"_{yr_part}"
+        def_stem = (
+            f"fm27_scatter_{xk}_vs_{yk}{season_slug}"
+            if is_scatter
+            else f"fm27_stats_{self._active_cat.lower()}{season_slug}"
+        )
         try:
             import ui as core_ui
             exp_dir = core_ui.ensure_export_subdir("shortlists" if self._sl_only else "statistics")
@@ -4583,7 +4853,7 @@ class StatisticsWorkspace(QWidget):
         if not dest:
             return
         if is_scatter:
-            cols = [k for k in dict.fromkeys((xk, yk, "minutes")) if _stat_allowed(k, self._privacy)]
+            cols = [k for k in dict.fromkeys((xk, yk, "minutes")) if _stat_allowed(k, eff_priv)]
             eff_sort_col = 0
             eff_sort_desc = True
             eff_by_pct = False
@@ -4599,7 +4869,7 @@ class StatisticsWorkspace(QWidget):
                     return v
             xmin, xmax, ymin, ymax = _q32(xmin), _q32(xmax), _q32(ymin), _q32(ymax)
         else:
-            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, self._privacy)]
+            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, eff_priv)]
             sc, sd_flag = self._resolve_sort_for_cols(cols)
             eff_sort_col = sc - 4
             eff_sort_desc = sd_flag
@@ -4639,7 +4909,8 @@ class StatisticsWorkspace(QWidget):
             elif k in se.STAT_BY_KEY and se.STAT_BY_KEY[k].fmt == "money":
                 lbl = f"{lbl} ({self._currency})"
             col_headers.append(lbl)
-        headers = ["UID", "Name", "Club", "Age", "Positions", "Shortlisted"] + col_headers
+        headers = ["UID", "Name", "Club", "Age", "Positions", "Shortlisted", "Season"] + col_headers
+        season_tag = self._season_label or "Current Season"
         x_ci = cols.index(xk) if (is_scatter and xk in cols) else -1
         y_ci = cols.index(yk) if (is_scatter and yk in cols) else -1
         out_rows: list[list[Any]] = []
@@ -4664,7 +4935,7 @@ class StatisticsWorkspace(QWidget):
                 cl = bytes(clubs_mv[club_offs[r] : club_offs[r + 1]]).decode("utf-8", errors="replace")
                 ag = "" if ages_mv[r] == 0xFF else int(ages_mv[r])
                 pos_s = decode_pos_mask(int(pos_mv[r]))
-                row: list[Any] = [uid, nm, cl, ag, pos_s, "Yes" if uid in self._sl_uids else ""]
+                row: list[Any] = [uid, nm, cl, ag, pos_s, "Yes" if uid in self._sl_uids else "", season_tag]
                 for ci in range(n_cols):
                     if use_pct_export:
                         pb = int(pcts_mv[base + ci])
@@ -4682,7 +4953,12 @@ class StatisticsWorkspace(QWidget):
                                 row.append(round(fv, 3))
                 out_rows.append(row)
             if not out_rows:
-                QMessageBox.information(self, "Export Statistics CSV", "No players match the current bounds to export.")
+                empty_msg = (
+                    "No players match the current axis bounds to export."
+                    if is_scatter
+                    else "No players match the current filters to export."
+                )
+                QMessageBox.information(self, "Export Statistics CSV", empty_msg)
                 return
             with open(dest, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
