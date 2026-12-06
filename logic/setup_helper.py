@@ -686,8 +686,18 @@ def auto_install_bepinex(
         except OSError:
             pass
 
-    # Detect locked DLLs early (FM27 currently running) before downloading 34 MB.
-    for locked_cand in (fm_game_dir / "winhttp.dll", fm_game_dir / BEPINEX_PLUGIN_REL):
+    _emit("Checking latest FM View Exporter release on GitHub…", 5)
+    rel = _fetch_fm_view_exporter_release()
+    has_core = has_bepinex_core(fm_game_dir)
+    use_plugin_only = bool(has_core and not force_full and rel.get("plugin_asset") is not None)
+
+    # Detect locked DLLs early (FM27 currently running) before downloading.
+    lock_targets = (
+        (fm_game_dir / BEPINEX_PLUGIN_REL,)
+        if use_plugin_only
+        else (fm_game_dir / "winhttp.dll", fm_game_dir / BEPINEX_PLUGIN_REL)
+    )
+    for locked_cand in lock_targets:
         if locked_cand.is_file():
             try:
                 with locked_cand.open("r+b"):
@@ -698,10 +708,6 @@ def auto_install_bepinex(
                     "Please close Football Manager 27 completely, then click Auto-Setup again."
                 ) from exc
 
-    _emit("Checking latest FM View Exporter release on GitHub…", 5)
-    rel = _fetch_fm_view_exporter_release()
-    has_core = has_bepinex_core(fm_game_dir)
-    use_plugin_only = bool(has_core and not force_full and rel.get("plugin_asset") is not None)
     asset = rel["plugin_asset"] if use_plugin_only else (rel["full_asset"] or rel["plugin_asset"])
     if not asset or not asset.get("browser_download_url"):
         raise RuntimeError("No downloadable FM View Exporter zip archive was found in the latest GitHub release.")

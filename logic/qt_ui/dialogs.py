@@ -78,6 +78,7 @@ from setup_helper import (
     has_bepinex_core,
     install_uid_view,
     open_folder_in_os,
+    probe_setup_status,
     resolve_app_path,
 )
 
@@ -2787,6 +2788,7 @@ class _SlideLightboxDialog(QDialog):
             self.resize(1360, 840)
 
         self._idx = max(1, min(len(GUIDE_SLIDES), int(start_idx)))
+        self._seen_slides: set[int] = {self._idx}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 10, 14, 12)
         lay.setSpacing(8)
@@ -2836,9 +2838,14 @@ class _SlideLightboxDialog(QDialog):
     def current_slide_idx(self) -> int:
         return self._idx
 
+    @property
+    def seen_slides(self) -> set[int]:
+        return set(self._seen_slides)
+
     def show_slide(self, idx: int) -> None:
         n = len(GUIDE_SLIDES)
         self._idx = ((idx - 1) % n) + 1
+        self._seen_slides.add(self._idx)
         slide = GUIDE_SLIDES[self._idx - 1]
         self.lbl_title.setText(slide["title"])
         self.lbl_cap.setText(slide["caption"])
@@ -2896,8 +2903,248 @@ class _BepInExInstallWorker(QThread):
         self.deleteLater()
 
 
+class _BepInExSkipWarnDialog(QDialog):
+    """Mandatory 5-second warning shown on first run if the user tries to finish/skip without BepInEx / fast config ready."""
+
+    COUNTDOWN_SECONDS: int = 5
+
+    def __init__(self, parent: QWidget | None = None, *, bep_status: dict[str, Any] | None = None) -> None:
+        super().__init__(parent)
+        bep = dict(bep_status or {})
+        has_core = bool(bep.get("has_bepinex_core"))
+        has_plugin = bool(bep.get("has_plugin"))
+        cfg_matches = bool(bep.get("cfg_matches_exports"))
+        cfg_fast = bool(bep.get("cfg_fast_tweaks"))
+
+        self._config_only_fix: bool = bool(has_core and has_plugin)
+        self.choice: str = "setup_now"
+        self._secs_left: int = self.COUNTDOWN_SECONDS
+        self._unlocked: bool = False
+        self.setModal(True)
+        self.setMinimumWidth(600)
+
+        if self._config_only_fix:
+            self.setWindowTitle("BepInEx Config Needs Updating — Please Read")
+            if (not cfg_matches) and (not cfg_fast):
+                headline = "⚠️ BepInEx Is Installed, But Config Needs Updating (Exports Path & Speed Tweaks)!"
+            elif not cfg_matches:
+                headline = "⚠️ BepInEx Config Points to an Old / Different Folder!"
+            else:
+                headline = "⚠️ BepInEx Export Speed Tweaks Are Not Applied Yet!"
+
+            reasons: list[str] = []
+            if not cfg_matches:
+                reasons.append(
+                    "• <b>Exports Folder Mismatch:</b> Your BepInEx config points <code>OutputFolder</code> to a different/old folder "
+                    "instead of this FMPY27 folder's <code>logic/exports</code>, so pressing <b>F8</b> in FM27 will <b>not</b> appear in FMPY27 automatically."
+                )
+            if not cfg_fast:
+                reasons.append(
+                    "• <b>Missing Fast-Scan Speed Tweaks:</b> Your config does not have FMPY27's speed tweaks yet "
+                    "(<code>RowsPerStep = 400</code> for 2× faster scanning, <code>Formats = CsvOnly</code> to skip slow HTML files, "
+                    "<code>ScanColumns = false</code>, <code>FramesPerStep = 1</code>)."
+                )
+            body_html = (
+                "BepInEx and FM View Exporter are already installed in FM27, but your exporter config needs a 1-click update:<br><br>"
+                + "<br><br>".join(reasons)
+                + "<br><br>• Click <b>⚡ Write Fast-Scan Config Now</b> in <b>Setup → Tab 2</b> — either <b>right now</b> or <b>later</b> "
+                "via the top <b>Setup</b> button — to fix your config immediately without reinstalling BepInEx."
+            )
+            self._primary_ready_txt = "⚡ Go Back && Write Config"
+            self._primary_cd_prefix = "⚡ Go Back && Write Config"
+            self._skip_ready_txt = "Continue As-Is"
+            self._skip_cd_prefix = "Continue As-Is"
+            self._unlock_status_txt = "✓ Choose an option below."
+        elif has_core and not has_plugin:
+            self.setWindowTitle("FM View Exporter Plugin Missing — Please Read")
+            headline = "⚠️ FM View Exporter Plugin Is Not Installed Yet!"
+            body_html = (
+                "BepInEx is detected in your FM27 folder, but <b>FMViewExporter.dll</b> is not installed yet.<br><br>"
+                "• Without the plugin, you <b>CANNOT export your transferable / interested / in-game filtered player lists</b> "
+                "from FM27's in-game database filters into FMPY27 (<b>In-Game View</b>).<br><br>"
+                "• Click <b>⚡ Install FMViewExporter Plugin &amp; Fast Config</b> in <b>Setup → Tab 2</b> — either <b>right now</b> or <b>later</b> "
+                "via the top <b>Setup</b> button (placed cleanly into your existing <code>BepInEx/plugins/</code> without touching your BepInEx core or other mods)."
+            )
+            self._primary_ready_txt = "⚡ Go Back && Install Plugin"
+            self._primary_cd_prefix = "⚡ Go Back && Install Plugin"
+            self._skip_ready_txt = "Continue Without Plugin"
+            self._skip_cd_prefix = "Continue Without Plugin"
+            self._unlock_status_txt = "✓ Choose an option below."
+        else:
+            self.setWindowTitle("BepInEx Not Set Up — Please Read")
+            headline = "⚠️ BepInEx Is Not Installed Yet!"
+            body_html = (
+                "You haven't clicked <b>⚡ Auto-Setup &amp; Install BepInEx For Me</b> yet, and BepInEx is not set up in your FM27 folder.<br><br>"
+                "• Without clicking that button to install BepInEx, you <b>CANNOT export your transferable / interested / in-game filtered player lists</b> "
+                "from FM27's in-game database filters into FMPY27 (<b>In-Game View</b>).<br><br>"
+                "• You must click <b>⚡ Auto-Setup &amp; Install BepInEx For Me</b> in <b>Setup → Tab 2</b> — either <b>right now</b> or <b>later</b> "
+                "via the top <b>Setup</b> button — if you want to use in-game view exports."
+            )
+            self._primary_ready_txt = "⚡ Go Back && Auto-Setup"
+            self._primary_cd_prefix = "⚡ Go Back && Auto-Setup"
+            self._skip_ready_txt = "Continue Without BepInEx"
+            self._skip_cd_prefix = "Continue Without BepInEx"
+            self._unlock_status_txt = "✓ Choose an option below."
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        is_light = self.palette().window().color().lightness() > 140
+        warn_bg = "rgba(217, 119, 6, 0.11)" if is_light else "rgba(245, 158, 11, 0.14)"
+        warn_bd = "rgba(217, 119, 6, 0.55)" if is_light else "rgba(245, 158, 11, 0.60)"
+        title_col = "#92400e" if is_light else "#fcd34d"
+        body_col = "#1e293b" if is_light else "#f1f5f9"
+
+        box = QFrame(self)
+        box.setObjectName("BepSkipWarnBox")
+        box.setStyleSheet(
+            f"QFrame#BepSkipWarnBox {{ background-color: {warn_bg}; border: 1px solid {warn_bd}; border-radius: 8px; }}"
+        )
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(14, 12, 14, 12)
+        bl.setSpacing(8)
+
+        lbl_t = QLabel(headline, box)
+        lbl_t.setWordWrap(True)
+        lbl_t.setStyleSheet(f"color: {title_col}; font-size: 14.5px; font-weight: 800; background: transparent;")
+        bl.addWidget(lbl_t)
+
+        lbl_b = QLabel(body_html, box)
+        lbl_b.setTextFormat(Qt.TextFormat.RichText)
+        lbl_b.setWordWrap(True)
+        lbl_b.setStyleSheet(f"color: {body_col}; line-height: 1.45; background: transparent;")
+        bl.addWidget(lbl_b)
+        lay.addWidget(box)
+
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(8)
+        self.lbl_cd = QLabel(f"⏳ Please read carefully ({self._secs_left}s)…", self)
+        self.lbl_cd.setObjectName("PillWarn")
+        self.pb_cd = QProgressBar(self)
+        self.pb_cd.setRange(0, self.COUNTDOWN_SECONDS)
+        self.pb_cd.setValue(0)
+        self.pb_cd.setTextVisible(False)
+        self.pb_cd.setFixedSize(120, 10)
+        prog_row.addWidget(self.lbl_cd)
+        prog_row.addWidget(self.pb_cd)
+        prog_row.addStretch(1)
+        lay.addLayout(prog_row)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        self.btn_continue = QPushButton(f"{self._skip_cd_prefix} ({self._secs_left}s)", self)
+        self.btn_setup_now = QPushButton(f"{self._primary_cd_prefix} ({self._secs_left}s)", self)
+        self.btn_setup_now.setProperty("variant", "primary")
+        self.btn_continue.setEnabled(False)
+        self.btn_setup_now.setEnabled(False)
+        for b in (self.btn_continue, self.btn_setup_now):
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            b.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+            b.setMinimumHeight(34)
+        self.btn_continue.clicked.connect(self._choose_continue)
+        self.btn_setup_now.clicked.connect(self._choose_setup_now)
+        btns.addStretch(1)
+        btns.addWidget(self.btn_continue)
+        btns.addWidget(self.btn_setup_now)
+        lay.addLayout(btns)
+        self._fit_button_widths()
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def _fit_button_widths(self) -> None:
+        """Reserve generous width for both countdown and unlocked labels so button text never clips at any zoom."""
+        for btn, candidates in (
+            (self.btn_continue, (f"{self._skip_cd_prefix} (5s)", self._skip_ready_txt)),
+            (self.btn_setup_now, (f"{self._primary_cd_prefix} (5s)", self._primary_ready_txt)),
+        ):
+            f_meas = QFont(btn.font())
+            f_meas.setBold(True)
+            fm = QFontMetrics(f_meas)
+            max_w = max(fm.horizontalAdvance(t.replace("&&", "&")) for t in candidates) + 48
+            btn.setMinimumWidth(max_w)
+            btn.updateGeometry()
+        if self.layout() is not None:
+            self.layout().activate()
+        hint = self.sizeHint()
+        if hint.width() > self.width():
+            self.resize(hint.width() + 16, max(self.height(), hint.height()))
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._fit_button_widths()
+
+    def _tick(self) -> None:
+        if self._unlocked:
+            self._timer.stop()
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        self._secs_left = max(0, self._secs_left - 1)
+        self.pb_cd.setValue(self.COUNTDOWN_SECONDS - self._secs_left)
+        if self._secs_left <= 0:
+            self._unlocked = True
+            self._timer.stop()
+            self.lbl_cd.setObjectName("PillOk")
+            self.lbl_cd.setText(self._unlock_status_txt)
+            self.lbl_cd.style().unpolish(self.lbl_cd)
+            self.lbl_cd.style().polish(self.lbl_cd)
+            self.pb_cd.hide()
+            self.btn_continue.setText(self._skip_ready_txt)
+            self.btn_setup_now.setText(self._primary_ready_txt)
+            self.btn_continue.setEnabled(True)
+            self.btn_setup_now.setEnabled(True)
+            self._fit_button_widths()
+        else:
+            self.lbl_cd.setText(f"⏳ Please read carefully ({self._secs_left}s)…")
+            self.btn_continue.setText(f"{self._skip_cd_prefix} ({self._secs_left}s)")
+            self.btn_setup_now.setText(f"{self._primary_cd_prefix} ({self._secs_left}s)")
+
+    def _choose_setup_now(self) -> None:
+        if not self._unlocked:
+            return
+        self.choice = "setup_now"
+        self.accept()
+
+    def _choose_continue(self) -> None:
+        if not self._unlocked:
+            return
+        self.choice = "continue_without"
+        self.accept()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and not self._unlocked:
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def reject(self) -> None:
+        if not self._unlocked:
+            return
+        self.choice = "setup_now"
+        super().reject()
+
+    def done(self, r: int) -> None:
+        if hasattr(self, "_timer"):
+            self._timer.stop()
+        super().done(r)
+
+    def closeEvent(self, event: Any) -> None:
+        if not self._unlocked:
+            event.ignore()
+            return
+        if hasattr(self, "_timer"):
+            self._timer.stop()
+        super().closeEvent(event)
+
+
 class SetupWizardDialog(QDialog):
     setupSaved = Signal(dict)
+    STEP1_READ_SECONDS: int = 3
     FIRST_RUN_READ_SECONDS: int = 12
 
     def __init__(
@@ -2912,17 +3159,25 @@ class SetupWizardDialog(QDialog):
         self.state = state
         self.setup = copy.deepcopy(setup_payload)
         self._first_run: bool = bool(first_run and not self.setup.get("initialized"))
+        self._step1_seconds_left: int = self.STEP1_READ_SECONDS if self._first_run else 0
+        self._step1_done: bool = not self._first_run
         self._read_seconds_left: int = self.FIRST_RUN_READ_SECONDS if self._first_run else 0
+        self._step2_done: bool = not self._first_run
+        self._slides_seen: set[int] = set()
+        self._step3_done: bool = not self._first_run
         self._read_unlocked: bool = not self._first_run
+        self._auto_bep_clicked: bool = False
+        self._bep_skip_warn_acknowledged: bool = False
         self._init_persisted: bool = False
         self._mutated_setup: bool = False
         self._slide_idx = 1
         self._guide_os = str(self.setup.get("os_key") or "windows").lower()
         self._bep_worker: _BepInExInstallWorker | None = None
         self._bep_installing: bool = False
+        self._bep_banner_is_auto: bool = False
 
         self.setWindowTitle(
-            "FMPY27 First-Time Setup — Read BepInEx Guide" if self._first_run else "FMPY27 Setup Wizard"
+            "FMPY27 First-Time Setup — Step 1 of 3" if self._first_run else "FMPY27 Setup Wizard"
         )
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint)
         screen = QGuiApplication.primaryScreen()
@@ -2942,7 +3197,9 @@ class SetupWizardDialog(QDialog):
             _btn.setDefault(False)
         self._sync_from_setup(self.setup)
         if self._first_run:
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setTabEnabled(1, False)
+            self.tabs.setTabEnabled(2, False)
+            self.tabs.setCurrentIndex(0)
             self._sync_first_run_gate()
             self._read_timer.start()
 
@@ -2975,16 +3232,16 @@ class SetupWizardDialog(QDialog):
         self.lbl_read_gate.setObjectName("PillWarn")
         self.lbl_read_gate.setWordWrap(False)
         self.read_progress = QProgressBar(self)
-        self.read_progress.setRange(0, self.FIRST_RUN_READ_SECONDS)
+        self.read_progress.setRange(0, self.STEP1_READ_SECONDS)
         self.read_progress.setValue(0)
         self.read_progress.setTextVisible(False)
         self.read_progress.setFixedSize(110, 10)
-        self.btn_go_bep = QPushButton("Go to BepInEx Guide →", self)
-        self.btn_go_bep.setProperty("variant", "primary")
-        self.btn_go_bep.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.btn_step_action = QPushButton("Next Step →", self)
+        self.btn_step_action.setProperty("variant", "primary")
+        self.btn_step_action.clicked.connect(self._on_step_action_clicked)
         self.lbl_read_gate.setVisible(self._first_run)
         self.read_progress.setVisible(self._first_run)
-        self.btn_go_bep.setVisible(False)
+        self.btn_step_action.setVisible(False)
 
         self.btn_close = QPushButton("Skip for Now" if self._first_run else "Close", self)
         self.btn_save = QPushButton("Save Paths && Finish", self)
@@ -2994,7 +3251,7 @@ class SetupWizardDialog(QDialog):
 
         foot.addWidget(self.lbl_read_gate)
         foot.addWidget(self.read_progress)
-        foot.addWidget(self.btn_go_bep)
+        foot.addWidget(self.btn_step_action)
         foot.addStretch(1)
         foot.addWidget(self.btn_close)
         foot.addWidget(self.btn_save)
@@ -3016,10 +3273,11 @@ class SetupWizardDialog(QDialog):
         l1.addWidget(self.lbl_games_stat)
         r1 = QHBoxLayout()
         self.le_games = QLineEdit(c1)
+        self.le_games.editingFinished.connect(self._reprobe_live_paths)
         b_gb = QPushButton("Browse…", c1)
         b_gd = QPushButton("Auto-Detect", c1)
         b_gb.clicked.connect(lambda: self._browse_into(self.le_games, "Select FM27 Saves Folder"))
-        b_gd.clicked.connect(lambda: self.le_games.setText(self.setup.get("games_dir", {}).get("detected_default", "")))
+        b_gd.clicked.connect(self._autodetect_games_dir)
         r1.addWidget(self.le_games, 1)
         r1.addWidget(b_gb)
         r1.addWidget(b_gd)
@@ -3036,6 +3294,7 @@ class SetupWizardDialog(QDialog):
         l2.addWidget(self.lbl_exp_stat)
         r2 = QHBoxLayout()
         self.le_exports = QLineEdit(c2)
+        self.le_exports.editingFinished.connect(self._reprobe_live_paths)
         b_eb = QPushButton("Browse…", c2)
         b_eo = QPushButton("Open Folder", c2)
         b_eb.clicked.connect(lambda: self._browse_into(self.le_exports, "Select CSV Exports Folder"))
@@ -3082,11 +3341,11 @@ class SetupWizardDialog(QDialog):
         )
         d4.setTextFormat(Qt.TextFormat.RichText)
         d4.setWordWrap(True)
-        b_tab2 = QPushButton("Open Tab 2: BepInEx Auto-Setup →", c4)
-        b_tab2.setProperty("variant", "primary")
-        b_tab2.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.btn_step1_next = QPushButton("Open Tab 2: BepInEx Auto-Setup →", c4)
+        self.btn_step1_next.setProperty("variant", "primary")
+        self.btn_step1_next.clicked.connect(self._go_to_step2)
         l4.addWidget(d4, 1)
-        l4.addWidget(b_tab2)
+        l4.addWidget(self.btn_step1_next)
         lay.addWidget(c4)
 
         lay.addStretch(1)
@@ -3094,6 +3353,7 @@ class SetupWizardDialog(QDialog):
 
     def _build_step2(self) -> QWidget:
         scroll = QScrollArea(self)
+        self._step2_scroll = scroll
         scroll.setWidgetResizable(True)
         w = QWidget()
         lay = QVBoxLayout(w)
@@ -3167,11 +3427,12 @@ class SetupWizardDialog(QDialog):
         r_game = QHBoxLayout()
         self.le_fm_game = QLineEdit(ac)
         self.le_fm_game.setPlaceholderText("FM27 Game Install Folder (contains fm.exe, e.g. Steam\\steamapps\\common\\Football Manager 27)")
+        self.le_fm_game.editingFinished.connect(self._reprobe_live_paths)
         b_fmb = QPushButton("Browse…", ac)
         b_fmd = QPushButton("Auto-Detect", ac)
         b_open_fm = QPushButton("Open Folder", ac)
         b_fmb.clicked.connect(lambda: self._browse_into(self.le_fm_game, "Select Football Manager 27 Install Folder (contains fm.exe)"))
-        b_fmd.clicked.connect(lambda: self.le_fm_game.setText(self.setup.get("bepinex", {}).get("detected_fm_game_dir", "")))
+        b_fmd.clicked.connect(self._autodetect_fm_game_dir)
         b_open_fm.clicked.connect(self._open_fm_folder)
         r_game.addWidget(QLabel("FM27 Folder:", ac))
         r_game.addWidget(self.le_fm_game, 1)
@@ -3184,6 +3445,7 @@ class SetupWizardDialog(QDialog):
         self.le_hotkey = QLineEdit(ac)
         self.le_hotkey.setMaximumWidth(95)
         self.le_hotkey.setPlaceholderText("F8")
+        self.le_hotkey.editingFinished.connect(self._reprobe_live_paths)
         self.btn_auto_bep = QPushButton("⚡ Auto-Setup && Install BepInEx For Me", ac)
         self.btn_auto_bep.setProperty("variant", "primary")
         self.btn_auto_bep.setMinimumHeight(34)
@@ -3302,6 +3564,9 @@ class SetupWizardDialog(QDialog):
         self.lbl_slide_title = QLabel("", w)
         self.lbl_slide_title.setObjectName("CardTitle")
         self.lbl_slide_title.setWordWrap(True)
+        self.lbl_slides_progress = QLabel("", w)
+        self.lbl_slides_progress.setObjectName("PillWarn")
+        self.lbl_slides_progress.setVisible(self._first_run)
         b_prev = QPushButton("← Prev", w)
         b_next = QPushButton("Next →", w)
         b_zoom = QPushButton("⛶ Fullscreen Zoom", w)
@@ -3311,6 +3576,7 @@ class SetupWizardDialog(QDialog):
         b_next.clicked.connect(lambda: self._show_slide(self._slide_idx + 1))
         b_zoom.clicked.connect(self._open_slide_lightbox)
         nav.addWidget(self.lbl_slide_title, 1)
+        nav.addWidget(self.lbl_slides_progress)
         nav.addWidget(b_prev)
         nav.addWidget(b_next)
         nav.addWidget(b_zoom)
@@ -3353,8 +3619,77 @@ class SetupWizardDialog(QDialog):
     def _is_close_locked(self) -> bool:
         return bool(self._bep_installing or (self._first_run and not self._read_unlocked))
 
-    def _on_tab_changed(self, _idx: int) -> None:
-        if self._first_run and not self._read_unlocked:
+    def _go_to_step2(self) -> None:
+        if self._first_run and not self._step1_done:
+            self._nudge_lock_banner()
+            return
+        self.tabs.setTabEnabled(1, True)
+        self.tabs.setCurrentIndex(1)
+
+    def _next_unseen_slide(self) -> int:
+        for s in GUIDE_SLIDES:
+            i = int(s["index"])
+            if i not in self._slides_seen:
+                return i
+        return self._slide_idx
+
+    def _on_step_action_clicked(self) -> None:
+        if not self._first_run or self._read_unlocked:
+            return
+        if not self._step1_done:
+            self.tabs.setCurrentIndex(0)
+            return
+        if not self._step2_done:
+            self.tabs.setTabEnabled(1, True)
+            self.tabs.setCurrentIndex(1)
+            return
+        if not self._step3_done:
+            self.tabs.setTabEnabled(2, True)
+            if self.tabs.currentIndex() != 2:
+                self.tabs.setCurrentIndex(2)
+            else:
+                self._show_slide(self._next_unseen_slide())
+
+    def _mark_slide_seen(self, idx: int) -> None:
+        if not self._first_run:
+            return
+        if 1 <= int(idx) <= len(GUIDE_SLIDES):
+            self._slides_seen.add(int(idx))
+        if self._step1_done and self._step2_done and len(self._slides_seen) >= len(GUIDE_SLIDES):
+            self._step3_done = True
+            self._read_unlocked = True
+            self._read_timer.stop()
+            self.setWindowTitle("FMPY27 Setup Wizard")
+        self._sync_slide_pills()
+        self._sync_first_run_gate()
+
+    def _sync_slide_pills(self) -> None:
+        total = len(GUIDE_SLIDES)
+        if hasattr(self, "_slide_btns"):
+            for i, b in enumerate(self._slide_btns, 1):
+                base_pill = GUIDE_SLIDES[i - 1]["pill"]
+                if self._first_run and i in self._slides_seen:
+                    b.setText(f"✓ {base_pill}")
+                else:
+                    b.setText(base_pill)
+                b.setChecked(i == self._slide_idx)
+        if hasattr(self, "lbl_slides_progress") and self._first_run:
+            n_seen = len(self._slides_seen)
+            if n_seen >= total:
+                self.lbl_slides_progress.setObjectName("PillOk")
+                self.lbl_slides_progress.setText(f"✓ All {total}/{total} slides viewed")
+            else:
+                self.lbl_slides_progress.setObjectName("PillWarn")
+                self.lbl_slides_progress.setText(f"Slides viewed: {n_seen}/{total}")
+            self.lbl_slides_progress.style().unpolish(self.lbl_slides_progress)
+            self.lbl_slides_progress.style().polish(self.lbl_slides_progress)
+
+    def _on_tab_changed(self, idx: int) -> None:
+        if not self._first_run:
+            return
+        if idx == 2 and self._step2_done:
+            self._mark_slide_seen(self._slide_idx)
+        elif not self._read_unlocked:
             self._sync_first_run_gate()
 
     def _tick_first_run_timer(self) -> None:
@@ -3363,49 +3698,105 @@ class SetupWizardDialog(QDialog):
             return
         if not self.isVisible() or self.isMinimized():
             return
-        # Count down only while the user is reading Tab 2 (BepInEx) or Tab 3 (Export Guide).
-        if self.tabs.currentIndex() in (1, 2):
-            self._read_seconds_left = max(0, self._read_seconds_left - 1)
-            if self._read_seconds_left <= 0:
-                self._unlock_first_run_gate("✓ BepInEx guide reviewed — ready to finish.")
-                return
+        cur = self.tabs.currentIndex()
+        if not self._step1_done:
+            if cur == 0:
+                self._step1_seconds_left = max(0, self._step1_seconds_left - 1)
+                if self._step1_seconds_left <= 0:
+                    self._step1_done = True
+                    self.tabs.setTabEnabled(1, True)
+            self._sync_first_run_gate()
+            return
+        if not self._step2_done:
+            if cur == 1:
+                self._read_seconds_left = max(0, self._read_seconds_left - 1)
+                if self._read_seconds_left <= 0:
+                    self._complete_step2()
+                    return
+            self._sync_first_run_gate()
+            return
+        # Both timed steps done; Step 3 is slide-click driven.
+        self._read_timer.stop()
         self._sync_first_run_gate()
 
-    def _unlock_first_run_gate(self, status_msg: str) -> None:
+    def _complete_step2(self) -> None:
+        self._step1_done = True
+        self._step1_seconds_left = 0
+        self._step2_done = True
         self._read_seconds_left = 0
-        self._read_unlocked = True
         self._read_timer.stop()
-        self.setWindowTitle("FMPY27 Setup Wizard")
-        if hasattr(self, "lbl_read_gate"):
-            self.lbl_read_gate.setObjectName("PillOk")
-            self.lbl_read_gate.setText(status_msg)
-            self.lbl_read_gate.style().unpolish(self.lbl_read_gate)
-            self.lbl_read_gate.style().polish(self.lbl_read_gate)
-            self.lbl_read_gate.setVisible(True)
-        if hasattr(self, "read_progress"):
-            self.read_progress.setVisible(False)
-        if hasattr(self, "btn_go_bep"):
-            self.btn_go_bep.setVisible(False)
-        self._sync_footer_buttons()
+        self.tabs.setTabEnabled(1, True)
+        self.tabs.setTabEnabled(2, True)
+        if len(self._slides_seen) >= len(GUIDE_SLIDES):
+            self._step3_done = True
+            self._read_unlocked = True
+            self.setWindowTitle("FMPY27 Setup Wizard")
+        self._sync_first_run_gate()
 
     def _sync_first_run_gate(self) -> None:
         if not self._first_run:
             self._sync_footer_buttons()
             return
+        total_slides = len(GUIDE_SLIDES)
+        cur = self.tabs.currentIndex()
+        if hasattr(self, "btn_step1_next"):
+            if not self._step1_done:
+                self.btn_step1_next.setEnabled(False)
+                self.btn_step1_next.setText(f"Review Folders ({max(1, self._step1_seconds_left)}s)…")
+            else:
+                self.btn_step1_next.setEnabled(True)
+                self.btn_step1_next.setText("Continue to Step 2: BepInEx Auto-Setup →")
+
         if self._read_unlocked:
+            self.setWindowTitle("FMPY27 Setup Wizard")
+            self.lbl_read_gate.setObjectName("PillOk")
+            self.lbl_read_gate.setText("✓ All 3 setup steps reviewed — ready to finish.")
+            self.lbl_read_gate.style().unpolish(self.lbl_read_gate)
+            self.lbl_read_gate.style().polish(self.lbl_read_gate)
+            self.lbl_read_gate.setVisible(True)
+            self.read_progress.setVisible(False)
+            self.btn_step_action.setVisible(False)
             self._sync_footer_buttons()
             return
-        rem = max(1, int(self._read_seconds_left))
-        elapsed = self.FIRST_RUN_READ_SECONDS - self._read_seconds_left
-        self.read_progress.setValue(max(0, min(self.FIRST_RUN_READ_SECONDS, elapsed)))
-        self.read_progress.setVisible(True)
+
         self.lbl_read_gate.setObjectName("PillWarn")
-        if self.tabs.currentIndex() in (1, 2):
-            self.lbl_read_gate.setText(f"⏳ Read BepInEx guide ({rem}s)")
-            self.btn_go_bep.setVisible(False)
+        if not self._step1_done:
+            rem = max(1, int(self._step1_seconds_left))
+            self.setWindowTitle("FMPY27 First-Time Setup — Step 1 of 3: Folders & Facepack")
+            self.read_progress.setRange(0, self.STEP1_READ_SECONDS)
+            self.read_progress.setValue(max(0, self.STEP1_READ_SECONDS - self._step1_seconds_left))
+            self.read_progress.setVisible(True)
+            self.lbl_read_gate.setText(f"⏳ Step 1/3: Review Folders & Facepack ({rem}s)")
+            self.btn_step_action.setVisible(False)
+        elif not self._step2_done:
+            rem = max(1, int(self._read_seconds_left))
+            self.setWindowTitle("FMPY27 First-Time Setup — Step 2 of 3: BepInEx Guide")
+            self.read_progress.setRange(0, self.FIRST_RUN_READ_SECONDS)
+            self.read_progress.setValue(max(0, self.FIRST_RUN_READ_SECONDS - self._read_seconds_left))
+            self.read_progress.setVisible(True)
+            if cur == 1:
+                self.lbl_read_gate.setText(f"⏳ Step 2/3: Read BepInEx guide ({rem}s)")
+                self.btn_step_action.setVisible(False)
+            else:
+                self.lbl_read_gate.setText(f"✓ Step 1 done — open Tab 2: BepInEx ({rem}s)")
+                self.btn_step_action.setText("Go to Step 2: BepInEx →")
+                self.btn_step_action.setVisible(True)
         else:
-            self.lbl_read_gate.setText(f"⏸ Paused — open Tab 2 ({rem}s)")
-            self.btn_go_bep.setVisible(True)
+            n_seen = len(self._slides_seen)
+            self.setWindowTitle(f"FMPY27 First-Time Setup — Step 3 of 3: Export Slides ({n_seen}/{total_slides})")
+            self.read_progress.setRange(0, total_slides)
+            self.read_progress.setValue(n_seen)
+            self.read_progress.setVisible(True)
+            if cur != 2:
+                self.lbl_read_gate.setText(f"✓ Step 2 done — view all {total_slides} slides ({n_seen}/{total_slides})")
+                self.btn_step_action.setText("Go to Step 3: Export Slides →")
+                self.btn_step_action.setVisible(True)
+            else:
+                nxt = self._next_unseen_slide()
+                self.lbl_read_gate.setText(f"⏳ Step 3/3: View all {total_slides} Export Guide slides ({n_seen}/{total_slides})")
+                self.btn_step_action.setText(f"Next Slide ({nxt}/{total_slides}) →")
+                self.btn_step_action.setVisible(True)
+
         self.lbl_read_gate.style().unpolish(self.lbl_read_gate)
         self.lbl_read_gate.style().polish(self.lbl_read_gate)
         self.lbl_read_gate.setVisible(True)
@@ -3421,11 +3812,21 @@ class SetupWizardDialog(QDialog):
             self.btn_save.setText("Installing BepInEx…")
             return
         if self._first_run and not self._read_unlocked:
-            rem = max(1, int(self._read_seconds_left))
             self.btn_close.setEnabled(False)
             self.btn_save.setEnabled(False)
-            self.btn_close.setText(f"Locked ({rem}s)")
-            self.btn_save.setText(f"Read BepInEx Guide ({rem}s)…")
+            if not self._step1_done:
+                rem = max(1, int(self._step1_seconds_left))
+                self.btn_close.setText(f"Locked ({rem}s)")
+                self.btn_save.setText(f"Step 1/3 ({rem}s)…")
+            elif not self._step2_done:
+                rem = max(1, int(self._read_seconds_left))
+                self.btn_close.setText(f"Locked ({rem}s)")
+                self.btn_save.setText(f"Step 2/3 ({rem}s)…")
+            else:
+                n_seen = len(self._slides_seen)
+                tot = len(GUIDE_SLIDES)
+                self.btn_close.setText(f"Slides ({n_seen}/{tot})")
+                self.btn_save.setText(f"View Slides ({n_seen}/{tot})…")
         else:
             self.btn_close.setEnabled(True)
             self.btn_save.setEnabled(True)
@@ -3441,10 +3842,58 @@ class SetupWizardDialog(QDialog):
             self.lbl_read_gate.setVisible(True)
             return
         if self._first_run and not self._read_unlocked:
-            if self.tabs.currentIndex() not in (1, 2):
+            if not self._step1_done:
+                self.tabs.setCurrentIndex(0)
+                rem = max(1, int(self._step1_seconds_left))
+                self.lbl_read_gate.setText(f"🔒 Review Step 1 (Folders) first — {rem}s")
+            elif not self._step2_done:
+                self.tabs.setTabEnabled(1, True)
                 self.tabs.setCurrentIndex(1)
-            rem = max(1, int(self._read_seconds_left))
-            self.lbl_read_gate.setText(f"🔒 Read BepInEx guide first — unlocks in {rem}s")
+                rem = max(1, int(self._read_seconds_left))
+                self.lbl_read_gate.setText(f"🔒 Read Step 2 (BepInEx) first — {rem}s")
+            else:
+                self.tabs.setTabEnabled(2, True)
+                self.tabs.setCurrentIndex(2)
+                n_seen = len(self._slides_seen)
+                tot = len(GUIDE_SLIDES)
+                self.lbl_read_gate.setText(f"🔒 View all {tot} Export Guide slides first ({n_seen}/{tot})")
+
+    def _confirm_bepinex_skip_if_needed(self) -> bool:
+        """Force a 5s warning popup if user finishes/skips first run without BepInEx / fast-scan config ready."""
+        if not self._first_run or self._bep_skip_warn_acknowledged:
+            return True
+        self._reprobe_live_paths()
+        bep = self.setup.get("bepinex", {}) if isinstance(self.setup, dict) else {}
+        if self._auto_bep_clicked or bool(bep.get("fully_ready")):
+            return True
+        warn = _BepInExSkipWarnDialog(self, bep_status=bep)
+        try:
+            warn.exec()
+            choice = warn.choice
+            config_only = warn._config_only_fix
+        finally:
+            warn.hide()
+            warn.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        if choice == "continue_without":
+            self._bep_skip_warn_acknowledged = True
+            return True
+        # User chose to go back and fix BepInEx / config now
+        self.tabs.setTabEnabled(1, True)
+        self.tabs.setCurrentIndex(1)
+        if hasattr(self, "_step2_scroll"):
+            self._step2_scroll.verticalScrollBar().setValue(0)
+        if config_only and hasattr(self, "btn_write_cfg"):
+            self.btn_write_cfg.setFocus()
+            self.lbl_read_gate.setText("⚡ Click 'Write Fast-Scan Config Now' above to update your BepInEx config.")
+        elif hasattr(self, "btn_auto_bep"):
+            self.btn_auto_bep.setFocus()
+            self.lbl_read_gate.setText("⚡ Click 'Auto-Setup & Install BepInEx For Me' above to install now.")
+        self.lbl_read_gate.setObjectName("PillWarn")
+        self.lbl_read_gate.style().unpolish(self.lbl_read_gate)
+        self.lbl_read_gate.style().polish(self.lbl_read_gate)
+        self.lbl_read_gate.setVisible(True)
+        return False
 
     def _mark_initialized_silent(self) -> None:
         if not self._first_run or self._init_persisted:
@@ -3477,14 +3926,19 @@ class SetupWizardDialog(QDialog):
         slide = GUIDE_SLIDES[idx - 1]
         self.lbl_slide_title.setText(slide["title"])
         self.lbl_slide_cap.setText(slide["caption"])
-        for i, b in enumerate(self._slide_btns, 1):
-            b.setChecked(i == idx)
         self.slide_canvas.set_slide(slide)
+        if self._first_run and hasattr(self, "tabs") and self.tabs.currentIndex() == 2:
+            self._mark_slide_seen(idx)
+        else:
+            self._sync_slide_pills()
 
     def _open_slide_lightbox(self) -> None:
         lb = _SlideLightboxDialog(self._slide_idx, self)
         try:
             lb.exec()
+            if self._first_run and hasattr(self, "tabs") and self.tabs.currentIndex() == 2:
+                for seen_i in lb.seen_slides:
+                    self._slides_seen.add(int(seen_i))
             self._show_slide(lb.current_slide_idx)
         finally:
             lb.hide()
@@ -3509,6 +3963,8 @@ class SetupWizardDialog(QDialog):
         if self._is_close_locked():
             self._nudge_lock_banner()
             return
+        if not self._confirm_bepinex_skip_if_needed():
+            return
         if self._first_run and self._read_unlocked:
             self._mark_initialized_silent()
         super().reject()
@@ -3524,6 +3980,9 @@ class SetupWizardDialog(QDialog):
     def closeEvent(self, event: Any) -> None:
         if self._is_close_locked():
             self._nudge_lock_banner()
+            event.ignore()
+            return
+        if not self._confirm_bepinex_skip_if_needed():
             event.ignore()
             return
         if hasattr(self, "_read_timer"):
@@ -3573,29 +4032,107 @@ class SetupWizardDialog(QDialog):
         if "hotkey" not in keep:
             self.le_hotkey.setText(bep.get("hotkey", "F8"))
         self.txt_cfg_preview.setPlainText(bep.get("recommended_cfg", ""))
-        bep_ok = bool(bep.get("has_bepinex_core") or bep.get("has_bepinex"))
+        has_core = bool(bep.get("has_bepinex_core"))
+        has_plugin = bool(bep.get("has_plugin"))
+        cfg_matches = bool(bep.get("cfg_matches_exports"))
+        cfg_fast = bool(bep.get("cfg_fast_tweaks"))
+        fully_ready = bool(bep.get("fully_ready"))
+        bep_ok = bool(has_core or bep.get("has_bepinex"))
         checks = [
             f"FM27 Folder: {'✓' if bep.get('fm_exists') else '✕'}",
             f"BepInEx Loader: {'✓' if bep_ok else '✕'}",
-            f"FMViewExporter Plugin: {'✓' if bep.get('has_plugin') else '✕'}",
-            f"Exports Path: {'✓' if bep.get('cfg_matches_exports') else 'Pending'}",
-            f"Fast-Scan Tweaks (400 rows · CsvOnly): {'✓' if bep.get('cfg_fast_tweaks') else 'Pending'}",
+            f"FMViewExporter Plugin: {'✓' if has_plugin else '✕'}",
+            f"Exports Path: {'✓' if cfg_matches else 'Pending'}",
+            f"Fast-Scan Tweaks (400 rows · CsvOnly): {'✓' if cfg_fast else 'Pending'}",
             f"1-Col UID View: {'✓' if uv.get('installed') else 'Pending'}",
         ]
         self.lbl_bep_pills.setText("   ·   ".join(checks))
-        if hasattr(self, "btn_auto_bep") and not self._bep_installing:
-            if bep.get("fully_ready"):
+        if hasattr(self, "btn_auto_bep") and hasattr(self, "btn_write_cfg") and not self._bep_installing:
+            if fully_ready:
                 self.btn_auto_bep.setText("✓ Update Plugin / Reinstall BepInEx")
+                self.btn_auto_bep.setProperty("variant", "")
+                self.btn_write_cfg.setText("Write Config Only")
+                self.btn_write_cfg.setProperty("variant", "")
+                if self.lbl_bep_progress.isVisible() and self._bep_banner_is_auto:
+                    self.lbl_bep_progress.setObjectName("PillOk")
+                    self.lbl_bep_progress.setText("✓ BepInEx, FM View Exporter, Exports Path & Fast-Scan Speed Tweaks are all ready!")
+                    self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
+                    self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
+            elif has_core and has_plugin:
+                self.btn_auto_bep.setText("✓ Update Plugin / Reinstall BepInEx")
+                self.btn_auto_bep.setProperty("variant", "")
+                self.btn_write_cfg.setText("⚡ Write Fast-Scan Config Now")
+                self.btn_write_cfg.setProperty("variant", "primary")
+                issues: list[str] = []
+                if not cfg_matches:
+                    issues.append("Exports Path points to a different/old folder")
+                if not cfg_fast:
+                    issues.append("fast-scan speed tweaks (400 rows/step · CsvOnly) are not applied yet")
+                self._bep_banner_is_auto = True
+                self.lbl_bep_progress.setObjectName("PillWarn")
+                self.lbl_bep_progress.setText(
+                    f"⚠️ BepInEx is already installed, but {' and '.join(issues)} — click '⚡ Write Fast-Scan Config Now' above!"
+                )
+                self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
+                self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
+                self.lbl_bep_progress.show()
+            elif has_core:
+                self.btn_auto_bep.setText("⚡ Install FMViewExporter Plugin && Fast Config")
+                self.btn_auto_bep.setProperty("variant", "primary")
+                self.btn_write_cfg.setText("Write Config Only")
+                self.btn_write_cfg.setProperty("variant", "")
+                self._bep_banner_is_auto = True
+                self.lbl_bep_progress.setObjectName("PillOk")
+                self.lbl_bep_progress.setText(
+                    "✓ Existing BepInEx detected — Auto-Setup will place FMViewExporter.dll cleanly into BepInEx/plugins/ without touching your BepInEx core or other mods."
+                )
+                self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
+                self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
+                self.lbl_bep_progress.show()
             else:
                 self.btn_auto_bep.setText("⚡ Auto-Setup && Install BepInEx For Me")
+                self.btn_auto_bep.setProperty("variant", "primary")
+                self.btn_write_cfg.setText("Write Config Only")
+                self.btn_write_cfg.setProperty("variant", "")
+                if self._bep_banner_is_auto:
+                    self._bep_banner_is_auto = False
+                    self.lbl_bep_progress.hide()
+            for _b in (self.btn_auto_bep, self.btn_write_cfg):
+                _b.style().unpolish(_b)
+                _b.style().polish(_b)
         self._select_bep_os(self._guide_os)
         self._show_slide(self._slide_idx)
+
+    def _autodetect_games_dir(self) -> None:
+        self.le_games.setText(self.setup.get("games_dir", {}).get("detected_default", ""))
+        self._reprobe_live_paths()
+
+    def _autodetect_fm_game_dir(self) -> None:
+        self.le_fm_game.setText(self.setup.get("bepinex", {}).get("detected_fm_game_dir", ""))
+        self._reprobe_live_paths()
+
+    def _reprobe_live_paths(self) -> None:
+        """Re-probe BepInEx, plugin, speed tweaks, saves & views against the currently entered folder paths."""
+        if self._bep_installing:
+            return
+        try:
+            base_cfg = dict(getattr(self.state, "config", {}) or {})
+            base_cfg["games_dir"] = self.le_games.text().strip()
+            base_cfg["exports_dir"] = self.le_exports.text().strip() or DEFAULT_EXPORTS_REL
+            base_cfg["fm_game_dir"] = self.le_fm_game.text().strip()
+            base_cfg["bepinex_hotkey"] = self.le_hotkey.text().strip() or "F8"
+            base_cfg["facepack_dir"] = self.le_facepack.text().strip()
+            live_st = probe_setup_status(base_cfg)
+            self._sync_from_setup(live_st, preserve_keys={"games", "exports", "facepack", "fm_game", "hotkey"})
+        except Exception:
+            pass
 
     def _browse_into(self, target: QLineEdit, title: str) -> None:
         start = target.text().strip() or str(Path.home())
         chosen = QFileDialog.getExistingDirectory(self, title, start)
         if chosen:
             target.setText(chosen)
+            self._reprobe_live_paths()
 
     def _auto_install_uid_view(self) -> None:
         try:
@@ -3681,13 +4218,15 @@ class SetupWizardDialog(QDialog):
 
         force_full = False
         fm_path = resolve_app_path(fm_raw)
-        if has_bepinex_core(fm_path):
+        existing_core = has_bepinex_core(fm_path)
+        existing_plugin = (fm_path / "BepInEx" / "plugins" / "FMViewExporter" / "FMViewExporter.dll").is_file()
+        if existing_core and existing_plugin:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
-            box.setWindowTitle("BepInEx Already Installed")
-            box.setText("BepInEx is already installed in your FM27 folder.")
+            box.setWindowTitle("BepInEx & Plugin Already Installed")
+            box.setText("BepInEx and FMViewExporter are already installed in your FM27 folder.")
             box.setInformativeText(
-                "Choose 'Update Plugin & Config Only' to update FMViewExporter.dll + speed settings while keeping your existing BepInEx version and other mods intact, "
+                "Choose 'Update Plugin & Config Only' to safely update FMViewExporter.dll + speed settings while keeping your existing BepInEx version and other mods untouched, "
                 "or 'Full Reinstall' to replace the entire BepInEx bundle."
             )
             b_upd = box.addButton("Update Plugin && Config Only (Recommended)", QMessageBox.ButtonRole.AcceptRole)
@@ -3707,7 +4246,13 @@ class SetupWizardDialog(QDialog):
             "hotkey": self.le_hotkey.text().strip() or "F8",
             "force_full": force_full,
         }
-        self._set_bep_busy(True, "Starting automatic BepInEx + FM View Exporter setup…", 2)
+        self._auto_bep_clicked = True
+        start_msg = (
+            "Existing BepInEx detected — placing FMViewExporter.dll cleanly into BepInEx/plugins/…"
+            if (existing_core and not force_full)
+            else "Starting automatic BepInEx + FM View Exporter setup…"
+        )
+        self._set_bep_busy(True, start_msg, 2)
         w = _BepInExInstallWorker(self.state, payload)
         w.progressChanged.connect(self._on_bep_progress)
         w.finishedOk.connect(self._on_bep_install_done)
@@ -3744,19 +4289,31 @@ class SetupWizardDialog(QDialog):
             if info.get("needs_proton_override")
             else ""
         )
+        self._bep_banner_is_auto = False
         self.lbl_bep_progress.setObjectName("PillOk")
-        self.lbl_bep_progress.setText(
-            f"✓ Installed BepInEx + FM View Exporter {ver}{sha_txt} ({n_files} files) & wrote exporter config!"
-        )
+        plugin_only = info.get("mode") == "plugin_only"
+        if plugin_only:
+            self.lbl_bep_progress.setText(
+                f"✓ Existing BepInEx preserved — placed FM View Exporter {ver}{sha_txt} into BepInEx/plugins/ & wrote fast-scan config!"
+            )
+        else:
+            self.lbl_bep_progress.setText(
+                f"✓ Installed BepInEx + FM View Exporter {ver}{sha_txt} ({n_files} files) & wrote fast-scan config!"
+            )
         self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
         self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
         self.lbl_bep_progress.show()
-        if self._first_run and not self._read_unlocked:
-            self._unlock_first_run_gate("✓ BepInEx Auto-Setup complete — ready to finish!")
+        if self._first_run and not self._step2_done:
+            self._complete_step2()
+        mode_hdr = (
+            f"Existing BepInEx installation preserved — FM View Exporter ({ver}){sha_txt} was placed cleanly into BepInEx/plugins/FMViewExporter/ without modifying your BepInEx core or other mods!"
+            if plugin_only
+            else f"BepInEx 6 + FM View Exporter ({ver}){sha_txt} has been automatically installed and configured!"
+        )
         QMessageBox.information(
             self,
-            "BepInEx Installed Successfully",
-            f"BepInEx 6 + FM View Exporter ({ver}){sha_txt} has been automatically installed and configured!\n\n"
+            "BepInEx Setup Complete",
+            f"{mode_hdr}\n\n"
             f"• FM27 folder: {info.get('fm_game_dir', '')}\n"
             f"• Exporter config: {info.get('cfg_path', '')}\n"
             f"• Fast-scan tweaks applied: RowsPerStep = 400 (2× speed), Formats = CsvOnly, ScanColumns = false, FramesPerStep = 1, Export = {self.le_hotkey.text().strip() or 'F8'}"
@@ -3769,6 +4326,7 @@ class SetupWizardDialog(QDialog):
     def _on_bep_install_failed(self, err: str) -> None:
         self._detach_bep_worker()
         self._set_bep_busy(False)
+        self._bep_banner_is_auto = False
         self.lbl_bep_progress.setObjectName("PillWarn")
         self.lbl_bep_progress.setText(f"Auto-Setup could not finish: {err.splitlines()[0] if err else 'Unknown error'}")
         self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
@@ -3785,7 +4343,13 @@ class SetupWizardDialog(QDialog):
             })
             self._mutated_setup = True
             self._sync_from_setup(res["setup"], preserve_keys={"games", "facepack"})
-            QMessageBox.information(self, "BepInEx Config Written", f"Saved exporter config to:\n{res['cfg_path']}")
+            QMessageBox.information(
+                self,
+                "BepInEx Fast-Scan Config Written",
+                f"Saved speed-tuned exporter config to:\n{res['cfg_path']}\n\n"
+                "Applied: OutputFolder → this FMPY27 folder's exports, RowsPerStep = 400 (2× speed), "
+                "Formats = CsvOnly, ScanColumns = false, FramesPerStep = 1.",
+            )
         except Exception as exc:
             QMessageBox.warning(self, "Write Config Failed", str(exc))
 
@@ -3803,6 +4367,8 @@ class SetupWizardDialog(QDialog):
     def _save_paths(self) -> None:
         if self._is_close_locked():
             self._nudge_lock_banner()
+            return
+        if not self._confirm_bepinex_skip_if_needed():
             return
         try:
             res = self.state.save_setup_config({
