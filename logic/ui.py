@@ -108,6 +108,8 @@ from setup_helper import (
     SLIDES_DIR,
     VIEWS_DIR,
     FacepackResolver,
+    auto_install_bepinex,
+    detect_fm_game_dir,
     install_uid_view,
     open_folder_in_os,
     pick_folder,
@@ -2454,6 +2456,7 @@ class AnalyzerState:
             exp_dir = resolve_app_path(raw_exports, DEFAULT_EXPORTS_REL)
             cfg_path = write_bepinex_cfg(fm_dir, exp_dir, hotkey=hotkey)
 
+            old_exports = resolve_exports_dir(self.config)
             disk = core_analyze.load_config(CONFIG_PATH)
             with self._meta_lock:
                 self.config["fm_game_dir"] = raw_game
@@ -2463,7 +2466,72 @@ class AnalyzerState:
             disk["exports_dir"] = raw_exports
             disk["bepinex_hotkey"] = hotkey
             _write_json(CONFIG_PATH, disk)
+            new_exports = resolve_exports_dir(self.config)
+            if self._exp_watcher is not None and new_exports != old_exports:
+                self._exp_watcher.stop()
+                self._exp_watcher = _ExportDirWatcher([new_exports], self._refresh_exports_cache)
+                self._exp_watcher.start()
+                self._refresh_exports_cache()
             return {"ok": True, "cfg_path": str(cfg_path), "setup": self.setup_payload()}
+
+    def auto_install_bepinex(
+        self,
+        payload: dict[str, Any],
+        *,
+        on_progress: Any = None,
+    ) -> dict[str, Any]:
+        with self._meta_lock:
+            cfg_snap = copy.deepcopy(self.config)
+        raw_game = str(payload.get("fm_game_dir") or cfg_snap.get("fm_game_dir") or "").strip()
+        if not raw_game:
+            detected = detect_fm_game_dir()
+            if detected is not None:
+                raw_game = str(detected)
+        if not raw_game:
+            raise ValueError("Please select your Football Manager 27 install folder first (contains fm.exe).")
+        raw_exports = str(payload.get("exports_dir") or cfg_snap.get("exports_dir") or DEFAULT_EXPORTS_REL).strip()
+        raw_games = str(payload.get("games_dir") or cfg_snap.get("games_dir") or "").strip()
+        hotkey = str(payload.get("hotkey") or cfg_snap.get("bepinex_hotkey") or "F8").strip() or "F8"
+        force_full = bool(payload.get("force_full", False))
+        if raw_games:
+            cfg_snap["games_dir"] = raw_games
+        cfg_snap["exports_dir"] = raw_exports
+        fm_dir = resolve_app_path(raw_game)
+        exp_dir = resolve_app_path(raw_exports, DEFAULT_EXPORTS_REL)
+
+        # Perform network download & extraction outside self._lock so UI/queries stay responsive.
+        res = auto_install_bepinex(
+            fm_dir,
+            exp_dir,
+            cfg=cfg_snap,
+            hotkey=hotkey,
+            force_full=force_full,
+            install_view=True,
+            on_progress=on_progress,
+        )
+
+        with self._lock:
+            old_exports = resolve_exports_dir(self.config)
+            disk = core_analyze.load_config(CONFIG_PATH)
+            with self._meta_lock:
+                self.config["fm_game_dir"] = raw_game
+                self.config["exports_dir"] = raw_exports
+                self.config["bepinex_hotkey"] = hotkey
+                if raw_games:
+                    self.config["games_dir"] = raw_games
+            disk["fm_game_dir"] = raw_game
+            disk["exports_dir"] = raw_exports
+            disk["bepinex_hotkey"] = hotkey
+            if raw_games:
+                disk["games_dir"] = raw_games
+            _write_json(CONFIG_PATH, disk)
+            new_exports = resolve_exports_dir(self.config)
+            if self._exp_watcher is not None and new_exports != old_exports:
+                self._exp_watcher.stop()
+                self._exp_watcher = _ExportDirWatcher([new_exports], self._refresh_exports_cache)
+                self._exp_watcher.start()
+                self._refresh_exports_cache()
+            return {**res, "setup": self.setup_payload()}
 
     def saves_payload(self) -> dict[str, Any]:
         return {"saves": self.list_saves()}
@@ -4720,6 +4788,13 @@ def make_handler(
                     try:
                         res = state.write_bepinex_config(payload)
                     except (ValueError, OSError) as exc:
+                        self._send_json({"error": str(exc)}, 400)
+                    else:
+                        self._send_json(res)
+                elif parsed.path == "/api/setup/auto_install_bepinex":
+                    try:
+                        res = state.auto_install_bepinex(payload)
+                    except (ValueError, OSError, RuntimeError) as exc:
                         self._send_json({"error": str(exc)}, 400)
                     else:
                         self._send_json(res)

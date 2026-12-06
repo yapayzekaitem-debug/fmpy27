@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -70,7 +71,15 @@ from qt_ui.columns import (
     is_col_hidden_by_privacy,
     is_col_masked_by_privacy,
 )
-from setup_helper import DEFAULT_EXPORTS_REL, SLIDES_DIR, VIEWS_DIR, install_uid_view, open_folder_in_os, resolve_app_path
+from setup_helper import (
+    DEFAULT_EXPORTS_REL,
+    SLIDES_DIR,
+    VIEWS_DIR,
+    has_bepinex_core,
+    install_uid_view,
+    open_folder_in_os,
+    resolve_app_path,
+)
 
 _SLIDE_PALETTE: dict[str, dict[str, Any]] = {
     "red":   {"stroke": QColor("#ff5a65"), "fill": QColor(255, 90, 101, 44), "badge": QColor("#e53945")},
@@ -293,7 +302,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
                 "lines": [
                     "Runs this <10,000 slice. Export multiple",
                     "slices and merge them all together inside",
-                    "FMPY27's Import CSV dropdown!",
+                    "FMPY27's In-Game View dropdown!",
                 ],
             },
         ],
@@ -306,8 +315,8 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
             "<b>6,909 Players Found</b> — <code>(First 10000 Shown)</code> is gone, meaning 100% of matching "
             "players are in the table! Press <b>F8</b> (or <b>F9</b>) and keep <b>hands off mouse &amp; keyboard</b> "
             "until scrolling stops. Your CSV lands directly inside <code>FMPY27/logic/exports</code> and "
-            "appears live in <b>Import CSV</b>. Need more slices? Click <b>Edit Search (1)</b>, export the next "
-            "slice, then check multiple files in Import CSV → <b>Apply Selected</b> to merge them!"
+            "appears live in <b>In-Game View</b>. Need more slices? Click <b>Edit Search (1)</b>, export the next "
+            "slice, then check multiple files in In-Game View → <b>Apply Selection</b> to merge them!"
         ),
         "boxes": [
             {"x": 32, "y": 190, "w": 412, "h": 38, "color": "green"},
@@ -332,7 +341,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
                 "title": "Press F8 (or F9) now — hands off mouse & keyboard!",
                 "lines": [
                     "FM View Exporter auto-scrolls from top to bottom and saves a tiny CSV",
-                    "straight into FMPY27/logic/exports/ (appears live in Import CSV).",
+                    "straight into FMPY27/logic/exports/ (appears live in In-Game View).",
                     "Wait until scrolling finishes (or 'Export fertig' in BepInEx/LogOutput.log).",
                 ],
             },
@@ -342,7 +351,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
                 "lines": [
                     "Click Edit Search (1) for the next slice,",
                     "press F8 again, then check multiple CSVs",
-                    "in Import CSV → Apply Selected to merge",
+                    "in In-Game View → Apply Selection to merge",
                     "all slices into one combined player pool!",
                 ],
             },
@@ -355,24 +364,24 @@ GUIDE_SLIDE_CAPTIONS = tuple(s["title"] for s in GUIDE_SLIDES)
 _BEPINEX_OS_GUIDES: dict[str, str] = {
     "windows": (
         "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
-        "<li>Click <b>Download FM View Exporter ↗</b> above and grab the latest <code>FMViewExporter-&lt;ver&gt;-setup.exe</code> (or full <code>.zip</code>).</li>"
-        "<li>Run the installer pointing to your FM27 folder (or extract the zip next to <code>fm.exe</code> so <code>winhttp.dll</code> and <code>BepInEx/</code> sit beside it).</li>"
-        "<li>Launch FM27 once (first launch initializes BepInEx in ~1–2 min), then click <b>Auto-Configure Exporter</b> below.</li>"
+        "<li><b>1-Click Install:</b> Select your FM27 folder above (auto-detected for Steam/Epic/Xbox) and click <b>⚡ Auto-Setup &amp; Install BepInEx For Me</b>. FMPY27 installs BepInEx + FM View Exporter, applies all fast-scan tweaks (<code>RowsPerStep=400</code>, <code>CsvOnly</code>, <code>F8</code> → <code>logic/exports</code>), and installs the 1-Column UID view automatically.</li>"
+        "<li><b>Already have BepInEx?</b> Clicking Auto-Setup lets you update just the plugin &amp; fast-scan config without overwriting your existing BepInEx version, or click <b>Write Config Only</b> to apply FMPY27's speed tweaks.</li>"
+        "<li><b>First FM27 launch:</b> Start FM27 once (first launch initializes BepInEx in ~1–2 min). Then open FM27's Player Database, apply your in-game Transferable / Loanable filters, select the 1-column UID view, and press <b>F8</b> (see Tab 3 for 6 visual slides).</li>"
         "</ol>"
     ),
     "linux": (
         "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
-        "<li>Click <b>Download FM View Exporter ↗</b> above, grab the Windows <code>.zip</code>, and extract it next to <code>fm.exe</code> (<code>steamapps/common/Football Manager 27</code>).</li>"
-        "<li>In Steam → FM27 → <i>Properties → General → Launch Options</i>, paste:<br>"
+        "<li><b>Auto-Setup works with Steam Proton:</b> Click <b>⚡ Auto-Setup &amp; Install BepInEx For Me</b> above (make sure your FM27 folder points to <code>steamapps/common/Football Manager 27</code>). Wine's <code>Z:\\...</code> path to <code>logic/exports</code> is configured automatically.</li>"
+        "<li><b>Required Steam Launch Option:</b> In Steam → FM27 → <i>Properties → General → Launch Options</i>, paste:<br>"
         "<code>WINEDLLOVERRIDES=\"winhttp=n,b\" %command%</code></li>"
-        "<li>Click <b>Auto-Configure Exporter</b> below — Wine's <code>Z:\\...</code> path to <code>logic/exports</code> is written automatically.</li>"
+        "<li>Launch FM27 once to initialize BepInEx (~1–2 min), then press <b>F8</b> on your filtered in-game database view to export directly into FMPY27.</li>"
         "</ol>"
     ),
     "macos": (
         "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
-        "<li><b>Full <code>.fm</code> save scouting works 100% natively on macOS</b> without any mod.</li>"
-        "<li><b>CrossOver / Whisky (Windows FM27):</b> extract the Windows zip beside <code>fm.exe</code>, add <code>winhttp</code> override (<code>native,builtin</code>), then use Auto-Configure below.</li>"
-        "<li><b>Native macOS FM27:</b> use BepInEx 6 IL2CPP (<code>run_bepinex.sh</code> / <code>libdoorstop.dylib</code>) with <code>FMViewExporter.dll</code> in <code>BepInEx/plugins/FMViewExporter/</code>.</li>"
+        "<li><b>Full <code>.fm</code> save scouting works 100% natively on macOS</b> (Apple Silicon &amp; Intel) without BepInEx — attributes, CA/PA, clubs, and stats all work out of the box.</li>"
+        "<li><b>CrossOver / Whisky / Parallels (Windows FM27):</b> Select your Windows FM27 folder containing <code>fm.exe</code> and click <b>⚡ Auto-Setup &amp; Install BepInEx For Me</b> above (your macOS exports path is automatically mapped to Wine's <code>Z:\\Users\\...</code>), then add a <code>winhttp</code> DLL override (<code>native,builtin</code>).</li>"
+        "<li><b>Native macOS FM27 (<code>.app</code>):</b> The FM View Exporter BepInEx plugin relies on Windows <code>user32.dll</code> hotkeys and does not run inside the native macOS <code>.app</code> bundle — use native <code>.fm</code> save scouting or CrossOver/Whisky if you need in-game <code>F8</code> transferable list exports.</li>"
         "</ol>"
     ),
 }
@@ -2855,26 +2864,87 @@ class _SlideLightboxDialog(QDialog):
         super().closeEvent(event)
 
 
+_ACTIVE_SETUP_WORKERS: set[QThread] = set()
+
+
+class _BepInExInstallWorker(QThread):
+    progressChanged = Signal(str, int)
+    finishedOk = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, state: Any, payload: dict[str, Any]) -> None:
+        super().__init__(None)
+        self._state = state
+        self._payload = dict(payload)
+        self.finished.connect(self._on_thread_finished)
+
+    def run(self) -> None:
+        st = self._state
+        payload = self._payload
+        self._state = None
+        try:
+            res = st.auto_install_bepinex(
+                payload,
+                on_progress=lambda msg, pct: self.progressChanged.emit(str(msg), int(pct)),
+            )
+            self.finishedOk.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+    def _on_thread_finished(self) -> None:
+        _ACTIVE_SETUP_WORKERS.discard(self)
+        self.deleteLater()
+
+
 class SetupWizardDialog(QDialog):
     setupSaved = Signal(dict)
+    FIRST_RUN_READ_SECONDS: int = 12
 
-    def __init__(self, state: Any, setup_payload: dict[str, Any], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        state: Any,
+        setup_payload: dict[str, Any],
+        parent: QWidget | None = None,
+        *,
+        first_run: bool = False,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("FMPY27 Setup Wizard")
+        self.state = state
+        self.setup = copy.deepcopy(setup_payload)
+        self._first_run: bool = bool(first_run and not self.setup.get("initialized"))
+        self._read_seconds_left: int = self.FIRST_RUN_READ_SECONDS if self._first_run else 0
+        self._read_unlocked: bool = not self._first_run
+        self._init_persisted: bool = False
+        self._mutated_setup: bool = False
+        self._slide_idx = 1
+        self._guide_os = str(self.setup.get("os_key") or "windows").lower()
+        self._bep_worker: _BepInExInstallWorker | None = None
+        self._bep_installing: bool = False
+
+        self.setWindowTitle(
+            "FMPY27 First-Time Setup — Read BepInEx Guide" if self._first_run else "FMPY27 Setup Wizard"
+        )
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint)
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
             ag = screen.availableGeometry()
-            self.resize(min(1160, int(ag.width() * 0.86)), min(820, int(ag.height() * 0.86)))
+            self.resize(min(1180, int(ag.width() * 0.88)), min(850, int(ag.height() * 0.88)))
         else:
-            self.resize(1080, 760)
-        self.state = state
-        self.setup = copy.deepcopy(setup_payload)
-        self._slide_idx = 1
-        self._guide_os = str(self.setup.get("os_key") or "windows").lower()
+            self.resize(1100, 780)
+
+        self._read_timer = QTimer(self)
+        self._read_timer.setInterval(1000)
+        self._read_timer.timeout.connect(self._tick_first_run_timer)
 
         self._build_ui()
+        for _btn in self.findChildren(QPushButton):
+            _btn.setAutoDefault(False)
+            _btn.setDefault(False)
         self._sync_from_setup(self.setup)
+        if self._first_run:
+            self.tabs.setCurrentIndex(1)
+            self._sync_first_run_gate()
+            self._read_timer.start()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -2894,19 +2964,40 @@ class SetupWizardDialog(QDialog):
 
         self.tabs = QTabWidget(self)
         self.tabs.addTab(self._build_step1(), "1. Folders && Facepack")
-        self.tabs.addTab(self._build_step2(), "2. BepInEx && 1-Column UID View")
+        self.tabs.addTab(self._build_step2(), "2. BepInEx Auto-Setup && Guide (Important)")
         self.tabs.addTab(self._build_step3(), "3. Export Guide (6 Slides)")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, 1)
 
         foot = QHBoxLayout()
-        b_cancel = QPushButton("Close", self)
-        b_save = QPushButton("Save Paths && Finish", self)
-        b_save.setProperty("variant", "primary")
-        b_cancel.clicked.connect(self.reject)
-        b_save.clicked.connect(self._save_paths)
+        foot.setSpacing(8)
+        self.lbl_read_gate = QLabel("", self)
+        self.lbl_read_gate.setObjectName("PillWarn")
+        self.lbl_read_gate.setWordWrap(False)
+        self.read_progress = QProgressBar(self)
+        self.read_progress.setRange(0, self.FIRST_RUN_READ_SECONDS)
+        self.read_progress.setValue(0)
+        self.read_progress.setTextVisible(False)
+        self.read_progress.setFixedSize(110, 10)
+        self.btn_go_bep = QPushButton("Go to BepInEx Guide →", self)
+        self.btn_go_bep.setProperty("variant", "primary")
+        self.btn_go_bep.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.lbl_read_gate.setVisible(self._first_run)
+        self.read_progress.setVisible(self._first_run)
+        self.btn_go_bep.setVisible(False)
+
+        self.btn_close = QPushButton("Skip for Now" if self._first_run else "Close", self)
+        self.btn_save = QPushButton("Save Paths && Finish", self)
+        self.btn_save.setProperty("variant", "primary")
+        self.btn_close.clicked.connect(self.reject)
+        self.btn_save.clicked.connect(self._save_paths)
+
+        foot.addWidget(self.lbl_read_gate)
+        foot.addWidget(self.read_progress)
+        foot.addWidget(self.btn_go_bep)
         foot.addStretch(1)
-        foot.addWidget(b_cancel)
-        foot.addWidget(b_save)
+        foot.addWidget(self.btn_close)
+        foot.addWidget(self.btn_save)
         root.addLayout(foot)
 
     def _build_step1(self) -> QWidget:
@@ -2976,6 +3067,28 @@ class SetupWizardDialog(QDialog):
         r3.addWidget(b_fc)
         l3.addLayout(r3)
         lay.addWidget(c3)
+
+        # Reminder banner linking straight to Tab 2 BepInEx Auto-Setup
+        c4 = QFrame(w)
+        c4.setObjectName("InfoBox")
+        l4 = QHBoxLayout(c4)
+        l4.setContentsMargins(12, 10, 12, 10)
+        l4.setSpacing(10)
+        d4 = QLabel(
+            "<b>⚠️ Want to scout only players interested in transferring or loaning to your club?</b><br>"
+            "Without <b>BepInEx (FM View Exporter)</b>, you cannot export your Transferable / Interested player list "
+            "using FM27's in-game database filters. Use Tab 2 for <b>1-Click Automatic Setup</b>.",
+            c4,
+        )
+        d4.setTextFormat(Qt.TextFormat.RichText)
+        d4.setWordWrap(True)
+        b_tab2 = QPushButton("Open Tab 2: BepInEx Auto-Setup →", c4)
+        b_tab2.setProperty("variant", "primary")
+        b_tab2.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        l4.addWidget(d4, 1)
+        l4.addWidget(b_tab2)
+        lay.addWidget(c4)
+
         lay.addStretch(1)
         return w
 
@@ -2987,46 +3100,128 @@ class SetupWizardDialog(QDialog):
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(10)
 
-        # Card 0: Why BepInEx + FM View Exporter (clear comparison banner)
-        cmp_row = QHBoxLayout()
-        cmp_row.setSpacing(10)
-        cmp_l = QFrame(w)
-        cmp_l.setObjectName("Card")
-        cl_l = QVBoxLayout(cmp_l)
-        cl_l.setContentsMargins(10, 8, 10, 8)
-        cl_l.addWidget(QLabel("<b>Other Scout Tools (Save File Only)</b>", cmp_l))
-        d_cl = QLabel(
-            "Read CA/PA &amp; attributes from <code>.fm</code> saves, but <b>cannot use FM27's live in-game Transferable / Loanable filters</b> "
-            "(player interest is calculated live in the FM UI, not stored statically in saves).",
-            cmp_l,
-        )
-        d_cl.setWordWrap(True)
-        d_cl.setObjectName("MutedLabel")
-        cl_l.addWidget(d_cl)
+        is_light = self.palette().window().color().lightness() > 140
+        warn_bg = "rgba(217, 119, 6, 0.11)" if is_light else "rgba(245, 158, 11, 0.13)"
+        warn_bd = "rgba(217, 119, 6, 0.55)" if is_light else "rgba(245, 158, 11, 0.55)"
+        warn_title_col = "#92400e" if is_light else "#fcd34d"
+        warn_txt_col = "#1e293b" if is_light else "#f1f5f9"
 
-        cmp_r = QFrame(w)
-        cmp_r.setObjectName("InfoBox")
-        cl_r = QVBoxLayout(cmp_r)
-        cl_r.setContentsMargins(10, 8, 10, 8)
-        cl_r.addWidget(QLabel("<b>FMPY27 (Save + BepInEx CSV)</b>", cmp_r))
-        d_cr = QLabel(
-            "Connects both: the read-only <b>FM View Exporter</b> mod exports your live in-game <i>Interested in Transfer / Loan</i> "
-            "<code>Unique ID</code> list into <code>logic/exports</code>, and we merge it with full <code>.fm</code> save data.",
-            cmp_r,
+        # Card 0: Explicit High-Visibility Warning explaining WHY BepInEx is required
+        warn_box = QFrame(w)
+        warn_box.setObjectName("BepWarnBox")
+        warn_box.setStyleSheet(
+            f"QFrame#BepWarnBox {{ background-color: {warn_bg}; border: 1px solid {warn_bd}; border-radius: 8px; }}"
         )
-        d_cr.setWordWrap(True)
-        cl_r.addWidget(d_cr)
-        cmp_row.addWidget(cmp_l, 1)
-        cmp_row.addWidget(cmp_r, 1)
-        lay.addLayout(cmp_row)
+        wl = QVBoxLayout(warn_box)
+        wl.setContentsMargins(12, 10, 12, 10)
+        wl.setSpacing(5)
+        wt = QLabel("⚠️ IMPORTANT: Without BepInEx, You Cannot Export FM27's In-Game Transferable / Filtered Player Lists", warn_box)
+        wt.setWordWrap(True)
+        wt.setStyleSheet(f"color: {warn_title_col}; font-weight: 800; font-size: 13.5px; background: transparent;")
+        wl.addWidget(wt)
+        wb = QLabel(
+            "Football Manager 27 calculates <b>Transfer / Loan Interest</b>, <b>Scouting Range</b>, and <b>In-Game Database Filters</b> "
+            "live inside the game UI — they are <b>NOT stored inside <code>.fm</code> save files</b>.<br>"
+            "• <b>Without BepInEx:</b> You can still open <code>.fm</code> saves directly (full database, attributes, CA/PA, clubs, stats), "
+            "<b>but you CANNOT export your transferable / interested / in-game filtered player lists</b> from FM27.<br>"
+            "• <b>With BepInEx (FM View Exporter):</b> Press <b>one hotkey (F8)</b> on any FM27 Player Database, Recruitment Focus, or Shortlist screen "
+            "to export your exact filtered transferable list into FMPY27. <i>(100% read-only, offline, never touches your save.)</i>",
+            warn_box,
+        )
+        wb.setTextFormat(Qt.TextFormat.RichText)
+        wb.setWordWrap(True)
+        wb.setStyleSheet(f"color: {warn_txt_col}; line-height: 1.45; background: transparent;")
+        wl.addWidget(wb)
+        lay.addWidget(warn_box)
 
-        # Card 1: One-Time BepInEx Install Instructions (Windows / macOS / Linux + Download Link)
+        # Card 1: 1-Click Automatic BepInEx + FMViewExporter + Config + UID View Installer
+        ac = QFrame(w)
+        ac.setObjectName("InfoBox")
+        al = QVBoxLayout(ac)
+        al.setContentsMargins(12, 10, 12, 10)
+        al.setSpacing(8)
+
+        at_row = QHBoxLayout()
+        at = QLabel("1. ⚡ Automatic BepInEx Setup (Install & Configure Everything For Me)", ac)
+        at.setObjectName("CardTitle")
+        at_row.addWidget(at)
+        at_row.addStretch(1)
+        al.addLayout(at_row)
+
+        ad = QLabel(
+            "Automatically downloads the official SHA-256 verified <b>BepInEx 6 IL2CPP + FM View Exporter</b> bundle from GitHub, "
+            "installs it into your FM27 folder, writes <code>de.electrohugin.fmviewexporter.cfg</code> with fast-scan speed tweaks "
+            "(<code>RowsPerStep=400</code>, <code>CsvOnly</code>, <code>ScanColumns=false</code>, <code>FramesPerStep=1</code>, <code>F8</code> → <code>logic/exports</code>), "
+            "and installs the bundled <b>1-Column Unique ID View</b> — zero manual editing needed.",
+            ac,
+        )
+        ad.setTextFormat(Qt.TextFormat.RichText)
+        ad.setWordWrap(True)
+        ad.setObjectName("MutedLabel")
+        al.addWidget(ad)
+
+        self.lbl_bep_pills = QLabel("", ac)
+        self.lbl_bep_pills.setWordWrap(True)
+        al.addWidget(self.lbl_bep_pills)
+
+        r_game = QHBoxLayout()
+        self.le_fm_game = QLineEdit(ac)
+        self.le_fm_game.setPlaceholderText("FM27 Game Install Folder (contains fm.exe, e.g. Steam\\steamapps\\common\\Football Manager 27)")
+        b_fmb = QPushButton("Browse…", ac)
+        b_fmd = QPushButton("Auto-Detect", ac)
+        b_open_fm = QPushButton("Open Folder", ac)
+        b_fmb.clicked.connect(lambda: self._browse_into(self.le_fm_game, "Select Football Manager 27 Install Folder (contains fm.exe)"))
+        b_fmd.clicked.connect(lambda: self.le_fm_game.setText(self.setup.get("bepinex", {}).get("detected_fm_game_dir", "")))
+        b_open_fm.clicked.connect(self._open_fm_folder)
+        r_game.addWidget(QLabel("FM27 Folder:", ac))
+        r_game.addWidget(self.le_fm_game, 1)
+        r_game.addWidget(b_fmb)
+        r_game.addWidget(b_fmd)
+        r_game.addWidget(b_open_fm)
+        al.addLayout(r_game)
+
+        r_act = QHBoxLayout()
+        self.le_hotkey = QLineEdit(ac)
+        self.le_hotkey.setMaximumWidth(95)
+        self.le_hotkey.setPlaceholderText("F8")
+        self.btn_auto_bep = QPushButton("⚡ Auto-Setup && Install BepInEx For Me", ac)
+        self.btn_auto_bep.setProperty("variant", "primary")
+        self.btn_auto_bep.setMinimumHeight(34)
+        self.btn_auto_bep.clicked.connect(self._auto_install_bepinex)
+        self.btn_write_cfg = QPushButton("Write Config Only", ac)
+        self.btn_write_cfg.clicked.connect(self._write_bepinex_cfg)
+        self.btn_copy_proton = QPushButton("Copy Steam Launch Option", ac)
+        self.btn_copy_proton.clicked.connect(self._copy_proton_launch_opt)
+        self.btn_copy_proton.setVisible(self._guide_os == "linux")
+        r_act.addWidget(QLabel("Export Hotkey:", ac))
+        r_act.addWidget(self.le_hotkey)
+        r_act.addSpacing(4)
+        r_act.addWidget(self.btn_auto_bep)
+        r_act.addWidget(self.btn_write_cfg)
+        r_act.addWidget(self.btn_copy_proton)
+        r_act.addStretch(1)
+        al.addLayout(r_act)
+
+        self.bep_progress = QProgressBar(ac)
+        self.bep_progress.setRange(0, 100)
+        self.bep_progress.setValue(0)
+        self.bep_progress.setFixedHeight(16)
+        self.bep_progress.hide()
+        al.addWidget(self.bep_progress)
+
+        self.lbl_bep_progress = QLabel("", ac)
+        self.lbl_bep_progress.setWordWrap(True)
+        self.lbl_bep_progress.hide()
+        al.addWidget(self.lbl_bep_progress)
+        lay.addWidget(ac)
+
+        # Card 2: Step-by-Step Instructions & Platform Notes (Windows / macOS / Linux)
         ic = QFrame(w)
         ic.setObjectName("Card")
         il = QVBoxLayout(ic)
         il.setSpacing(6)
         ihdr = QHBoxLayout()
-        it_lbl = QLabel("1. Install FM View Exporter (One-Time Setup)", ic)
+        it_lbl = QLabel("2. Step-by-Step Setup & Platform Notes", ic)
         it_lbl.setObjectName("CardTitle")
         ihdr.addWidget(it_lbl)
         ihdr.addStretch(1)
@@ -3037,10 +3232,6 @@ class SetupWizardDialog(QDialog):
             ob.clicked.connect(lambda _c=False, k=os_k: self._select_bep_os(k))
             self._os_btns[os_k] = ob
             ihdr.addWidget(ob)
-        b_dl = QPushButton("Download FM View Exporter ↗", ic)
-        b_dl.setProperty("variant", "primary")
-        b_dl.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://github.com/ElectroHugin/FM-View-Exporter/releases")))
-        ihdr.addWidget(b_dl)
         il.addLayout(ihdr)
 
         self.lbl_bep_os_guide = QLabel("", ic)
@@ -3049,17 +3240,17 @@ class SetupWizardDialog(QDialog):
         il.addWidget(self.lbl_bep_os_guide)
         lay.addWidget(ic)
 
-        # Card A: 1-Column UID View Auto-Installer & Manual Folder
+        # Card 3: 1-Column UID View Auto-Installer & Manual Folder
         vc = QFrame(w)
         vc.setObjectName("Card")
         vl = QVBoxLayout(vc)
         vl.setSpacing(6)
-        vt = QLabel("2. 1-Column Unique ID View (FOREXPORTPLAYERDATABASEUIDONLY.fmf)", vc)
+        vt = QLabel("3. 1-Column Unique ID View (FOREXPORTPLAYERDATABASEUIDONLY.fmf)", vc)
         vt.setObjectName("CardTitle")
         vl.addWidget(vt)
         vd = QLabel(
-            "Automatically place the custom 1-column Unique ID view directly into your Football Manager 27 views folder "
-            "(used in Slides 2–3 of Tab 3), or open logic/views to copy it manually.",
+            "Automatically installed by Auto-Setup above — or click below to place the 1-column Unique ID view directly into your "
+            "Football Manager 27 views folder (used in Slides 2–3 of Tab 3).",
             vc,
         )
         vd.setObjectName("MutedLabel")
@@ -3071,7 +3262,6 @@ class SetupWizardDialog(QDialog):
 
         vbtns = QHBoxLayout()
         self.btn_install_view = QPushButton("Auto-Install View to FM27 Views Folder", vc)
-        self.btn_install_view.setProperty("variant", "primary")
         self.btn_open_views_bundle = QPushButton("Open logic/views Folder (Manual)", vc)
         self.btn_install_view.clicked.connect(self._auto_install_uid_view)
         self.btn_open_views_bundle.clicked.connect(self._open_views_bundle)
@@ -3081,51 +3271,18 @@ class SetupWizardDialog(QDialog):
         vl.addLayout(vbtns)
         lay.addWidget(vc)
 
-        # Card B: BepInEx FM View Exporter config
+        # Card 4: Live Config Preview
         bc = QFrame(w)
         bc.setObjectName("Card")
         bl = QVBoxLayout(bc)
-        bl.setSpacing(8)
-        bt = QLabel("3. Auto-Configure BepInEx Exporter (No Manual Editing)", bc)
+        bl.setSpacing(6)
+        bt = QLabel("4. Exporter Config Preview (de.electrohugin.fmviewexporter.cfg)", bc)
         bt.setObjectName("CardTitle")
         bl.addWidget(bt)
 
-        self.lbl_bep_pills = QLabel("", bc)
-        self.lbl_bep_pills.setWordWrap(True)
-        bl.addWidget(self.lbl_bep_pills)
-
-        r_game = QHBoxLayout()
-        self.le_fm_game = QLineEdit(bc)
-        self.le_fm_game.setPlaceholderText("FM27 Game Install Folder (contains BepInEx/)")
-        b_fmb = QPushButton("Browse…", bc)
-        b_fmd = QPushButton("Auto-Detect", bc)
-        b_fmb.clicked.connect(lambda: self._browse_into(self.le_fm_game, "Select Football Manager 27 Install Folder"))
-        b_fmd.clicked.connect(lambda: self.le_fm_game.setText(self.setup.get("bepinex", {}).get("detected_fm_game_dir", "")))
-        r_game.addWidget(QLabel("FM27 Folder:", bc))
-        r_game.addWidget(self.le_fm_game, 1)
-        r_game.addWidget(b_fmb)
-        r_game.addWidget(b_fmd)
-        bl.addLayout(r_game)
-
-        r_hk = QHBoxLayout()
-        self.le_hotkey = QLineEdit(bc)
-        self.le_hotkey.setMaximumWidth(120)
-        self.le_hotkey.setPlaceholderText("F8")
-        b_write_cfg = QPushButton("Write BepInEx Exporter Config", bc)
-        b_write_cfg.setProperty("variant", "primary")
-        b_open_fm = QPushButton("Open FM27 Folder", bc)
-        b_write_cfg.clicked.connect(self._write_bepinex_cfg)
-        b_open_fm.clicked.connect(self._open_fm_folder)
-        r_hk.addWidget(QLabel("Export Hotkey:", bc))
-        r_hk.addWidget(self.le_hotkey)
-        r_hk.addWidget(b_write_cfg)
-        r_hk.addWidget(b_open_fm)
-        r_hk.addStretch(1)
-        bl.addLayout(r_hk)
-
         self.txt_cfg_preview = QPlainTextEdit(bc)
         self.txt_cfg_preview.setReadOnly(True)
-        self.txt_cfg_preview.setMaximumHeight(165)
+        self.txt_cfg_preview.setMaximumHeight(140)
         self.txt_cfg_preview.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
         bl.addWidget(self.txt_cfg_preview)
         lay.addWidget(bc)
@@ -3190,6 +3347,128 @@ class SetupWizardDialog(QDialog):
         for k, b in self._os_btns.items():
             b.setChecked(k == self._guide_os)
         self.lbl_bep_os_guide.setText(_BEPINEX_OS_GUIDES[self._guide_os])
+        if hasattr(self, "btn_copy_proton"):
+            self.btn_copy_proton.setVisible(self._guide_os == "linux")
+
+    def _is_close_locked(self) -> bool:
+        return bool(self._bep_installing or (self._first_run and not self._read_unlocked))
+
+    def _on_tab_changed(self, _idx: int) -> None:
+        if self._first_run and not self._read_unlocked:
+            self._sync_first_run_gate()
+
+    def _tick_first_run_timer(self) -> None:
+        if not self._first_run or self._read_unlocked:
+            self._read_timer.stop()
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        # Count down only while the user is reading Tab 2 (BepInEx) or Tab 3 (Export Guide).
+        if self.tabs.currentIndex() in (1, 2):
+            self._read_seconds_left = max(0, self._read_seconds_left - 1)
+            if self._read_seconds_left <= 0:
+                self._unlock_first_run_gate("✓ BepInEx guide reviewed — ready to finish.")
+                return
+        self._sync_first_run_gate()
+
+    def _unlock_first_run_gate(self, status_msg: str) -> None:
+        self._read_seconds_left = 0
+        self._read_unlocked = True
+        self._read_timer.stop()
+        self.setWindowTitle("FMPY27 Setup Wizard")
+        if hasattr(self, "lbl_read_gate"):
+            self.lbl_read_gate.setObjectName("PillOk")
+            self.lbl_read_gate.setText(status_msg)
+            self.lbl_read_gate.style().unpolish(self.lbl_read_gate)
+            self.lbl_read_gate.style().polish(self.lbl_read_gate)
+            self.lbl_read_gate.setVisible(True)
+        if hasattr(self, "read_progress"):
+            self.read_progress.setVisible(False)
+        if hasattr(self, "btn_go_bep"):
+            self.btn_go_bep.setVisible(False)
+        self._sync_footer_buttons()
+
+    def _sync_first_run_gate(self) -> None:
+        if not self._first_run:
+            self._sync_footer_buttons()
+            return
+        if self._read_unlocked:
+            self._sync_footer_buttons()
+            return
+        rem = max(1, int(self._read_seconds_left))
+        elapsed = self.FIRST_RUN_READ_SECONDS - self._read_seconds_left
+        self.read_progress.setValue(max(0, min(self.FIRST_RUN_READ_SECONDS, elapsed)))
+        self.read_progress.setVisible(True)
+        self.lbl_read_gate.setObjectName("PillWarn")
+        if self.tabs.currentIndex() in (1, 2):
+            self.lbl_read_gate.setText(f"⏳ Read BepInEx guide ({rem}s)")
+            self.btn_go_bep.setVisible(False)
+        else:
+            self.lbl_read_gate.setText(f"⏸ Paused — open Tab 2 ({rem}s)")
+            self.btn_go_bep.setVisible(True)
+        self.lbl_read_gate.style().unpolish(self.lbl_read_gate)
+        self.lbl_read_gate.style().polish(self.lbl_read_gate)
+        self.lbl_read_gate.setVisible(True)
+        self._sync_footer_buttons()
+
+    def _sync_footer_buttons(self) -> None:
+        if not hasattr(self, "btn_save") or not hasattr(self, "btn_close"):
+            return
+        if self._bep_installing:
+            self.btn_close.setEnabled(False)
+            self.btn_save.setEnabled(False)
+            self.btn_close.setText("Installing…")
+            self.btn_save.setText("Installing BepInEx…")
+            return
+        if self._first_run and not self._read_unlocked:
+            rem = max(1, int(self._read_seconds_left))
+            self.btn_close.setEnabled(False)
+            self.btn_save.setEnabled(False)
+            self.btn_close.setText(f"Locked ({rem}s)")
+            self.btn_save.setText(f"Read BepInEx Guide ({rem}s)…")
+        else:
+            self.btn_close.setEnabled(True)
+            self.btn_save.setEnabled(True)
+            self.btn_close.setText("Skip for Now" if self._first_run else "Close")
+            self.btn_save.setText("Save Paths && Finish")
+
+    def _nudge_lock_banner(self) -> None:
+        if self._bep_installing:
+            self.lbl_read_gate.setObjectName("PillWarn")
+            self.lbl_read_gate.setText("⏳ Please wait until BepInEx Auto-Setup finishes installing…")
+            self.lbl_read_gate.style().unpolish(self.lbl_read_gate)
+            self.lbl_read_gate.style().polish(self.lbl_read_gate)
+            self.lbl_read_gate.setVisible(True)
+            return
+        if self._first_run and not self._read_unlocked:
+            if self.tabs.currentIndex() not in (1, 2):
+                self.tabs.setCurrentIndex(1)
+            rem = max(1, int(self._read_seconds_left))
+            self.lbl_read_gate.setText(f"🔒 Read BepInEx guide first — unlocks in {rem}s")
+
+    def _mark_initialized_silent(self) -> None:
+        if not self._first_run or self._init_persisted:
+            return
+        self._init_persisted = True
+        try:
+            res = self.state.save_setup_config({"initialized": True})
+            self.setupSaved.emit(res["state"])
+        except Exception:
+            pass
+
+    def _detach_bep_worker(self) -> None:
+        w = self._bep_worker
+        self._bep_worker = None
+        if w is not None:
+            for sig, slot in (
+                (w.progressChanged, self._on_bep_progress),
+                (w.finishedOk, self._on_bep_install_done),
+                (w.failed, self._on_bep_install_failed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
 
     def _show_slide(self, idx: int) -> None:
         n = len(GUIDE_SLIDES)
@@ -3213,6 +3492,10 @@ class SetupWizardDialog(QDialog):
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._is_close_locked():
+            self._nudge_lock_banner()
+            event.accept()
+            return
         if self.tabs.currentIndex() == 2:
             if event.key() == Qt.Key.Key_Left:
                 self._show_slide(self._slide_idx - 1)
@@ -3222,31 +3505,55 @@ class SetupWizardDialog(QDialog):
                 return
         super().keyPressEvent(event)
 
+    def reject(self) -> None:
+        if self._is_close_locked():
+            self._nudge_lock_banner()
+            return
+        if self._first_run and self._read_unlocked:
+            self._mark_initialized_silent()
+        super().reject()
+
     def done(self, r: int) -> None:
+        if hasattr(self, "_read_timer"):
+            self._read_timer.stop()
+        self._detach_bep_worker()
         if hasattr(self, "slide_canvas"):
             self.slide_canvas.clear_pixmap()
         super().done(r)
 
     def closeEvent(self, event: Any) -> None:
+        if self._is_close_locked():
+            self._nudge_lock_banner()
+            event.ignore()
+            return
+        if hasattr(self, "_read_timer"):
+            self._read_timer.stop()
+        self._detach_bep_worker()
+        if self._first_run and self._read_unlocked:
+            self._mark_initialized_silent()
         if hasattr(self, "slide_canvas"):
             self.slide_canvas.clear_pixmap()
         super().closeEvent(event)
 
-    def _sync_from_setup(self, st: dict[str, Any]) -> None:
+    def _sync_from_setup(self, st: dict[str, Any], *, preserve_keys: set[str] | None = None) -> None:
+        keep = preserve_keys or set()
         self.setup = copy.deepcopy(st)
         self.lbl_os.setText(f"OS: {st.get('os_label', '')}")
         gd = st.get("games_dir", {})
-        self.le_games.setText(gd.get("raw") or gd.get("resolved", ""))
+        if "games" not in keep:
+            self.le_games.setText(gd.get("raw") or gd.get("resolved", ""))
         self.lbl_games_stat.setText(
             f"Found {gd.get('save_count', 0)} .fm save file(s) in {gd.get('resolved', '')}"
             if gd.get("exists")
             else f"Folder not found: {gd.get('resolved', '')}"
         )
         ed = st.get("exports_dir", {})
-        self.le_exports.setText(ed.get("raw") or ed.get("default_rel", "logic/exports"))
+        if "exports" not in keep:
+            self.le_exports.setText(ed.get("raw") or ed.get("default_rel", "logic/exports"))
         self.lbl_exp_stat.setText(f"Resolved: {ed.get('resolved', '')} ({ed.get('export_count', 0)} export file(s))")
         fp = st.get("facepack", {})
-        self.le_facepack.setText(fp.get("raw") or "")
+        if "facepack" not in keep:
+            self.le_facepack.setText(fp.get("raw") or "")
 
         # Step 2 UID view status
         uv = st.get("uid_view", {})
@@ -3261,16 +3568,26 @@ class SetupWizardDialog(QDialog):
 
         # Step 2 BepInEx status
         bep = st.get("bepinex", {})
-        self.le_fm_game.setText(bep.get("fm_game_dir_raw") or bep.get("fm_game_dir", ""))
-        self.le_hotkey.setText(bep.get("hotkey", "F8"))
+        if "fm_game" not in keep:
+            self.le_fm_game.setText(bep.get("fm_game_dir_raw") or bep.get("fm_game_dir", ""))
+        if "hotkey" not in keep:
+            self.le_hotkey.setText(bep.get("hotkey", "F8"))
         self.txt_cfg_preview.setPlainText(bep.get("recommended_cfg", ""))
+        bep_ok = bool(bep.get("has_bepinex_core") or bep.get("has_bepinex"))
         checks = [
             f"FM27 Folder: {'✓' if bep.get('fm_exists') else '✕'}",
-            f"BepInEx: {'✓' if bep.get('has_bepinex') else '✕'}",
+            f"BepInEx Loader: {'✓' if bep_ok else '✕'}",
             f"FMViewExporter Plugin: {'✓' if bep.get('has_plugin') else '✕'}",
-            f"Config Matches Exports: {'✓' if bep.get('cfg_matches_exports') else 'Pending'}",
+            f"Exports Path: {'✓' if bep.get('cfg_matches_exports') else 'Pending'}",
+            f"Fast-Scan Tweaks (400 rows · CsvOnly): {'✓' if bep.get('cfg_fast_tweaks') else 'Pending'}",
+            f"1-Col UID View: {'✓' if uv.get('installed') else 'Pending'}",
         ]
         self.lbl_bep_pills.setText("   ·   ".join(checks))
+        if hasattr(self, "btn_auto_bep") and not self._bep_installing:
+            if bep.get("fully_ready"):
+                self.btn_auto_bep.setText("✓ Update Plugin / Reinstall BepInEx")
+            else:
+                self.btn_auto_bep.setText("⚡ Auto-Setup && Install BepInEx For Me")
         self._select_bep_os(self._guide_os)
         self._show_slide(self._slide_idx)
 
@@ -3287,7 +3604,11 @@ class SetupWizardDialog(QDialog):
             if g:
                 cfg_tmp["games_dir"] = g
             dst = install_uid_view(cfg_tmp)
-            self._sync_from_setup(self.state.setup_payload())
+            self._mutated_setup = True
+            self._sync_from_setup(
+                self.state.setup_payload(),
+                preserve_keys={"games", "exports", "facepack", "fm_game", "hotkey"},
+            )
             QMessageBox.information(self, "View Installed", f"Placed 1-column UID view into:\n{dst}\n\nIn FM27, click Views → Import View to select it.")
         except Exception as exc:
             QMessageBox.warning(self, "Install Failed", str(exc))
@@ -3306,6 +3627,155 @@ class SetupWizardDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, "Open Folder Failed", str(exc))
 
+    def _copy_proton_launch_opt(self) -> None:
+        opt = 'WINEDLLOVERRIDES="winhttp=n,b" %command%'
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(opt)
+        QMessageBox.information(
+            self,
+            "Copied Steam Launch Option",
+            f"Copied to clipboard:\n\n{opt}\n\nPaste this into Steam → Football Manager 27 → Properties → Launch Options.",
+        )
+
+    def _set_bep_busy(self, busy: bool, msg: str = "", pct: int = 0) -> None:
+        self._bep_installing = bool(busy)
+        self.btn_auto_bep.setEnabled(not busy)
+        self.btn_write_cfg.setEnabled(not busy)
+        self.btn_install_view.setEnabled(not busy)
+        self.le_fm_game.setEnabled(not busy)
+        self.le_hotkey.setEnabled(not busy)
+        if busy:
+            self.bep_progress.setValue(max(0, min(100, int(pct))))
+            self.bep_progress.show()
+            if msg:
+                self.lbl_bep_progress.setObjectName("MutedLabel")
+                self.lbl_bep_progress.setText(msg)
+                self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
+                self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
+                self.lbl_bep_progress.show()
+        else:
+            self.bep_progress.hide()
+        self._sync_footer_buttons()
+
+    def _auto_install_bepinex(self) -> None:
+        if self._bep_worker is not None:
+            try:
+                if self._bep_worker.isRunning():
+                    return
+            except RuntimeError:
+                pass
+            self._bep_worker = None
+
+        fm_raw = self.le_fm_game.text().strip() or str(self.setup.get("bepinex", {}).get("detected_fm_game_dir") or "").strip()
+        if not fm_raw:
+            chosen = QFileDialog.getExistingDirectory(
+                self,
+                "Select Football Manager 27 Install Folder (contains fm.exe)",
+                str(Path.home()),
+            )
+            if not chosen:
+                return
+            fm_raw = chosen
+        self.le_fm_game.setText(fm_raw)
+
+        force_full = False
+        fm_path = resolve_app_path(fm_raw)
+        if has_bepinex_core(fm_path):
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("BepInEx Already Installed")
+            box.setText("BepInEx is already installed in your FM27 folder.")
+            box.setInformativeText(
+                "Choose 'Update Plugin & Config Only' to update FMViewExporter.dll + speed settings while keeping your existing BepInEx version and other mods intact, "
+                "or 'Full Reinstall' to replace the entire BepInEx bundle."
+            )
+            b_upd = box.addButton("Update Plugin && Config Only (Recommended)", QMessageBox.ButtonRole.AcceptRole)
+            b_full = box.addButton("Full Reinstall (BepInEx + Plugin)", QMessageBox.ButtonRole.DestructiveRole)
+            b_can = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(b_upd)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is b_can or clicked is None:
+                return
+            force_full = clicked is b_full
+
+        payload = {
+            "fm_game_dir": fm_raw,
+            "exports_dir": self.le_exports.text().strip(),
+            "games_dir": self.le_games.text().strip(),
+            "hotkey": self.le_hotkey.text().strip() or "F8",
+            "force_full": force_full,
+        }
+        self._set_bep_busy(True, "Starting automatic BepInEx + FM View Exporter setup…", 2)
+        w = _BepInExInstallWorker(self.state, payload)
+        w.progressChanged.connect(self._on_bep_progress)
+        w.finishedOk.connect(self._on_bep_install_done)
+        w.failed.connect(self._on_bep_install_failed)
+        _ACTIVE_SETUP_WORKERS.add(w)
+        self._bep_worker = w
+        w.start()
+
+    def _on_bep_progress(self, msg: str, pct: int) -> None:
+        self.bep_progress.setValue(max(0, min(100, int(pct))))
+        self.lbl_bep_progress.setText(msg)
+        self.lbl_bep_progress.show()
+
+    def _on_bep_install_done(self, res: Any) -> None:
+        self._detach_bep_worker()
+        self._set_bep_busy(False)
+        self._mutated_setup = True
+        info = res if isinstance(res, dict) else {}
+        if isinstance(info.get("setup"), dict):
+            self._sync_from_setup(info["setup"], preserve_keys={"facepack"})
+        else:
+            self._sync_from_setup(self.state.setup_payload(), preserve_keys={"facepack"})
+
+        ver = str(info.get("version") or "latest")
+        n_files = int(info.get("files_extracted") or 0)
+        sha_txt = " (SHA-256 verified)" if info.get("sha256_verified") else ""
+        view_line = (
+            f"\n• 1-Column UID View installed: {info.get('view_path')}"
+            if info.get("view_installed")
+            else "\n• Tip: Click 'Auto-Install View to FM27 Views Folder' below once your FM27 saves folder exists."
+        )
+        linux_line = (
+            '\n\nLinux Steam Proton reminder:\nPaste WINEDLLOVERRIDES="winhttp=n,b" %command% into Steam → FM27 → Launch Options.'
+            if info.get("needs_proton_override")
+            else ""
+        )
+        self.lbl_bep_progress.setObjectName("PillOk")
+        self.lbl_bep_progress.setText(
+            f"✓ Installed BepInEx + FM View Exporter {ver}{sha_txt} ({n_files} files) & wrote exporter config!"
+        )
+        self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
+        self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
+        self.lbl_bep_progress.show()
+        if self._first_run and not self._read_unlocked:
+            self._unlock_first_run_gate("✓ BepInEx Auto-Setup complete — ready to finish!")
+        QMessageBox.information(
+            self,
+            "BepInEx Installed Successfully",
+            f"BepInEx 6 + FM View Exporter ({ver}){sha_txt} has been automatically installed and configured!\n\n"
+            f"• FM27 folder: {info.get('fm_game_dir', '')}\n"
+            f"• Exporter config: {info.get('cfg_path', '')}\n"
+            f"• Fast-scan tweaks applied: RowsPerStep = 400 (2× speed), Formats = CsvOnly, ScanColumns = false, FramesPerStep = 1, Export = {self.le_hotkey.text().strip() or 'F8'}"
+            f"{view_line}\n\n"
+            f"Next step: Launch Football Manager 27 once (first launch initializes BepInEx in ~1–2 min). "
+            f"Then filter players in FM27's Player Database, select the 1-column Unique ID view, and press {self.le_hotkey.text().strip() or 'F8'}."
+            f"{linux_line}",
+        )
+
+    def _on_bep_install_failed(self, err: str) -> None:
+        self._detach_bep_worker()
+        self._set_bep_busy(False)
+        self.lbl_bep_progress.setObjectName("PillWarn")
+        self.lbl_bep_progress.setText(f"Auto-Setup could not finish: {err.splitlines()[0] if err else 'Unknown error'}")
+        self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
+        self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
+        self.lbl_bep_progress.show()
+        QMessageBox.warning(self, "BepInEx Auto-Setup Failed", err)
+
     def _write_bepinex_cfg(self) -> None:
         try:
             res = self.state.write_bepinex_config({
@@ -3313,7 +3783,8 @@ class SetupWizardDialog(QDialog):
                 "exports_dir": self.le_exports.text().strip(),
                 "hotkey": self.le_hotkey.text().strip() or "F8",
             })
-            self._sync_from_setup(res["setup"])
+            self._mutated_setup = True
+            self._sync_from_setup(res["setup"], preserve_keys={"games", "facepack"})
             QMessageBox.information(self, "BepInEx Config Written", f"Saved exporter config to:\n{res['cfg_path']}")
         except Exception as exc:
             QMessageBox.warning(self, "Write Config Failed", str(exc))
@@ -3330,6 +3801,9 @@ class SetupWizardDialog(QDialog):
             QMessageBox.warning(self, "Folder Not Found", f"Folder does not exist:\n{p}")
 
     def _save_paths(self) -> None:
+        if self._is_close_locked():
+            self._nudge_lock_banner()
+            return
         try:
             res = self.state.save_setup_config({
                 "games_dir": self.le_games.text().strip(),
@@ -3338,7 +3812,9 @@ class SetupWizardDialog(QDialog):
                 "bepinex_hotkey": self.le_hotkey.text().strip() or "F8",
                 "facepack_dir": self.le_facepack.text().strip(),
                 "initialized": True,
+                "auto_install_view": True,
             })
+            self._init_persisted = True
             self.setupSaved.emit(res["state"])
             self.accept()
         except Exception as exc:

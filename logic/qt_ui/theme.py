@@ -526,6 +526,19 @@ QCheckBox::indicator:checked {{
     background-color: {pal['accent']};
     border-color: {pal['accent']};
 }}
+QProgressBar {{
+    background-color: {pal['input_bg']};
+    border: 1px solid {pal['line']};
+    border-radius: 5px;
+    text-align: center;
+    color: {pal['text_strong']};
+    font-size: {max(9, font_px - 2)}px;
+    font-weight: 600;
+}}
+QProgressBar::chunk {{
+    background-color: {pal['accent']};
+    border-radius: 4px;
+}}
 QTabWidget::pane {{
     border: 1px solid {pal['line']};
     border-radius: 6px;

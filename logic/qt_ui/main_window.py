@@ -206,8 +206,8 @@ class _ClubsLoadWorker(QThread):
 class ExportCsvDialog(QDialog):
     def __init__(self, state: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Import In-Game Export CSVs")
-        self.resize(540, 420)
+        self.setWindowTitle("Import FM27 In-Game View / Transferable List")
+        self.resize(580, 440)
         self.state = state
         self.changed = False
 
@@ -215,12 +215,18 @@ class ExportCsvDialog(QDialog):
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(8)
 
-        hint = QLabel("Check one or more exported CSV files to filter the save (multiple files are merged automatically).", self)
+        hint = QLabel(
+            "Select one or more FM27 in-game view exports (e.g. Interested in Transfer / Loan, Scouting Range, "
+            "or custom FM27 database filters exported via BepInEx F8) to filter your loaded save. "
+            "Check multiple slices to merge them automatically.",
+            self,
+        )
         hint.setObjectName("MutedLabel")
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
         self.list_w = ClickCheckListWidget(self)
+        self.list_w.setWordWrap(True)
         lay.addWidget(self.list_w, 1)
 
         row1 = QHBoxLayout()
@@ -283,6 +289,13 @@ class ExportCsvDialog(QDialog):
             checked = str(Path(p).resolve()).lower() in active_paths
             it.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             self.list_w.addItem(it)
+        if self.list_w.count() == 0:
+            empty_it = QListWidgetItem(
+                "No FM27 in-game view exports found yet.\n"
+                "Run Setup → Tab 2 (BepInEx Auto-Setup), press F8 in FM27, or click Upload File(s)…"
+            )
+            empty_it.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.list_w.addItem(empty_it)
         self._sync_delete_btn()
 
     def _upload_files(self) -> None:
@@ -331,8 +344,9 @@ class ExportCsvDialog(QDialog):
         chosen: list[str] = []
         for i in range(self.list_w.count()):
             it = self.list_w.item(i)
-            if it.checkState() == Qt.CheckState.Checked:
-                chosen.append(str(it.data(Qt.ItemDataRole.UserRole) or ""))
+            p = str(it.data(Qt.ItemDataRole.UserRole) or "")
+            if p and (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
+                chosen.append(p)
         try:
             self.state.set_export_paths(chosen)
             self.changed = True
@@ -1009,8 +1023,21 @@ class ScoutMainWindow(QMainWindow):
         self.btn_reload.setToolTip("Reload current FM27 save from disk")
         self.btn_reload.clicked.connect(self._reload_current_save)
 
-        self.btn_import_csv = QPushButton("CSV: Full Save ▾", bar2)
-        self.btn_import_csv.setToolTip("Filter players using exported FM27 CSV files")
+        self.btn_import_csv = QPushButton("In-Game View: Full Save ▾", bar2)
+        self.btn_import_csv.setToolTip(
+            format_tooltip_html(
+                "Import FM27 In-Game View / Transferable List (Currently: Full Save)",
+                "Filter this save down to the exact players shown in FM27's in-game database "
+                "(e.g. Interested in Transfer, Interested in Loan, Transfer Listed, Scouting Range, or custom FM search filters).\n\n"
+                "Why you need this:\n"
+                "• FM27 calculates transfer/loan interest and in-game database filters live in the game UI — they are NOT stored in .fm save files.\n"
+                "• Without an imported in-game view, FMPY27 shows every player in the save instead of players realistically willing to join your club.\n\n"
+                "How to use:\n"
+                "1. Install BepInEx via Setup → Tab 2 (1-Click Auto-Setup).\n"
+                "2. In FM27's Player Database, apply your in-game filters (e.g. Interested in Transfer / Loan), select the 1-column Unique ID view, and press F8.\n"
+                "3. Click here to pick one or multiple exported slices (multiple slices merge automatically).",
+            )
+        )
         self.btn_import_csv.clicked.connect(self._open_import_csv)
 
         self.cb_currency = QComboBox(bar2)
@@ -1427,7 +1454,7 @@ class ScoutMainWindow(QMainWindow):
         if self.status.get("save"):
             self._run_query(reset_page=True)
         elif not setup.get("initialized"):
-            self._open_setup()
+            self._open_setup(first_run=True)
             self._schedule_mem_trim()
         else:
             self._update_match_status()
@@ -1634,11 +1661,37 @@ class ScoutMainWindow(QMainWindow):
     def _sync_export_button(self) -> None:
         exp = self.state.exports_payload().get("active_export")
         if exp:
-            self.btn_import_csv.setText(f"CSV: {exp['name']} ({exp['uids']:,}) ▾")
+            raw_name = str(exp.get("name") or "")
+            stem = raw_name[:-4] if raw_name.lower().endswith(".csv") else raw_name
+            short_name = (stem[:18] + "…") if len(stem) > 19 else stem
+            self.btn_import_csv.setText(f"In-Game View: {short_name} ({exp['uids']:,}) ▾")
             self.btn_import_csv.setProperty("variant", "active")
+            self.btn_import_csv.setToolTip(
+                format_tooltip_html(
+                    f"Active FM27 In-Game View · {exp['name']} ({exp['uids']:,} players)",
+                    f"Currently filtering this save to the {exp['uids']:,} player(s) exported from your FM27 in-game view "
+                    "(e.g. Interested in Transfer / Loan, Scouting Range, or custom FM27 database filters).\n\n"
+                    "• Click to switch views, check multiple exported slices to merge them together, or click 'None (Full Save)' to show the entire save again.\n"
+                    "• Any new BepInEx F8 export from FM27 appears here automatically.",
+                )
+            )
         else:
-            self.btn_import_csv.setText("CSV: Full Save ▾")
+            self.btn_import_csv.setText("In-Game View: Full Save ▾")
             self.btn_import_csv.setProperty("variant", "")
+            self.btn_import_csv.setToolTip(
+                format_tooltip_html(
+                    "Import FM27 In-Game View / Transferable List (Currently: Full Save)",
+                    "Filter this save down to the exact players shown in FM27's in-game database "
+                    "(e.g. Interested in Transfer, Interested in Loan, Transfer Listed, Scouting Range, or custom FM search filters).\n\n"
+                    "Why you need this:\n"
+                    "• FM27 calculates transfer/loan interest and in-game database filters live in the game UI — they are NOT stored in .fm save files.\n"
+                    "• Without an imported in-game view, FMPY27 shows every player in the save instead of players realistically willing to join your club.\n\n"
+                    "How to use:\n"
+                    "1. Install BepInEx via Setup → Tab 2 (1-Click Auto-Setup).\n"
+                    "2. In FM27's Player Database, apply your in-game filters (e.g. Interested in Transfer / Loan), select the 1-column Unique ID view, and press F8.\n"
+                    "3. Click here to pick one or multiple exported slices (multiple slices merge automatically).",
+                )
+            )
         self.btn_import_csv.style().unpolish(self.btn_import_csv)
         self.btn_import_csv.style().polish(self.btn_import_csv)
 
@@ -3266,13 +3319,19 @@ class ScoutMainWindow(QMainWindow):
             self._ensure_clubs_loaded_async()
         self._show_toast(f"Loaded config '{res.get('name', '')}'")
 
-    def _open_setup(self) -> None:
-        dlg = SetupWizardDialog(self.state, self.state.setup_payload(), self)
+    def _open_setup(self, _checked: bool = False, *, first_run: bool = False) -> None:
+        dlg = SetupWizardDialog(self.state, self.state.setup_payload(), self, first_run=first_run)
         dlg.setupSaved.connect(self._on_setup_saved)
+        mutated = False
         try:
             dlg.exec()
+            mutated = bool(getattr(dlg, "_mutated_setup", False))
         finally:
             self._dispose_dialog(dlg)
+        if mutated and not self._closing:
+            self.status = self.state.status_payload()
+            self._sync_header_and_controls()
+            self._update_match_status()
 
     def _on_setup_saved(self, new_status: dict[str, Any]) -> None:
         self.status = new_status
