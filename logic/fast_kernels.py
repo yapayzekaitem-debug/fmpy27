@@ -46,7 +46,7 @@ def _max_pos_at(pos_buf: Any, pos_off: int, pos_mask: int) -> int:
     best = 0
     m = pos_mask
     bit = 0
-    while m:
+    while m and bit < 14:
         if m & 1:
             v = pos_buf[pos_off + bit]
             if v > best:

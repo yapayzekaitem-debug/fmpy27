@@ -493,7 +493,7 @@ def normalize_custom_curves(raw: Any) -> dict[str, dict[str, list[float]]]:
                 except (TypeError, ValueError):
                     valid = False
                     break
-                if num != num:
+                if not math.isfinite(num):
                     valid = False
                     break
                 vals.append(round(0.0 if num < 0.0 else (1.0 if num > 1.0 else num), 6))
@@ -925,13 +925,13 @@ class DwrsEngine:
                         if attr in HIDDEN_EMPIRICAL_ATTRS and not self.include_hidden_hg and not (custom_overrides and attr in custom_overrides):
                             continue
                         cur = weights.get(attr, 0.0)
-                        is_custom = bool(
+                        allow_neg = bool(
                             (role_mod_overrides and attr in role_mod_overrides)
-                            or (custom_overrides and attr in custom_overrides)
+                            or cur < 0.0
                         )
                         delta = float(mod) * max(abs(cur), ref_floor) * share_mult
                         nxt = cur + delta
-                        weights[attr] = nxt if is_custom else max(0.0, nxt)
+                        weights[attr] = nxt if allow_neg else max(0.0, nxt)
 
             pos_mask = (
                 GROUP_POS_MASKS.get(group_key, self.role_pos_masks.get(role, 0))
@@ -1295,11 +1295,20 @@ class DwrsEngine:
         role_specs: dict[str, dict[str, Any]] = emp.get("roles", {})
         pos_order = {gid: idx for idx, (gid, _lbl, _sk, _gk) in enumerate(CANONICAL_POSITION_GROUPS)}
         role_blank = self.rating_mode == "role_blank"
+        strict = self.rating_mode == "strict"
         roles_out: list[dict[str, Any]] = []
         for role in self.valid_roles:
             is_gk = role in self.gk_roles
             spec = role_specs.get(role, {})
-            defaults = {} if role_blank else {k: round(float(v), 4) for k, v in spec.get("mods", {}).items() if abs(float(v)) >= 1e-6}
+            defaults = (
+                {}
+                if role_blank
+                else {
+                    k: round(float(v), 4)
+                    for k, v in spec.get("mods", {}).items()
+                    if abs(float(v)) >= 1e-6 and (self.include_hidden_hg or k not in HIDDEN_EMPIRICAL_ATTRS)
+                }
+            )
             overrides = {} if role_blank else self.custom_role_mods.get(role, {})
             effective = dict(defaults)
             for k, v in overrides.items():
@@ -1313,13 +1322,26 @@ class DwrsEngine:
             if role_blank:
                 base_w: dict[str, float] = {}
             else:
-                base_w = {k: round(float(v), 1) for k, v in strata.get(stratum_key, {}).items() if abs(float(v)) >= 1e-6}
+                raw_stratum = dict(strata.get(stratum_key, {}))
+                if strict and not is_gk:
+                    for drop in STRICT_DROP_OUTFIELD:
+                        raw_stratum.pop(drop, None)
+                    for drop in STRICT_STRATUM_DROPS.get(stratum_key, ()):
+                        raw_stratum.pop(drop, None)
+                if not self.include_hidden_hg:
+                    for h in HIDDEN_EMPIRICAL_ATTRS:
+                        raw_stratum.pop(h, None)
+                base_w = {k: round(float(v), 1) for k, v in raw_stratum.items() if abs(float(v)) >= 1e-6}
                 ref_floor = 40.0 if is_gk else 35.0
                 for attr, mod in defaults.items():
+                    if not self.include_hidden_hg and attr in HIDDEN_EMPIRICAL_ATTRS:
+                        continue
                     cur = base_w.get(attr, 0.0)
                     nxt = max(0.0, cur + float(mod) * max(abs(cur), ref_floor))
                     if nxt >= 1e-6:
                         base_w[attr] = round(nxt, 1)
+                    else:
+                        base_w.pop(attr, None)
             is_standalone = role_blank or (role in self.custom_role_weights)
             roles_out.append({
                 "id": role,
@@ -1467,7 +1489,7 @@ class DwrsEngine:
         if fn is None:
             return None
         if len(vec) >= ATTR_VEC_LEN:
-            dense = (0 not in vec) if isinstance(vec, (bytes, bytearray)) else (0 not in vec[:ATTR_VEC_LEN])
+            dense = (0 not in vec) if (isinstance(vec, (bytes, bytearray)) and len(vec) == ATTR_VEC_LEN) else (0 not in vec[:ATTR_VEC_LEN])
             val = fn(vec, 0, 1 if dense else 0, pos_tuple, 0)
             return None if val < 0.0 else val
         plan = self.plans.get(role)
@@ -1479,14 +1501,31 @@ class DwrsEngine:
         for idx, weight, table in plan.vec_items:
             if idx < n_vec:
                 v = vec[idx]
-                if v:
-                    absolute += table[v]
+                if v > 0:
+                    absolute += table[20 if v > 20 else v]
                     known += weight
+        if plan.prof_item is not None and VEC_IDX_PROF < n_vec:
+            vp = vec[VEC_IDX_PROF]
+            if vp > 0:
+                absolute += plan.prof_item[1][20 if vp > 20 else vp]
+                known += plan.prof_item[0]
+        if plan.sport_item is not None and VEC_IDX_SPORT < n_vec:
+            vs = vec[VEC_IDX_SPORT]
+            if vs > 0:
+                absolute += plan.sport_item[1][20 if vs > 20 else vs]
+                known += plan.sport_item[0]
+        if plan.weak_foot_item is not None and VEC_IDX_RIGHT_FOOT < n_vec:
+            lf = vec[VEC_IDX_LEFT_FOOT]
+            rf = vec[VEC_IDX_RIGHT_FOOT]
+            if lf > 0 and rf > 0:
+                wf = lf if lf < rf else rf
+                absolute += plan.weak_foot_item[1][20 if wf > 20 else wf]
+                known += plan.weak_foot_item[0]
         if plan.pos_fam_item is not None and pos_tuple is not None:
             pmask, wf_w, pf_tbl = plan.pos_fam_item
             fam = _max_pos_for_mask(pos_tuple, pmask)
-            if fam:
-                absolute += pf_tbl[fam]
+            if fam > 0:
+                absolute += pf_tbl[20 if fam > 20 else fam]
                 known += wf_w
         for w_syn, out_curve, terms in plan.synergies:
             prod = 1.0
@@ -1498,15 +1537,15 @@ class DwrsEngine:
                     if VEC_IDX_RIGHT_FOOT < n_vec:
                         lf = vec[VEC_IDX_LEFT_FOOT]
                         rf = vec[VEC_IDX_RIGHT_FOOT]
-                        v = (lf if lf < rf else rf) if (lf and rf) else 0
+                        v = (lf if lf < rf else rf) if (lf > 0 and rf > 0) else 0
                     else:
                         v = 0
                 else:
                     v = _max_pos_for_mask(pos_tuple, pmask)
-                if not v:
+                if v <= 0:
                     ok = False
                     break
-                prod *= s21[v]
+                prod *= s21[20 if v > 20 else v]
             if ok:
                 if out_curve is not None:
                     prod = _eval_curve_interp20(out_curve, prod)
@@ -1646,12 +1685,14 @@ class DwrsEngine:
         if raw is None:
             return 0.0, False
         lo, hi = raw if isinstance(raw, tuple) else (raw, raw)
-        if lo == 0 and hi == 0:
+        lo_i = int(lo or 0)
+        hi_i = int(hi or 0)
+        if lo_i <= 0 and hi_i <= 0:
             return 0.0, False
-        lo = max(1, min(20, int(lo)))
-        hi = max(lo, min(20, int(hi)))
-        span = hi - lo + 1
-        return sum(table[x] for x in range(lo, hi + 1)) / span, True
+        lo_i = max(1, min(20, lo_i))
+        hi_i = max(lo_i, min(20, hi_i))
+        span = hi_i - lo_i + 1
+        return sum(table[x] for x in range(lo_i, hi_i + 1)) / span, True
 
     def evaluate_dict(
         self,
@@ -1667,13 +1708,17 @@ class DwrsEngine:
         known = 0.0
         for item in plan.attributes:
             raw = attr_values.get(item.attr, 0)
-            lo, hi = raw if isinstance(raw, tuple) else (raw, raw)
-            if lo == 0 and hi == 0:
+            if raw is None:
                 continue
-            lo = max(1, min(20, int(lo)))
-            hi = max(lo, min(20, int(hi)))
-            span = hi - lo + 1
-            mean = sum(item.contributions[x - 1] for x in range(lo, hi + 1)) / span
+            lo, hi = raw if isinstance(raw, tuple) else (raw, raw)
+            lo_i = int(lo or 0)
+            hi_i = int(hi or 0)
+            if lo_i <= 0 and hi_i <= 0:
+                continue
+            lo_i = max(1, min(20, lo_i))
+            hi_i = max(lo_i, min(20, hi_i))
+            span = hi_i - lo_i + 1
+            mean = sum(item.contributions[x - 1] for x in range(lo_i, hi_i + 1)) / span
             absolute += max(0.0, min(item.weight, mean))
             known += item.weight
 

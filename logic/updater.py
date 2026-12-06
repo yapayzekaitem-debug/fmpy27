@@ -25,14 +25,15 @@ APP_ROOT = LOGIC_DIR.parent
 _VERSION_FILE = APP_ROOT / "VERSION"
 _CONFIG_FILE = LOGIC_DIR / "config.json"
 
-GITHUB_REPO = "yapayzekaitem-debug/FMPYTHONSCOUT"
+GITHUB_REPO = "yapayzekaitem-debug/fmpy27"
 TRACKED_LIBRARIES: tuple[str, ...] = ("fmsave", "PySide6-Essentials")
 _TRACKED_BY_LOWER: dict[str, str] = {p.lower(): p for p in TRACKED_LIBRARIES}
 
 _HTTP_TIMEOUT_S = 4.0
 _DOWNLOAD_TIMEOUT_S = 60.0
-_MAX_ZIP_BYTES = 120 * 1024 * 1024  # 120 MB hard safety cap
-_VER_NUM_RE = re.compile(r"\d+")
+_MAX_ZIP_BYTES = 120 * 1024 * 1024  # 120 MB hard safety cap (compressed)
+_MAX_EXTRACT_BYTES = 512 * 1024 * 1024  # 512 MB hard safety cap (decompressed)
+_VER_NUM_RE = re.compile(r"[0-9]+")
 _ALLOWED_DOWNLOAD_PREFIXES = (
     "https://api.github.com/repos/",
     "https://github.com/",
@@ -42,12 +43,13 @@ _ALLOWED_DOWNLOAD_PREFIXES = (
 # Directories inside logic/ whose contents are strictly app-owned (synced & pruned cleanly)
 _SYNC_LOGIC_DIRS: tuple[str, ...] = ("qt_ui", "data", "guide", "views", "tests")
 # Directories containing user data: only add new bundled files if missing, NEVER overwrite or delete
-_PRESERVE_MERGE_DIRS: tuple[str, ...] = ("exported_weighings", "logic/profiles", "logic/quick_filters")
+_PRESERVE_MERGE_DIRS: tuple[str, ...] = ("exports", "exported_weighings", "logic/profiles", "logic/quick_filters")
 # Paths that the updater must NEVER touch, overwrite, or delete
 _NEVER_TOUCH_ROOT_NAMES = frozenset({".git", "__pycache__"})
 _NEVER_TOUCH_LOGIC_NAMES = frozenset({
     ".venv",
     "config.json",
+    "shortlist.json",
     "save.db",
     "save.db-wal",
     "save.db-shm",
@@ -70,7 +72,7 @@ APP_VERSION = read_local_app_version()
 
 
 def _user_agent() -> str:
-    return f"FMPYTHONSCOUT/{read_local_app_version()}"
+    return f"FMPY27/{read_local_app_version()}"
 
 
 def parse_version(raw: str | None) -> tuple[int, ...]:
@@ -103,6 +105,15 @@ def _read_local_commit(local_version: str, app_root: Path = APP_ROOT) -> str:
                     sha = ref_file.read_text(encoding="utf-8").strip()
                     if len(sha) >= 7:
                         return sha
+                packed_refs = app_root / ".git" / "packed-refs"
+                if packed_refs.is_file():
+                    for line in packed_refs.read_text(encoding="utf-8", errors="replace").splitlines():
+                        line = line.strip()
+                        if not line or line.startswith("#") or line.startswith("^"):
+                            continue
+                        parts = line.split(None, 1)
+                        if len(parts) == 2 and parts[1].strip() == ref_rel and len(parts[0]) >= 7:
+                            return parts[0].strip()
             elif len(head_txt) >= 7:
                 return head_txt
     except OSError:
@@ -421,8 +432,9 @@ def check_github_release(
 
 
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
-    """Safely extract a GitHub zipball (preventing zip-slip) and return its root folder."""
+    """Safely extract a GitHub zipball (preventing zip-slip and zip bombs) and return its root folder."""
     dest_resolved = dest_dir.resolve()
+    total_written = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             name = info.filename.replace("\\", "/")
@@ -439,7 +451,14 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        total_written += len(chunk)
+                        if total_written > _MAX_EXTRACT_BYTES:
+                            raise RuntimeError("Update archive exceeds maximum safe extracted size limit.")
+                        dst.write(chunk)
 
     entries = [p for p in dest_resolved.iterdir() if p.is_dir()]
     if len(entries) == 1 and (entries[0] / "app.py").is_file():
@@ -565,7 +584,7 @@ def apply_github_update(
     old_req = req_file.read_text(encoding="utf-8") if req_file.is_file() else ""
 
     # Everything downloads & extracts strictly inside an OS temp dir that auto-deletes on exit (zero leftovers!)
-    with tempfile.TemporaryDirectory(prefix="fmpythonscout_upd_") as tmp_dir_str:
+    with tempfile.TemporaryDirectory(prefix="fmpy27_upd_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         zip_path = tmp_dir / "update.zip"
         extract_dir = tmp_dir / "extracted"
@@ -899,7 +918,7 @@ def _resolve_direct_venv_launch(venv_exe: Path, venv_dir: Path) -> tuple[Path, d
 
 
 def spawn_restarted_app(app_root: Path = APP_ROOT, *, sync_requirements: bool = False) -> None:
-    """Spawn a clean fresh instance of FMPYTHONSCOUT (optionally syncing requirements.txt after exit on Windows)."""
+    """Spawn a clean fresh instance of FMPY27 (optionally syncing requirements.txt after exit on Windows)."""
     if sync_requirements and (app_root / "logic" / "requirements.txt").is_file():
         _spawn_post_exit_pip_and_relaunch(
             pip_args=["-r", str(app_root / "logic" / "requirements.txt")],
@@ -1020,9 +1039,9 @@ def _spawn_post_exit_pip_and_relaunch(
         f"pip_args = {pip_args!r}\n"
         f"desc = {banner_desc!r}\n"
         "if os.name == 'nt':\n"
-        "    try: ctypes.windll.kernel32.SetConsoleTitleW('FMPYTHONSCOUT — Updating')\n"
+        "    try: ctypes.windll.kernel32.SetConsoleTitleW('FMPY27 — Updating')\n"
         "    except Exception: pass\n"
-        "print('[FMPYTHONSCOUT] Waiting for app window to close...', flush=True)\n"
+        "print('[FMPY27] Waiting for app window to close...', flush=True)\n"
         "if os.name == 'nt':\n"
         "    k32 = ctypes.windll.kernel32\n"
         "    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]\n"
@@ -1040,7 +1059,7 @@ def _spawn_post_exit_pip_and_relaunch(
         "    for _ in range(60):\n"
         "        try: os.kill(pid, 0); time.sleep(0.25)\n"
         "        except OSError: break\n"
-        "print(f'[FMPYTHONSCOUT] {desc} (please wait — FMPYTHONSCOUT will reopen automatically)...', flush=True)\n"
+        "print(f'[FMPY27] {desc} (please wait — FMPY27 will reopen automatically)...', flush=True)\n"
         "env = dict(os.environ)\n"
         "env['PYTHONDONTWRITEBYTECODE'] = '1'\n"
         "env.pop('__PYVENV_LAUNCHER__', None)\n"
@@ -1052,11 +1071,11 @@ def _spawn_post_exit_pip_and_relaunch(
         "    subprocess.run([py, '-B', '-c', 'import app; app.slim_venv_bloat()'], cwd=cwd, env=env)\n"
         "if res.returncode != 0:\n"
         "    msg = f'{desc} failed. Check your internet connection and try again.'\n"
-        "    print(f'[FMPYTHONSCOUT] ERROR: {msg}', flush=True)\n"
+        "    print(f'[FMPY27] ERROR: {msg}', flush=True)\n"
         "    if os.name == 'nt':\n"
-        "        try: ctypes.windll.user32.MessageBoxW(0, msg, 'FMPYTHONSCOUT Updater', 0x10)\n"
+        "        try: ctypes.windll.user32.MessageBoxW(0, msg, 'FMPY27 Updater', 0x10)\n"
         "        except Exception: pass\n"
-        "print('[FMPYTHONSCOUT] Relaunching FMPYTHONSCOUT...', flush=True)\n"
+        "print('[FMPY27] Relaunching FMPY27...', flush=True)\n"
         "relaunch_env = dict(env)\n"
         "relaunch_env.pop('__PYVENV_LAUNCHER__', None)\n"
         "relaunch_env.update(relaunch_extra_env)\n"
@@ -1183,32 +1202,40 @@ class UpdateManager:
             req_changed_flag = bool(self._snapshot.get("requirements_changed", False))
 
         cur_ver = self._app_version_override or read_local_app_version()
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="fm27-upd") as pool:
-            f_app = pool.submit(check_github_release, self._repo, cur_ver)
-            f_libs = [pool.submit(check_pypi_library, pkg) for pkg in TRACKED_LIBRARIES]
-            app_res = f_app.result()
-            libs_res = [f.result() for f in f_libs]
+        completed = False
+        try:
+            with ThreadPoolExecutor(max_workers=3, thread_name_prefix="fm27-upd") as pool:
+                f_app = pool.submit(check_github_release, self._repo, cur_ver)
+                f_libs = [pool.submit(check_pypi_library, pkg) for pkg in TRACKED_LIBRARIES]
+                app_res = f_app.result()
+                libs_res = [f.result() for f in f_libs]
 
-        update_count = int(bool(app_res.get("update_available"))) + sum(
-            1 for lib in libs_res if lib.get("update_available")
-        )
-        snap = {
-            "checked": True,
-            "checking": False,
-            "checked_at": int(time.time()),
-            "has_updates": update_count > 0,
-            "update_count": update_count,
-            "restart_recommended": restart_flag,
-            "requirements_changed": req_changed_flag,
-            "app": app_res,
-            "libraries": libs_res,
-        }
-        with self._lock:
-            self._checking = False
-            self._snapshot = snap
-            out = json.loads(json.dumps(self._snapshot))
-        self._emit_changed(out)
-        return out
+            update_count = int(bool(app_res.get("update_available"))) + sum(
+                1 for lib in libs_res if lib.get("update_available")
+            )
+            snap = {
+                "checked": True,
+                "checking": False,
+                "checked_at": int(time.time()),
+                "has_updates": update_count > 0,
+                "update_count": update_count,
+                "restart_recommended": restart_flag,
+                "requirements_changed": req_changed_flag,
+                "app": app_res,
+                "libraries": libs_res,
+            }
+            with self._lock:
+                self._checking = False
+                self._snapshot = snap
+                out = json.loads(json.dumps(self._snapshot))
+            completed = True
+            self._emit_changed(out)
+            return out
+        finally:
+            if not completed:
+                with self._lock:
+                    self._checking = False
+                    self._snapshot["checking"] = False
 
     def check_once_async(self) -> None:
         """Fire exactly one non-blocking background update check per app launch."""
@@ -1228,7 +1255,7 @@ class UpdateManager:
             snap_now = self.check_now()
             app_info = snap_now.get("app") or {}
         if not app_info.get("update_available") or not app_info.get("download_url"):
-            raise RuntimeError("FMPYTHONSCOUT is already up to date.")
+            raise RuntimeError("FMPY27 is already up to date.")
 
         res = apply_github_update(
             str(app_info["download_url"]),

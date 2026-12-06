@@ -129,7 +129,7 @@ def _build_custom_empirical_age_map(dev_cfg: dict[str, Any], post_peak: float) -
     if isinstance(table, dict) and table and not _is_legacy_default_age_table(table):
         for k, v in table.items():
             ks = str(k).strip()
-            if not ks.isdigit():
+            if not (ks.isascii() and ks.isdigit()):
                 continue
             ai = int(ks)
             base = _EMP_AGE_DICT.get(ai)
@@ -149,9 +149,11 @@ def _build_custom_empirical_age_map(dev_cfg: dict[str, Any], post_peak: float) -
     if has_custom_table and isinstance(table, dict):
         for k, v in table.items():
             ks = str(k).strip()
-            if ks.isdigit():
+            if ks.isascii() and ks.isdigit():
                 try:
-                    age_map[int(ks)] = max(0.0, float(v))
+                    fv = float(v)
+                    if math.isfinite(fv):
+                        age_map[int(ks)] = max(0.0, fv)
                 except (TypeError, ValueError):
                     pass
     return age_map, custom_post
@@ -272,7 +274,16 @@ def compute_dev_prob(
 
 def _dev_cfg_key(dev_cfg: dict[str, Any]) -> tuple[Any, ...]:
     af = dev_cfg.get("age_factors")
-    af_items = tuple(sorted((str(k), float(v)) for k, v in af.items())) if isinstance(af, dict) else ()
+    af_pairs: list[tuple[str, float]] = []
+    if isinstance(af, dict):
+        for k, v in af.items():
+            try:
+                fv = float(v)
+                if math.isfinite(fv):
+                    af_pairs.append((str(k), fv))
+            except (TypeError, ValueError):
+                continue
+    af_items = tuple(sorted(af_pairs))
     return (
         normalize_dev_mode(dev_cfg.get("dev_mode", "empirical")),
         bool(dev_cfg.get("gap_aware", False)),

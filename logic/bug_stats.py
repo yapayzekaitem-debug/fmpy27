@@ -55,8 +55,10 @@ def _scrub_paths(text: str) -> str:
     try:
         home = str(Path.home())
         if home and len(home) > 3:
-            s = s.replace(home, "<USER_HOME>")
-            s = s.replace(home.replace("\\", "/"), "<USER_HOME>")
+            s = re.sub(re.escape(home), "<USER_HOME>", s, flags=re.IGNORECASE)
+            home_fwd = home.replace("\\", "/")
+            if home_fwd != home:
+                s = re.sub(re.escape(home_fwd), "<USER_HOME>", s, flags=re.IGNORECASE)
     except Exception:
         pass
     return _HOME_PATH_RE.sub("<USER_HOME>", s)
@@ -64,7 +66,7 @@ def _scrub_paths(text: str) -> str:
 
 def _user_agent(version: str | None = None) -> str:
     ver = str(version or read_local_app_version() or "1.0.0").strip()
-    return f"FMPYTHONSCOUT/{ver}"
+    return f"FMPY27/{ver}"
 
 
 def _os_tag() -> str:
@@ -118,9 +120,10 @@ def get_recent_errors_text(max_chars: int = 5800) -> str:
 def install_error_hooks() -> None:
     """Capture uncaught Python/thread exceptions into the in-memory ring buffer without altering default behavior."""
     global _HOOKS_INSTALLED
-    if _HOOKS_INSTALLED:
-        return
-    _HOOKS_INSTALLED = True
+    with _ERR_LOCK:
+        if _HOOKS_INSTALLED:
+            return
+        _HOOKS_INSTALLED = True
 
     orig_excepthook = sys.excepthook
 
@@ -161,14 +164,17 @@ def _post_json(path: str, payload: dict[str, Any], *, timeout: float, version: s
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": _user_agent(version),
-            "X-App": "FMPYTHONSCOUT",
+            "X-App": "FMPY27",
         },
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(raw) if raw.strip() else {}
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                parsed = {"ok": False, "error": f"Server returned non-JSON response (HTTP {int(resp.status)})"}
             return int(resp.status), parsed if isinstance(parsed, dict) else {}
     except urllib.error.HTTPError as exc:
         try:
@@ -428,6 +434,8 @@ def submit_bug_report(
         raise RuntimeError(f"Could not reach the bug report server (offline or network error: {exc.reason}).") from exc
     except TimeoutError as exc:
         raise RuntimeError("Bug report request timed out. Check your internet connection and try again.") from exc
+    except (OSError, json.JSONDecodeError, Exception) as exc:
+        raise RuntimeError(f"Could not send bug report ({type(exc).__name__}: {exc}).") from exc
 
     if status in (200, 201) and data.get("ok"):
         return {

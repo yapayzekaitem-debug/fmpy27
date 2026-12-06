@@ -193,7 +193,7 @@ class ParallelEvaluator:
         self,
         max_workers: int | None = None,
         *,
-        idle_release_seconds: float = 10.0,
+        idle_release_seconds: float = 2.5,
         on_idle_release: Any = None,
         prefer_rust: bool = True,
     ) -> None:
@@ -231,6 +231,47 @@ class ParallelEvaluator:
         if HAS_RUST_CORE or HAS_INTERPRETER_POOL:
             return True
         return ParallelEvaluator._file_backed_main()
+
+    def _acquire_pool_active(self) -> Any:
+        """Atomically acquire (or create) the worker pool and increment _active_calls under _state_lock."""
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("ParallelEvaluator is closed")
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            if self._pool is None:
+                logic_str = str(LOGIC_DIR)
+                cur_pp = os.environ.get("PYTHONPATH", "")
+                if logic_str not in cur_pp.split(os.pathsep):
+                    os.environ["PYTHONPATH"] = f"{logic_str}{os.pathsep}{cur_pp}" if cur_pp else logic_str
+                if self._use_interpreters and InterpreterPoolExecutor is not None:
+                    init_code = (
+                        "import sys; sys.dont_write_bytecode = True; "
+                        f"({logic_str!r} in sys.path) or sys.path.insert(0, {logic_str!r})"
+                    )
+                    self._pool = InterpreterPoolExecutor(
+                        max_workers=self.workers,
+                        initializer=exec,
+                        initargs=(init_code,),
+                    )
+                else:
+                    if not self._file_backed_main():
+                        raise RuntimeError("Multiprocessing spawn requires a file-backed __main__ module")
+                    from concurrent.futures import ProcessPoolExecutor
+                    from multiprocessing import get_context
+                    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+                    self._pool = ProcessPoolExecutor(
+                        max_workers=self.workers,
+                        mp_context=get_context("spawn"),
+                    )
+            self._active_calls += 1
+            return self._pool
+
+    def _release_active(self) -> None:
+        with self._state_lock:
+            self._active_calls = max(0, self._active_calls - 1)
+        self._schedule_idle_release()
 
     def _ensure_pool(self) -> Any:
         with self._state_lock:
@@ -280,7 +321,8 @@ class ParallelEvaluator:
                     if self._closed or self._active_calls > 0:
                         return
                     self._idle_timer = None
-                self.release_idle_workers()
+                if not self.release_if_idle():
+                    return
                 cb = self._on_idle_release
                 if callable(cb):
                     try:
@@ -353,17 +395,20 @@ class ParallelEvaluator:
             self._pool = None
             had_rust = self._rust_warm
             self._rust_warm = False
+            if had_rust:
+                # Release native Rayon workers while holding _state_lock so no new _enter_rust_call races.
+                release_rust_workers()
         if wt is not None and wt is not threading.current_thread():
             wt.join(timeout=2.0)
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
-        if had_rust:
-            release_rust_workers()
         return True
 
     def release_idle_workers(self) -> None:
         """Cancel any owner-bound warmup, then cleanly shut down idle workers to return RAM to the OS."""
         with self._state_lock:
+            if self._active_calls > 0:
+                return
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
                 self._idle_timer = None
@@ -374,12 +419,12 @@ class ParallelEvaluator:
             self._pool = None
             had_rust = self._rust_warm
             self._rust_warm = False
+            if had_rust:
+                release_rust_workers()
         if wt is not None and wt is not threading.current_thread():
             wt.join(timeout=5.0)
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
-        if had_rust:
-            release_rust_workers()
 
     def close(self) -> None:
         try:
@@ -398,33 +443,31 @@ class ParallelEvaluator:
             self._pool = None
             had_rust = self._rust_warm
             self._rust_warm = False
+            can_release_rust = had_rust and self._active_calls == 0
+            if can_release_rust:
+                release_rust_workers()
         if wt is not None and wt is not threading.current_thread():
             wt.join(timeout=5.0)
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
-        if had_rust:
-            release_rust_workers()
 
     def _run_futures(self, pool: Any, fn: Any, tasks: list[Any], cancel: CancelToken | None) -> list[Any]:
-        with self._state_lock:
-            self._active_calls += 1
-            if self._idle_timer is not None:
-                self._idle_timer.cancel()
-                self._idle_timer = None
+        from concurrent.futures import wait as _wait_futs
+
+        futs: list[Future[Any]] = [pool.submit(fn, t) for t in tasks]
         try:
-            futs: list[Future[Any]] = [pool.submit(fn, t) for t in tasks]
             results: list[Any] = []
             for f in futs:
                 if cancel is not None and cancel.cancelled:
-                    for rem in futs:
-                        rem.cancel()
                     raise InterruptedError("Query cancelled")
                 results.append(f.result())
             return results
-        finally:
-            with self._state_lock:
-                self._active_calls = max(0, self._active_calls - 1)
-            self._schedule_idle_release()
+        except BaseException:
+            for rem in futs:
+                rem.cancel()
+            # Ensure every already-running task finishes before callers release shared memoryviews!
+            _wait_futs(futs)
+            raise
 
     def _enter_rust_call(self, will_spawn: bool) -> None:
         with self._state_lock:
@@ -481,7 +524,7 @@ class ParallelEvaluator:
                         arr[rids[i]] = vals[i]
                     out_inline[pidx] = arr
             return out_inline
-        pool = self._ensure_pool()
+        pool = self._acquire_pool_active()
         w = min(self.workers, n)
         chunk = (n + w - 1) // w
         attr_mv = memoryview(slab.attr_buf)
@@ -542,6 +585,7 @@ class ParallelEvaluator:
             attr_mv.release()
             pos_mv.release()
             dense_mv.release()
+            self._release_active()
 
         return out_map
 
@@ -608,19 +652,22 @@ class ParallelEvaluator:
 
         try:
             if self._use_interpreters and total >= 64:
-                pool = self._ensure_pool()
-                w = min(self.workers, total)
-                chunk = (total + w - 1) // w
-                tasks = [
-                    (
-                        attr_mv, pos_mv, dev_mv, age_mv, dense_mv, idx_mv,
-                        out_dev_mv, out_pos_mv, out_sum_mv,
-                        s, min(total, s + chunk), flags, min_pos_rating,
-                        dev_kernel, summary_dispatch,
-                    )
-                    for s in range(0, total, chunk)
-                ]
-                self._run_futures(pool, fk.run_groups_slice, tasks, cancel)
+                pool = self._acquire_pool_active()
+                try:
+                    w = min(self.workers, total)
+                    chunk = (total + w - 1) // w
+                    tasks = [
+                        (
+                            attr_mv, pos_mv, dev_mv, age_mv, dense_mv, idx_mv,
+                            out_dev_mv, out_pos_mv, out_sum_mv,
+                            s, min(total, s + chunk), flags, min_pos_rating,
+                            dev_kernel, summary_dispatch,
+                        )
+                        for s in range(0, total, chunk)
+                    ]
+                    self._run_futures(pool, fk.run_groups_slice, tasks, cancel)
+                finally:
+                    self._release_active()
             else:
                 fk.run_groups_slice((
                     attr_mv, pos_mv, dev_mv, age_mv, dense_mv, idx_mv,

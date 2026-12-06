@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -70,7 +70,7 @@ from qt_ui.columns import (
     is_col_hidden_by_privacy,
     is_col_masked_by_privacy,
 )
-from setup_helper import SLIDES_DIR, VIEWS_DIR, install_uid_view, open_folder_in_os
+from setup_helper import DEFAULT_EXPORTS_REL, SLIDES_DIR, VIEWS_DIR, install_uid_view, open_folder_in_os, resolve_app_path
 
 _SLIDE_PALETTE: dict[str, dict[str, Any]] = {
     "red":   {"stroke": QColor("#ff5a65"), "fill": QColor(255, 90, 101, 44), "badge": QColor("#e53945")},
@@ -88,7 +88,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
             "<b>Don't press F8 on the default Overview table!</b> Two problems here: "
             "(1) <b>39,146 Players Found (First 10000 Shown)</b> — FM27 caps the visible table at 10,000 rows, "
             "so exporting now silently drops ~29,000 players; (2) <b>13 bloated columns</b> slow BepInEx down "
-            "even though FMPYTHONSCOUT already reads every attribute, CA/PA, hidden stat, wage &amp; value directly "
+            "even though FMPY27 already reads every attribute, CA/PA, hidden stat, wage &amp; value directly "
             "from your <code>.fm</code> save. Start by clicking <b>Overview ▾</b>."
         ),
         "boxes": [
@@ -115,7 +115,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
                 "num": 2, "x": 625, "y": 420, "w": 645, "h": 198, "color": "amber",
                 "title": "Too many columns = slow & bloated",
                 "lines": [
-                    "FMPYTHONSCOUT already reads every stat,",
+                    "FMPY27 already reads every stat,",
                     "hidden trait, CA/PA, wage & value from",
                     "your .fm save. Exporting 13 columns is",
                     "slow and risky — we only need 1 (UID)!",
@@ -264,7 +264,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
         "caption": (
             "Add a clean slice condition — like a <b>Position</b> (e.g. <code>D (C)</code>) or <b>Age</b> range "
             "(e.g. 15–21, 22–26, 27+) — so the result drops under <b>10,000</b>. Skip attribute filters here so "
-            "FMPYTHONSCOUT can rank everyone from your <code>.fm</code> save, then click <b>✓ Apply</b>."
+            "FMPY27 can rank everyone from your <code>.fm</code> save, then click <b>✓ Apply</b>."
         ),
         "boxes": [
             {"x": 66, "y": 294, "w": 296, "h": 200, "color": "green"},
@@ -284,7 +284,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
                     "Example: pick D (C) on the pitch, or split",
                     "Age into brackets (15–21, 22–26, 27+).",
                     "Don't add attribute filters here — let",
-                    "FMPYTHONSCOUT score everyone cleanly!",
+                    "FMPY27 score everyone cleanly!",
                 ],
             },
             {
@@ -293,7 +293,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
                 "lines": [
                     "Runs this <10,000 slice. Export multiple",
                     "slices and merge them all together inside",
-                    "FMPYTHONSCOUT's Import CSV dropdown!",
+                    "FMPY27's Import CSV dropdown!",
                 ],
             },
         ],
@@ -305,7 +305,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
         "caption": (
             "<b>6,909 Players Found</b> — <code>(First 10000 Shown)</code> is gone, meaning 100% of matching "
             "players are in the table! Press <b>F8</b> (or <b>F9</b>) and keep <b>hands off mouse &amp; keyboard</b> "
-            "until scrolling stops. Your CSV lands directly inside <code>FMPYTHONSCOUT/logic/exports</code> and "
+            "until scrolling stops. Your CSV lands directly inside <code>FMPY27/logic/exports</code> and "
             "appears live in <b>Import CSV</b>. Need more slices? Click <b>Edit Search (1)</b>, export the next "
             "slice, then check multiple files in Import CSV → <b>Apply Selected</b> to merge them!"
         ),
@@ -332,7 +332,7 @@ GUIDE_SLIDES: tuple[dict[str, Any], ...] = (
                 "title": "Press F8 (or F9) now — hands off mouse & keyboard!",
                 "lines": [
                     "FM View Exporter auto-scrolls from top to bottom and saves a tiny CSV",
-                    "straight into FMPYTHONSCOUT/logic/exports/ (appears live in Import CSV).",
+                    "straight into FMPY27/logic/exports/ (appears live in Import CSV).",
                     "Wait until scrolling finishes (or 'Export fertig' in BepInEx/LogOutput.log).",
                 ],
             },
@@ -514,6 +514,7 @@ class ClickCheckListWidget(InstantTipListWidget):
                             self._style_item(it)
                     self.blockSignals(False)
                     chosen_key = "" if already_only else str(item.data(Qt.ItemDataRole.UserRole) or "")
+                    self.setCurrentRow(row)
                     self.exclusiveSelected.emit(chosen_key)
                     self._last_row = row
                     event.accept()
@@ -532,6 +533,7 @@ class ClickCheckListWidget(InstantTipListWidget):
                             it.setCheckState(new_state)
                 else:
                     item.setCheckState(new_state)
+                self.setCurrentRow(row)
                 self._last_row = row
                 event.accept()
                 return
@@ -659,18 +661,19 @@ class MultiSelectDialog(QDialog):
     def _on_exclusive_selected(self, key: str) -> None:
         if self.chk_simplify is not None:
             # Plain-click replaces only the CURRENT mode's selection while preserving the other mode (Positional <-> Raw)!
-            if self._in_group_mode():
-                if not key:
+            if not key:
+                self._sel_group.clear()
+                self._sel_raw.clear()
+            elif self._in_group_mode():
+                if self._sel_group == {key}:
                     self._sel_group.clear()
-                elif self._sel_group == {key}:
-                    self._sel_group.clear()
+                    self._sel_raw.discard(key)
                 else:
                     self._sel_group = {key}
             else:
-                if not key:
+                if self._sel_raw == {key}:
                     self._sel_raw.clear()
-                elif self._sel_raw == {key}:
-                    self._sel_raw.clear()
+                    self._sel_group.discard(key)
                 else:
                     self._sel_raw = {key}
             self._sync_selected_union()
@@ -1540,17 +1543,21 @@ class QuickFiltersDialog(QDialog):
         self.height_unit = str(height_unit or "cm")
         self._scope = scope
         self._pos_str = pos_str
-        self._selected_skill_ids: list[int] = [int(x) for x in (adv_filters.get("skill_ids") or []) if str(x).isdigit()]
+        self._selected_skill_ids: list[int] = [
+            int(str(x)) for x in (adv_filters.get("skill_ids") or [])
+            if not isinstance(x, bool) and str(x).isascii() and str(x).isdigit()
+        ]
         self._fields: dict[str, QLineEdit] = {}
         self._field_groups: list[tuple[str, str, str]] = []
         self._skill_name_by_id: dict[int, str] = {
-            int(s["id"]): str(s.get("name") or s["id"])
+            int(str(s["id"])): str(s.get("name") or s["id"])
             for s in self.skills_catalog
-            if str(s.get("id", "")).isdigit()
+            if not isinstance(s.get("id", ""), bool) and str(s.get("id", "")).isascii() and str(s.get("id", "")).isdigit()
         }
         self._result_data: dict[str, Any] | None = None
 
         self._build_ui()
+        self._refresh_privacy_field_states()
         self._load_values(adv_filters, qf_fields)
         self._refresh_saved_list()
 
@@ -1926,6 +1933,10 @@ class QuickFiltersDialog(QDialog):
 
     def _collect_active_summary_items(self) -> list[str]:
         items: list[str] = []
+        if self._scope == "my_club":
+            items.append("Scope: My Club")
+        if self._pos_str.strip():
+            items.append(f"Pos: {self._pos_str.strip()}")
         for lbl, k_min, k_max in self._field_groups:
             le_lo = self._fields.get(k_min)
             le_hi = self._fields.get(k_max)
@@ -1962,6 +1973,8 @@ class QuickFiltersDialog(QDialog):
             (self.cb_gender, {"men": "Men Only", "women": "Women Only", "all": "All Genders"}),
         )
         for cb, label_map in _combo_labels:
+            if not cb.isEnabled():
+                continue
             val = str(cb.currentData() or "")
             if val in label_map:
                 items.append(label_map[val])
@@ -2007,17 +2020,24 @@ class QuickFiltersDialog(QDialog):
 
     def _load_values(self, adv: dict[str, Any], fields: dict[str, str]) -> None:
         for k, le in self._fields.items():
-            le.setText(str(fields.get(k) or ""))
+            if not le.isEnabled():
+                le.clear()
+            else:
+                raw_v = fields.get(k)
+                le.setText("" if raw_v is None else str(raw_v))
         self.chk_free.setChecked(bool(adv.get("free_transfer", False)))
         self._set_combo(self.cb_loan, str(adv.get("loan_mode") or ""))
         self._set_combo(self.cb_expiry, str(adv.get("contract_expiry") or ""))
-        self._set_combo(self.cb_foot, str(adv.get("foot_mode") or ""))
+        self._set_combo(self.cb_foot, str(adv.get("foot_mode") or "") if self.cb_foot.isEnabled() else "")
         self._set_combo(self.cb_hg, str(adv.get("hg_mode") or ""))
         self._set_combo(self.cb_eu, str(adv.get("eu_mode") or ""))
         self._set_combo(self.cb_rc_mode, str(adv.get("release_clause_mode") or ""))
         self._set_combo(self.cb_gender, str(adv.get("gender_mode") or "exclude_women"))
         self._set_combo(self.cb_skill_mode, str(adv.get("skill_mode") or "all"))
-        self._selected_skill_ids = [int(x) for x in (adv.get("skill_ids") or []) if str(x).isdigit()]
+        self._selected_skill_ids = [
+            int(str(x)) for x in (adv.get("skill_ids") or [])
+            if not isinstance(x, bool) and str(x).isascii() and str(x).isdigit()
+        ]
         self._update_skills_btn()
         self._update_active_summary()
 
@@ -2030,7 +2050,7 @@ class QuickFiltersDialog(QDialog):
         dlg = MultiSelectDialog("Special Skills", items, [str(x) for x in self._selected_skill_ids], parent=self)
         try:
             if dlg.exec() == QDialog.DialogCode.Accepted:
-                self._selected_skill_ids = [int(x) for x in dlg.selected_keys() if x.isdigit()]
+                self._selected_skill_ids = [int(x) for x in dlg.selected_keys() if x.isascii() and x.isdigit()]
                 self._update_skills_btn()
                 self._update_active_summary()
         finally:
@@ -2072,6 +2092,14 @@ class QuickFiltersDialog(QDialog):
     def _refresh_privacy_field_states(self) -> None:
         for le_min, le_max, priv_col, ph_min, ph_max in getattr(self, "_range_pairs", ()):
             self._apply_range_pair_privacy(le_min, le_max, priv_col, ph_min, ph_max)
+        if hasattr(self, "cb_foot"):
+            foot_masked = is_col_masked_by_privacy("left_foot", self.privacy, self._scope)
+            self.cb_foot.setEnabled(not foot_masked)
+            self.cb_foot.setToolTip(
+                "Disabled while Attribute Masking is active for external players (switch scope to My Club or adjust Settings → Privacy)."
+                if foot_masked
+                else ""
+            )
 
     def _apply_spec(self, key: str) -> None:
         for le in self._fields.values():
@@ -2089,6 +2117,8 @@ class QuickFiltersDialog(QDialog):
         self._update_skills_btn()
         if key == "reset":
             self._pos_str = ""
+            self._scope = "all"
+            self._refresh_privacy_field_states()
         elif key == "wonderkid":
             self._fields["age_max"].setText("21")
             if self._fields["pa_min"].isEnabled():
@@ -2125,6 +2155,8 @@ class QuickFiltersDialog(QDialog):
             ("eu_mode", self.cb_eu),
             ("release_clause_mode", self.cb_rc_mode),
         ):
+            if not cb.isEnabled():
+                continue
             v = str(cb.currentData() or "")
             if v:
                 adv[key] = v
@@ -2164,10 +2196,11 @@ class QuickFiltersDialog(QDialog):
         if not ok or not name.strip():
             return
         try:
-            self.state.save_quick_filter(name.strip(), self._collect_current(), overwrite=True)
+            res = self.state.save_quick_filter(name.strip(), self._collect_current(), overwrite=True)
+            saved_name = str((res or {}).get("name") or name.strip())
             self._refresh_saved_list()
             for i in range(self.cb_saved.count()):
-                if self.cb_saved.itemData(i) == name.strip():
+                if self.cb_saved.itemData(i) == saved_name:
                     self.cb_saved.setCurrentIndex(i)
                     break
         except Exception as exc:
@@ -2821,7 +2854,7 @@ class SetupWizardDialog(QDialog):
 
     def __init__(self, state: Any, setup_payload: dict[str, Any], parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("FMPYTHONSCOUT Setup Wizard")
+        self.setWindowTitle("FMPY27 Setup Wizard")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint)
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
@@ -2909,7 +2942,7 @@ class SetupWizardDialog(QDialog):
         b_eb = QPushButton("Browse…", c2)
         b_eo = QPushButton("Open Folder", c2)
         b_eb.clicked.connect(lambda: self._browse_into(self.le_exports, "Select CSV Exports Folder"))
-        b_eo.clicked.connect(lambda: open_folder_in_os(Path(self.setup.get("exports_dir", {}).get("resolved", "logic/exports"))))
+        b_eo.clicked.connect(self._open_exports_folder)
         r2.addWidget(self.le_exports, 1)
         r2.addWidget(b_eb)
         r2.addWidget(b_eo)
@@ -2969,7 +3002,7 @@ class SetupWizardDialog(QDialog):
         cmp_r.setObjectName("InfoBox")
         cl_r = QVBoxLayout(cmp_r)
         cl_r.setContentsMargins(10, 8, 10, 8)
-        cl_r.addWidget(QLabel("<b>FMPYTHONSCOUT (Save + BepInEx CSV)</b>", cmp_r))
+        cl_r.addWidget(QLabel("<b>FMPY27 (Save + BepInEx CSV)</b>", cmp_r))
         d_cr = QLabel(
             "Connects both: the read-only <b>FM View Exporter</b> mod exports your live in-game <i>Interested in Transfer / Loan</i> "
             "<code>Unique ID</code> list into <code>logic/exports</code>, and we merge it with full <code>.fm</code> save data.",
@@ -3253,9 +3286,19 @@ class SetupWizardDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, "Install Failed", str(exc))
 
+    def _open_exports_folder(self) -> None:
+        raw_exp = self.le_exports.text().strip() or str(self.setup.get("exports_dir", {}).get("resolved", DEFAULT_EXPORTS_REL))
+        try:
+            open_folder_in_os(resolve_app_path(raw_exp, DEFAULT_EXPORTS_REL))
+        except Exception as exc:
+            QMessageBox.warning(self, "Open Folder Failed", str(exc))
+
     def _open_views_bundle(self) -> None:
-        VIEWS_DIR.mkdir(parents=True, exist_ok=True)
-        open_folder_in_os(VIEWS_DIR)
+        try:
+            VIEWS_DIR.mkdir(parents=True, exist_ok=True)
+            open_folder_in_os(VIEWS_DIR)
+        except Exception as exc:
+            QMessageBox.warning(self, "Open Folder Failed", str(exc))
 
     def _write_bepinex_cfg(self) -> None:
         try:
@@ -3335,7 +3378,7 @@ class UpdatesDialog(QDialog):
 
     def __init__(self, state: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Updates — FMPYTHONSCOUT & Runtime Libraries")
+        self.setWindowTitle("Updates — FMPY27 & Runtime Libraries")
         self.resize(600, 460)
         self.state = state
         self._worker: _UpdateTaskWorker | None = None
@@ -3346,7 +3389,7 @@ class UpdatesDialog(QDialog):
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(10)
 
-        # ── Card 1: FMPYTHONSCOUT (GitHub) ──
+        # ── Card 1: FMPY27 (GitHub) ──
         app_card = QFrame(self)
         app_card.setObjectName("Card")
         al = QVBoxLayout(app_card)
@@ -3354,7 +3397,7 @@ class UpdatesDialog(QDialog):
         al.setSpacing(6)
 
         app_hdr = QHBoxLayout()
-        app_title = QLabel("FMPYTHONSCOUT (GitHub)", app_card)
+        app_title = QLabel("FMPY27 (GitHub)", app_card)
         app_title.setObjectName("CardTitle")
         self.lbl_app_pill = QLabel("Checking…", app_card)
         self.lbl_app_pill.setObjectName("Pill")
@@ -3495,12 +3538,12 @@ class UpdatesDialog(QDialog):
             new_v = res.get("new_version") or ""
             n_files = int(res.get("files_updated") or 0)
             self.lbl_status.setText(
-                f"Installed FMPYTHONSCOUT v{new_v} cleanly ({n_files} files synced, your config & saves preserved). Restart to apply."
+                f"Installed FMPY27 v{new_v} cleanly ({n_files} files synced, your config & saves preserved). Restart to apply."
             )
             ans = QMessageBox.question(
                 self,
                 "App Update Installed",
-                f"FMPYTHONSCOUT v{new_v} has been installed cleanly (your config, saves, and exports were preserved).\n\nRestart FMPYTHONSCOUT now to apply the update?",
+                f"FMPY27 v{new_v} has been installed cleanly (your config, saves, and exports were preserved).\n\nRestart FMPY27 now to apply the update?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
@@ -3508,11 +3551,11 @@ class UpdatesDialog(QDialog):
                 self._trigger_restart()
         elif task == "upgrade_libs" and isinstance(res, dict):
             self._render(res.get("updates", self.state.updates_status()))
-            self.lbl_status.setText("Library upgrade completed cleanly. Restart FMPYTHONSCOUT to apply.")
+            self.lbl_status.setText("Library upgrade completed cleanly. Restart FMPY27 to apply.")
             ans = QMessageBox.question(
                 self,
                 "Libraries Upgraded",
-                "Selected Python libraries were upgraded cleanly.\n\nRestart FMPYTHONSCOUT now to apply changes?",
+                "Selected Python libraries were upgraded cleanly.\n\nRestart FMPY27 now to apply changes?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
@@ -3562,17 +3605,18 @@ class UpdatesDialog(QDialog):
         )
         muted_col = "#475569" if is_light else "#94a3b8"
 
+        cur_v_esc = _html.escape(cur_v)
         if st.get("checking"):
             self.lbl_app_pill.setText("Checking…")
             self.lbl_app_pill.setStyleSheet("")
-            self.lbl_app.setText(f"<b>FMPYTHONSCOUT v{cur_v}</b> — Checking GitHub…")
+            self.lbl_app.setText(f"<b>FMPY27 v{cur_v_esc}</b> — Checking GitHub…")
             self.lbl_notes.hide()
         elif avail:
-            rel_name = str(app.get("release_name") or f"v{lat_v}")
+            rel_name = _html.escape(str(app.get("release_name") or f"v{lat_v}"))
             self.lbl_app_pill.setText("Update Available")
             self.lbl_app_pill.setStyleSheet(pill_warn_css)
             self.lbl_app.setText(
-                f"<b>New FMPYTHONSCOUT update available:</b> {rel_name} (installed: v{cur_v})<br>"
+                f"<b>New FMPY27 update available:</b> {rel_name} (installed: v{cur_v_esc})<br>"
                 f"<span style='color:{muted_col};'>Updates app code cleanly from GitHub while keeping your config, profiles, saves, and exports intact.</span>"
             )
             notes = str(app.get("release_notes") or "").strip()
@@ -3585,12 +3629,13 @@ class UpdatesDialog(QDialog):
         elif status in ("offline", "error", "not_published", "placeholder"):
             self.lbl_app_pill.setText("Offline" if status == "offline" else ("Not Published" if status == "not_published" else "Info"))
             self.lbl_app_pill.setStyleSheet("")
-            self.lbl_app.setText(f"<b>FMPYTHONSCOUT v{cur_v}</b> — {app.get('message') or status}")
+            msg_esc = _html.escape(str(app.get("message") or status))
+            self.lbl_app.setText(f"<b>FMPY27 v{cur_v_esc}</b> — {msg_esc}")
             self.lbl_notes.hide()
         else:
             self.lbl_app_pill.setText("Up to date")
             self.lbl_app_pill.setStyleSheet(pill_ok_css)
-            self.lbl_app.setText(f"<b>FMPYTHONSCOUT v{cur_v}</b> — Up to date.")
+            self.lbl_app.setText(f"<b>FMPY27 v{cur_v_esc}</b> — Up to date.")
             self.lbl_notes.hide()
 
         self.lib_list.clear()
@@ -3631,9 +3676,9 @@ class UpdatesDialog(QDialog):
             req = str(sp.get("configured_mode") or eff).lower()
             compat_ok = bool(sp.get("compatible", False))
             auto_sw = bool(sp.get("auto_switched", False))
-            reason = str(sp.get("reason") or "").strip()
-            fm_ver = str(sp.get("fmsave_version") or "")
-            core_ver = sp.get("rust_core_version")
+            reason = _html.escape(str(sp.get("reason") or "").strip())
+            fm_ver = _html.escape(str(sp.get("fmsave_version") or ""))
+            core_ver = _html.escape(str(sp.get("rust_core_version") or ""))
             ver_txt = f" (core v{core_ver}" + (f", fmsave {fm_ver})" if fm_ver else ")") if core_ver else ""
             if eff == "rust" and compat_ok:
                 self.lbl_parser_pill.setText("Rust Multi-Core")
@@ -3671,8 +3716,8 @@ class UpdatesDialog(QDialog):
     def _install_app_update(self) -> None:
         ans = QMessageBox.question(
             self,
-            "Install FMPYTHONSCOUT Update",
-            "Download and install the latest FMPYTHONSCOUT update from GitHub?\n\n"
+            "Install FMPY27 Update",
+            "Download and install the latest FMPY27 update from GitHub?\n\n"
             "Your config, custom profiles, quick filters, saves, and exports will NOT be touched.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
@@ -3700,7 +3745,7 @@ class UpdatesDialog(QDialog):
                 self,
                 "Upgrade & Relaunch",
                 f"Upgrade {', '.join(pkgs)} cleanly?\n\n"
-                "FMPYTHONSCOUT will briefly close so Windows can safely replace loaded library files, "
+                "FMPY27 will briefly close so Windows can safely replace loaded library files, "
                 "then automatically reopen as soon as the upgrade completes.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
@@ -3770,7 +3815,7 @@ class ReportBugDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Report a Bug — FMPYTHONSCOUT")
+        self.setWindowTitle("Report a Bug — FMPY27")
         screen = parent.screen() if parent is not None else None
         if screen is not None:
             av = screen.availableGeometry()
@@ -3795,7 +3840,7 @@ class ReportBugDialog(QDialog):
         title_lbl = QLabel("Report a Bug", self)
         title_lbl.setObjectName("BrandTitle")
         sub_lbl = QLabel(
-            "Submits a bug report directly to the FMPYTHONSCOUT issue tracker — no GitHub account required.",
+            "Submits a bug report directly to the FMPY27 issue tracker — no GitHub account required.",
             self,
         )
         sub_lbl.setObjectName("MutedLabel")

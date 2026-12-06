@@ -1,11 +1,13 @@
 # language: Python 3.11+, file: logic/setup_helper.py, target: Cross-platform OS path detection, BepInEx FM View Exporter config, and tutorial video helper
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +29,7 @@ FACE_MIME = {
     ".jpeg": "image/jpeg",
 }
 _FACE_CFG_RE = re.compile(
-    r'from="([^"]+)"[^>]*?to="graphics/pictures/person/(?:r-)?(\d+)/portrait"',
+    r'from="([^"]+)"[^>]*?to="graphics/pictures/person/(?:r-)?([0-9]+)/portrait"',
     re.IGNORECASE,
 )
 
@@ -41,14 +43,16 @@ class FacepackResolver:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._dir_key: str = ""
         self._xml_index: dict[int, str] | None = None
         self._xml_built: bool = False
 
     def clear(self) -> None:
-        self._dir_key = ""
-        self._xml_index = None
-        self._xml_built = False
+        with self._lock:
+            self._dir_key = ""
+            self._xml_index = None
+            self._xml_built = False
 
     @staticmethod
     def _probe_direct(root: Path, uid: int) -> Path | None:
@@ -88,7 +92,8 @@ class FacepackResolver:
                     # Skip identity root mappings (<uid> / r-<uid>) — _probe_direct already resolves them in O(1) with 0 RAM!
                     if not prefix and (rel_clean == uid_str or rel_clean == f"r-{uid_str}"):
                         continue
-                    if ".." in rel_clean.split("/"):
+                    parts = rel_clean.split("/")
+                    if ".." in parts or (parts and ":" in parts[0]):
                         continue
                     uid_int = int(uid_str)
                     if uid_int not in mapping:
@@ -108,23 +113,41 @@ class FacepackResolver:
         if direct is not None:
             return direct
         key = str(root).lower()
-        if self._dir_key != key:
-            self._dir_key = key
-            self._xml_index = None
-            self._xml_built = False
-        if not self._xml_built:
-            self._xml_index = self._build_xml_index(root)
-            self._xml_built = True
-        if not self._xml_index:
+        with self._lock:
+            if self._dir_key != key:
+                self._dir_key = key
+                self._xml_index = None
+                self._xml_built = False
+            if not self._xml_built:
+                self._xml_index = self._build_xml_index(root)
+                self._xml_built = True
+            idx = self._xml_index
+        if not idx:
             return None
-        rel = self._xml_index.get(uid)
+        rel = idx.get(uid)
         if not rel:
             return None
+        try:
+            root_res = root.resolve()
+        except OSError:
+            return None
         cand = root / rel
+        try:
+            cand_res = cand.resolve()
+            if root_res != cand_res and root_res not in cand_res.parents:
+                return None
+        except OSError:
+            return None
         if cand.is_file():
             return cand
         for ext in FACE_EXTS:
             with_ext = root / f"{rel}{ext}"
+            try:
+                we_res = with_ext.resolve()
+                if root_res != we_res and root_res not in we_res.parents:
+                    continue
+            except OSError:
+                continue
             if with_ext.is_file():
                 return with_ext
         return None
@@ -291,12 +314,12 @@ def format_bepinex_output_folder(exports_dir: Path, os_key: str | None = None) -
 def render_bepinex_cfg(output_folder: str, hotkey: str = "F8") -> str:
     clean_hotkey = (hotkey or "F8").strip() or "F8"
     return (
-        "## Settings file for FM View Exporter (configured by FMPYTHONSCOUT)\n"
+        "## Settings file for FM View Exporter (configured by FMPY27)\n"
         "## Plugin GUID: de.electrohugin.fmviewexporter\n\n"
         "[Export]\n\n"
         "## English = comma separator, German = semicolon.\n"
         "CsvStyle = English\n\n"
-        "## Target folder inside FMPYTHONSCOUT (self-contained CSV exports subfolder).\n"
+        "## Target folder inside FMPY27 (self-contained CSV exports subfolder).\n"
         f"OutputFolder = {output_folder}\n\n"
         "## Optional filename prefix (empty = default).\n"
         "FilePrefix = \n\n"
@@ -528,30 +551,42 @@ def pick_folder(title: str, initial_dir: str = "") -> str:
     init_str = str(init_path) if init_path.is_dir() else str(Path.home())
 
     if os_key == "macos":
-        script = f'POSIX path of (choose folder with prompt {title!r} default location POSIX file {init_str!r})'
+        script = f'POSIX path of (choose folder with prompt {json.dumps(title)} default location POSIX file {json.dumps(init_str)})'
         try:
             res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
             if res.returncode == 0 and res.stdout.strip():
                 return res.stdout.strip().rstrip("/")
+            if res.returncode == 1:
+                return ""
         except Exception:
             pass
     elif os_key == "linux":
         if shutil.which("zenity"):
-            res = subprocess.run(
-                ["zenity", "--file-selection", "--directory", f"--title={title}", f"--filename={init_str}/"],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip()
+            try:
+                res = subprocess.run(
+                    ["zenity", "--file-selection", "--directory", f"--title={title}", f"--filename={init_str}/"],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()
+                if res.returncode == 1:
+                    return ""
+            except Exception:
+                pass
         if shutil.which("kdialog"):
-            res = subprocess.run(
-                ["kdialog", "--getexistingdirectory", init_str, "--title", title],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip()
+            try:
+                res = subprocess.run(
+                    ["kdialog", "--getexistingdirectory", init_str, "--title", title],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()
+                if res.returncode == 1:
+                    return ""
+            except Exception:
+                pass
 
     py_exe = Path(sys.executable)
     if os.name == "nt" and py_exe.name.lower() == "pythonw.exe":

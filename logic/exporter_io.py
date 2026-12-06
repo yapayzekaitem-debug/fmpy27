@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -19,11 +20,25 @@ class _TableParser(HTMLParser):
         self._row: list[str] | None = None
         self._cell: list[str] | None = None
 
+    def _flush_cell(self) -> None:
+        if self._cell is not None and self._row is not None:
+            self._row.append("".join(self._cell).strip())
+            self._cell = None
+
+    def _flush_row(self) -> None:
+        self._flush_cell()
+        if self._row is not None:
+            if any(cell != "" for cell in self._row):
+                self.rows.append(self._row)
+            self._row = None
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         if t == "tr":
+            self._flush_row()
             self._row = []
         elif t in ("td", "th") and self._row is not None:
+            self._flush_cell()
             self._cell = []
 
     def handle_data(self, data: str) -> None:
@@ -32,13 +47,14 @@ class _TableParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in ("td", "th") and self._cell is not None and self._row is not None:
-            self._row.append("".join(self._cell).strip())
-            self._cell = None
-        elif t == "tr" and self._row is not None:
-            if any(cell != "" for cell in self._row):
-                self.rows.append(self._row)
-            self._row = None
+        if t in ("td", "th"):
+            self._flush_cell()
+        elif t in ("tr", "table"):
+            self._flush_row()
+
+    def close(self) -> None:
+        super().close()
+        self._flush_row()
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,14 +87,14 @@ def _find_uid_column(headers: list[str]) -> int:
     )
 
 
-_NON_DIGITS_RE = re.compile(r"[^\d]+")
+_NON_DIGITS_RE = re.compile(r"[^0-9]+")
 
 
 def _parse_uid(raw: str) -> int | None:
     s = raw.strip()
     if not s:
         return None
-    if s.isdigit():
+    if s.isascii() and s.isdigit():
         return int(s)
     digits = _NON_DIGITS_RE.sub("", s)
     return int(digits) if digits else None
@@ -90,23 +106,27 @@ def parse_export_text(text: str, ext: str, source_label: str = "export") -> Expo
     if ext in (".html", ".htm"):
         parser = _TableParser()
         parser.feed(text)
+        parser.close()
         rows = parser.rows
         if len(rows) < 2:
             raise ValueError(f"HTML export contains no data rows: {source_label}")
         headers = rows[0]
         data_rows = rows[1:]
     else:
-        lines = text.splitlines()
-        first_line = lines[0] if lines else ""
+        first_line = next((ln for ln in text.splitlines() if ln.strip()), "")
         delim = ";" if first_line.count(";") > first_line.count(",") else (
             "\t" if first_line.count("\t") > first_line.count(",") else ","
         )
-        reader = csv.reader(lines, delimiter=delim)
-        first = next(reader, None)
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delim)
+        first = None
+        for cand in reader:
+            if any(cell.strip() for cell in cand):
+                first = cand
+                break
         if first is None:
             raise ValueError(f"CSV export contains no data rows: {source_label}")
         headers = [h.strip() for h in first]
-        data_rows = list(reader)
+        data_rows = [row for row in reader if any(cell.strip() for cell in row)]
         if not data_rows:
             raise ValueError(f"CSV export contains no data rows: {source_label}")
 
@@ -187,12 +207,23 @@ def find_latest_export(exports_dir: Path) -> Path | None:
     """Return newest CSV or HTML file in the FM27 exports directory, if any."""
     if not exports_dir.is_dir():
         return None
-    candidates = [
-        p
-        for p in exports_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in (".csv", ".html", ".htm")
-    ]
-    if not candidates:
+    best_path: Path | None = None
+    best_mtime = -1.0
+    try:
+        entries = list(exports_dir.iterdir())
+    except OSError:
         return None
-    return max(candidates, key=lambda p: p.stat().st_mtime)
+    for p in entries:
+        if p.suffix.lower() not in (".csv", ".html", ".htm"):
+            continue
+        try:
+            if not p.is_file():
+                continue
+            mt = p.stat().st_mtime
+        except OSError:
+            continue
+        if best_path is None or mt > best_mtime:
+            best_path = p
+            best_mtime = mt
+    return best_path
 

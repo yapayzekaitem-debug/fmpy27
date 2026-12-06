@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
+import tempfile
 from typing import Any
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
 THEMES: dict[str, dict[str, str]] = {
@@ -186,6 +188,28 @@ def build_qpalette(pal: dict[str, Any]) -> QPalette:
     return qp
 
 
+@lru_cache(maxsize=64)
+def _cached_arrow_svg_url(direction: str, color_hex: str) -> str:
+    """Write a tiny crisp vector SVG triangle icon in temp dir and return a QSS-safe url(...) path."""
+    col = str(color_hex or "#eef3fa").strip()
+    safe_col = "".join(ch for ch in col if ch.isalnum()) or "eef3fa"
+    d = "up" if direction == "up" else "down"
+    pts = "5,2.2 1.2,7.6 8.8,7.6" if d == "up" else "1.2,2.6 8.8,2.6 5,8.0"
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10">'
+        f'<polygon points="{pts}" fill="{col}"/></svg>'
+    )
+    try:
+        icon_dir = Path(tempfile.gettempdir()) / "fm27_scout_ui_icons"
+        icon_dir.mkdir(parents=True, exist_ok=True)
+        path = icon_dir / f"arrow_{d}_{safe_col}.svg"
+        if not path.is_file() or path.read_text(encoding="utf-8") != svg:
+            path.write_text(svg, encoding="utf-8")
+        return path.as_posix()
+    except OSError:
+        return ""
+
+
 def build_qss(pal: dict[str, Any], zoom_pct: int = 100) -> str:
     scale = max(0.75, min(1.8, zoom_pct / 100.0))
     font_px = max(12, round(pal["font_pt"] * 1.24 * scale))
@@ -202,6 +226,14 @@ def build_qss(pal: dict[str, Any], zoom_pct: int = 100) -> str:
     input_hover_border = "#94a3b8" if is_light else "#475569"
     row_hover_bg = "rgba(15, 23, 42, 0.06)" if is_light else "rgba(148, 163, 184, 0.12)"
     row_hover_border = "rgba(15, 23, 42, 0.16)" if is_light else "rgba(148, 163, 184, 0.26)"
+    arrow_down_muted = _cached_arrow_svg_url("down", pal["muted"])
+    arrow_down_strong = _cached_arrow_svg_url("down", pal["text_strong"])
+    arrow_up_text = _cached_arrow_svg_url("up", pal["text"])
+    arrow_down_text = _cached_arrow_svg_url("down", pal["text"])
+    qss_combo_down = f'image: url("{arrow_down_muted}"); width: 9px; height: 9px;' if arrow_down_muted else "width: 0px; height: 0px;"
+    qss_combo_down_hi = f'image: url("{arrow_down_strong}"); width: 9px; height: 9px;' if arrow_down_strong else ""
+    qss_sb_up = f'image: url("{arrow_up_text}"); width: 9px; height: 9px;' if arrow_up_text else "width: 0px; height: 0px;"
+    qss_sb_down = f'image: url("{arrow_down_text}"); width: 9px; height: 9px;' if arrow_down_text else "width: 0px; height: 0px;"
 
     return f"""
 QWidget {{
@@ -410,15 +442,74 @@ QComboBox {{
 }}
 QComboBox::drop-down {{
     border: none;
-    width: 18px;
+    width: 20px;
+}}
+QComboBox::down-arrow {{
+    {qss_combo_down}
+}}
+QComboBox::down-arrow:hover, QComboBox::down-arrow:on {{
+    {qss_combo_down_hi}
 }}
 QComboBox QAbstractItemView {{
     background-color: {pal['panel']};
     color: {pal['text']};
     border: 1px solid {pal['line']};
     outline: 0;
+    padding: 2px;
     selection-background-color: {pal['active_row']};
     selection-color: {pal['text_strong']};
+}}
+QComboBox QAbstractItemView::item {{
+    padding: 4px 8px;
+    min-height: 22px;
+}}
+QComboBox QAbstractItemView QScrollBar:vertical {{
+    background: {pal['panel2']};
+    width: 16px;
+    margin: 18px 0 18px 0;
+    border-left: 1px solid {pal['line_soft']};
+}}
+QComboBox QAbstractItemView QScrollBar::handle:vertical {{
+    background: {pal['line']};
+    min-height: 26px;
+    border-radius: 4px;
+    margin: 2px;
+}}
+QComboBox QAbstractItemView QScrollBar::handle:vertical:hover {{
+    background: {pal['accent']};
+}}
+QComboBox QAbstractItemView QScrollBar::sub-line:vertical {{
+    height: 18px;
+    subcontrol-position: top;
+    subcontrol-origin: margin;
+    background: {pal['btn_bg']};
+    border-bottom: 1px solid {pal['line_soft']};
+}}
+QComboBox QAbstractItemView QScrollBar::sub-line:vertical:hover {{
+    background: {pal['btn_hover']};
+}}
+QComboBox QAbstractItemView QScrollBar::add-line:vertical {{
+    height: 18px;
+    subcontrol-position: bottom;
+    subcontrol-origin: margin;
+    background: {pal['btn_bg']};
+    border-top: 1px solid {pal['line_soft']};
+}}
+QComboBox QAbstractItemView QScrollBar::add-line:vertical:hover {{
+    background: {pal['btn_hover']};
+}}
+QComboBox QAbstractItemView QScrollBar::up-arrow:vertical {{
+    {qss_sb_up}
+}}
+QComboBox QAbstractItemView QScrollBar::down-arrow:vertical {{
+    {qss_sb_down}
+}}
+QComboBox QAbstractItemView QScrollBar[comboArrow="true"]::up-arrow:vertical,
+QComboBox QAbstractItemView QScrollBar[comboArrow="true"]::down-arrow:vertical {{
+    image: none;
+    width: 0px;
+    height: 0px;
+    border: none;
 }}
 QCheckBox {{
     spacing: 6px;
@@ -606,12 +697,12 @@ def parse_masked_stat_range(val: Any) -> tuple[int, int] | None:
     norm = s.replace("–", "-").replace("—", "-")
     if "-" in norm:
         parts = [p.strip() for p in norm.split("-", 1)]
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        if len(parts) == 2 and parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit():
             lo, hi = int(parts[0]), int(parts[1])
             if 1 <= lo <= 20 and 1 <= hi <= 20:
                 return (min(lo, hi), max(lo, hi))
         return None
-    if norm.isdigit():
+    if norm.isascii() and norm.isdigit():
         v = int(norm)
         if 1 <= v <= 20:
             return (v, v)
@@ -687,6 +778,7 @@ def flag_pixmap(code: str, width: int = 26, height: int = 19) -> QPixmap:
     return pm
 
 
+
 def flag_strip_pixmap(keys: list[str] | tuple[str, ...], width: int = 26, height: int = 19) -> QPixmap:
     clean = [k for k in keys if k and k.upper() != "XX"][:3]
     if not clean:
@@ -704,3 +796,362 @@ def flag_strip_pixmap(keys: list[str] | tuple[str, ...], width: int = 26, height
         painter.drawPixmap(i * (width + gap), 0, flag_pixmap(k, width, height))
     painter.end()
     return pm
+
+
+# ─────────────────────────────────────────────────────────────────────
+# FM27 Auto-Contrast Club Color Engine (WCAG-safe on OLED & Daylight)
+# ─────────────────────────────────────────────────────────────────────
+CLUB_COLOR_NONE = 0xFF000000
+
+
+def _srgb_rel_lum(r: int, g: int, b: int) -> float:
+    def _lin(ch: int) -> float:
+        c = ch / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def _contrast_ratio(l1: float, l2: float) -> float:
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _rgb_to_hsl(r: int, g: int, b: int) -> tuple[float, float, float]:
+    rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
+    mx, mn = max(rf, gf, bf), min(rf, gf, bf)
+    l = 0.5 * (mx + mn)
+    d = mx - mn
+    if d < 1e-6:
+        return 0.0, 0.0, l
+    s = d / (2.0 - mx - mn) if l > 0.5 else d / (mx + mn)
+    if mx == rf:
+        h = ((gf - bf) / d + (6.0 if gf < bf else 0.0)) / 6.0
+    elif mx == gf:
+        h = ((bf - rf) / d + 2.0) / 6.0
+    else:
+        h = ((rf - gf) / d + 4.0) / 6.0
+    return h % 1.0, s, l
+
+
+def _hsl_to_rgb(h: float, s: float, l: float) -> tuple[int, int, int]:
+    if s <= 1e-6:
+        v = max(0, min(255, int(round(l * 255.0))))
+        return v, v, v
+    q = l * (1.0 + s) if l < 0.5 else (l + s - l * s)
+    p = 2.0 * l - q
+
+    def _hue(t: float) -> float:
+        t = t % 1.0
+        if t < 1.0 / 6.0:
+            return p + (q - p) * 6.0 * t
+        if t < 0.5:
+            return q
+        if t < 2.0 / 3.0:
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        return p
+
+    return (
+        max(0, min(255, int(round(_hue(h + 1.0 / 3.0) * 255.0)))),
+        max(0, min(255, int(round(_hue(h) * 255.0)))),
+        max(0, min(255, int(round(_hue(h - 1.0 / 3.0) * 255.0)))),
+    )
+
+
+def _deterministic_club_rgb(club_uid: int, club_name: str) -> tuple[int, int]:
+    """Stable non-black, non-white fallback color pair consistent across Players, Clubs & Stats."""
+    h_val = 0
+    if club_name:
+        acc = 2166136261
+        for ch in club_name.strip().lower().encode("utf-8", errors="ignore"):
+            acc = ((acc ^ ch) * 16777619) & 0xFFFFFFFF
+        h_val = acc
+    elif club_uid >= 0:
+        h_val = (int(club_uid) * 2654435761) & 0xFFFFFFFF
+    hue = ((h_val % 360) / 360.0)
+    sat = 0.52 + ((h_val >> 9) % 24) / 100.0
+    lit = 0.40 + ((h_val >> 15) % 14) / 100.0
+    r, g, b = _hsl_to_rgb(hue, sat, lit)
+    return ((r << 16) | (g << 8) | b), 0xFAFAFA
+
+
+def resolve_club_rgb_pair(
+    bg_rgb: int | None,
+    fg_rgb: int | None,
+    *,
+    club_uid: int = -1,
+    club_name: str = "",
+) -> tuple[int, int]:
+    """Return concrete 24-bit (bg_rgb, fg_rgb), falling back deterministically if absent."""
+    if bg_rgb is not None and 0 <= int(bg_rgb) < CLUB_COLOR_NONE:
+        bg_c = int(bg_rgb) & 0xFFFFFF
+        fg_c = (int(fg_rgb) & 0xFFFFFF) if (fg_rgb is not None and 0 <= int(fg_rgb) < CLUB_COLOR_NONE) else 0xFAFAFA
+        return bg_c, fg_c
+    return _deterministic_club_rgb(club_uid, club_name)
+
+
+@lru_cache(maxsize=4096)
+def _club_bg_rgb_cached(
+    bg_rgb: int,
+    fg_rgb: int,
+    base_rgb: int,
+    is_light: bool,
+    emphasis: bool,
+) -> tuple[int, int, int]:
+    """Auto-adjust pure-black/pure-white/extreme club colors and blend for WCAG readability."""
+    r1, g1, b1 = (bg_rgb >> 16) & 0xFF, (bg_rgb >> 8) & 0xFF, bg_rgb & 0xFF
+    r2, g2, b2 = (fg_rgb >> 16) & 0xFF, (fg_rgb >> 8) & 0xFF, fg_rgb & 0xFF
+    h1, s1, l1 = _rgb_to_hsl(r1, g1, b1)
+    h2, s2, l2 = _rgb_to_hsl(r2, g2, b2)
+
+    bg_is_extreme = s1 < 0.16 or l1 < 0.08 or l1 > 0.90
+    fg_is_chromatic = s2 >= 0.20 and 0.07 < l2 < 0.90
+
+    if bg_is_extreme:
+        if fg_is_chromatic:
+            # E.g. Real Madrid (#FAFAFA/#17285C), Tottenham (#FFFFFF/#17285C), AC Milan (#1E2021/#CF1C2C):
+            # gently grey out the pure white/black while carrying the club's true secondary hue!
+            h = h2
+            s = max(0.28, min(0.68, s2 * 0.85))
+            l = 0.44 if l1 > 0.5 else 0.36
+        else:
+            # Pure black & white clubs (Juventus, Beşiktaş, Newcastle):
+            # grey out slightly into crisp cool slate/silver so it never vanishes or blinds text!
+            h, s, l = 0.60, 0.12, (0.48 if not is_light else 0.56)
+    else:
+        h = h1
+        s = max(0.24, min(0.88, s1))
+        # Lift very dark hues (Chelsea #001489, Aston Villa #480024, PSG #17285C) so hue is clearly visible,
+        # and tame neon/bright yellows (Dortmund #FFD900) so text contrast stays crisp!
+        if is_light:
+            l = max(0.36, min(0.62, l1))
+        else:
+            l = max(0.34, min(0.54, l1))
+
+    ar, ag, ab = _hsl_to_rgb(h, s, l)
+    br, bg_b, bb = (base_rgb >> 16) & 0xFF, (base_rgb >> 8) & 0xFF, base_rgb & 0xFF
+
+    if is_light:
+        alpha = 0.22 if emphasis else 0.12
+    else:
+        alpha = 0.34 if emphasis else 0.19
+
+    rr = int(round(br * (1.0 - alpha) + ar * alpha))
+    rg = int(round(bg_b * (1.0 - alpha) + ag * alpha))
+    rb = int(round(bb * (1.0 - alpha) + ab * alpha))
+
+    # Exact sRGB luminance clamp guaranteeing crisp readability for ALL text & colored numeric columns!
+    lum = _srgb_rel_lum(rr, rg, rb)
+    if not is_light:
+        max_lum = 0.072 if emphasis else 0.028
+        min_lum = 0.022 if emphasis else 0.013
+        if lum > max_lum:
+            lo_f, hi_f = 0.0, 1.0
+            for _ in range(10):
+                mid = 0.5 * (lo_f + hi_f)
+                if _srgb_rel_lum(int(round(rr * mid)), int(round(rg * mid)), int(round(rb * mid))) > max_lum:
+                    hi_f = mid
+                else:
+                    lo_f = mid
+            rr = int(round(rr * lo_f))
+            rg = int(round(rg * lo_f))
+            rb = int(round(rb * lo_f))
+        elif lum < min_lum:
+            lo_a, hi_a = 0, 96
+            for _ in range(8):
+                mid = (lo_a + hi_a) // 2
+                if _srgb_rel_lum(min(255, rr + mid), min(255, rg + mid), min(255, rb + mid)) < min_lum:
+                    lo_a = mid + 1
+                else:
+                    hi_a = mid
+            rr = min(255, rr + lo_a)
+            rg = min(255, rg + lo_a)
+            rb = min(255, rb + lo_a)
+    else:
+        min_lum = 0.72 if emphasis else 0.80
+        max_lum = 0.915 if emphasis else 0.945
+        if lum < min_lum:
+            lo_t, hi_t = 0.0, 1.0
+            for _ in range(10):
+                mid = 0.5 * (lo_t + hi_t)
+                tr = int(round(rr + (255 - rr) * mid))
+                tg = int(round(rg + (255 - rg) * mid))
+                tb = int(round(rb + (255 - rb) * mid))
+                if _srgb_rel_lum(tr, tg, tb) < min_lum:
+                    lo_t = mid
+                else:
+                    hi_t = mid
+            rr = int(round(rr + (255 - rr) * hi_t))
+            rg = int(round(rg + (255 - rg) * hi_t))
+            rb = int(round(rb + (255 - rb) * hi_t))
+        elif lum > max_lum:
+            drop = 18 if emphasis else 11
+            rr = max(0, rr - drop)
+            rg = max(0, rg - drop)
+            rb = max(0, rb - drop)
+
+    return max(0, min(255, rr)), max(0, min(255, rg)), max(0, min(255, rb))
+
+
+def club_row_bg_color(
+    bg_rgb: int | None,
+    fg_rgb: int | None,
+    pal: dict[str, Any],
+    *,
+    club_uid: int = -1,
+    club_name: str = "",
+    emphasis: bool = False,
+) -> QColor:
+    """Return an auto-contrast-adjusted QColor for a club row or compact club cell."""
+    c_bg, c_fg = resolve_club_rgb_pair(bg_rgb, fg_rgb, club_uid=club_uid, club_name=club_name)
+    is_light = str(pal.get("key") or "").lower() == "daylight"
+    base_q = QColor(pal.get("bg", "#ffffff" if is_light else "#040608"))
+    base_rgb = (base_q.red() << 16) | (base_q.green() << 8) | base_q.blue()
+    r, g, b = _club_bg_rgb_cached(c_bg, c_fg, base_rgb, is_light, emphasis)
+    return QColor(r, g, b)
+
+
+def club_cell_fg_color(bg_col: QColor, pal: dict[str, Any], *, is_managed: bool = False) -> QColor:
+    """Return a high-contrast foreground text QColor guaranteed readable over `bg_col`."""
+    is_light = str(pal.get("key") or "").lower() == "daylight"
+    if is_managed:
+        cand = QColor("#854d0e" if is_light else "#fde047")
+    else:
+        cand = QColor(pal.get("text_strong", "#0f172a" if is_light else "#ffffff"))
+    bg_l = _srgb_rel_lum(bg_col.red(), bg_col.green(), bg_col.blue())
+    fg_l = _srgb_rel_lum(cand.red(), cand.green(), cand.blue())
+    if _contrast_ratio(bg_l, fg_l) >= 5.0:
+        return cand
+    # Auto-flip to whichever of crisp white or crisp ink-black gives higher contrast
+    w_cr = _contrast_ratio(bg_l, 1.0)
+    b_cr = _contrast_ratio(bg_l, _srgb_rel_lum(15, 23, 42))
+    return QColor("#ffffff") if w_cr >= b_cr else QColor("#0f172a")
+
+
+@lru_cache(maxsize=2048)
+def _club_badge_pixmap_cached(bg_rgb: int, fg_rgb: int, width: int, height: int, is_light: bool) -> QPixmap:
+    dpr = 2
+    pm = QPixmap(width * dpr, height * dpr)
+    pm.setDevicePixelRatio(float(dpr))
+    pm.fill(Qt.GlobalColor.transparent)
+
+    # Gently grey pure black on OLED or pure white on Daylight inside the mini crest swatch too!
+    r1, g1, b1 = (bg_rgb >> 16) & 0xFF, (bg_rgb >> 8) & 0xFF, bg_rgb & 0xFF
+    r2, g2, b2 = (fg_rgb >> 16) & 0xFF, (fg_rgb >> 8) & 0xFF, fg_rgb & 0xFF
+    if not is_light:
+        if r1 < 18 and g1 < 18 and b1 < 18:
+            r1, g1, b1 = 36, 40, 48
+        if r2 < 18 and g2 < 18 and b2 < 18:
+            r2, g2, b2 = 36, 40, 48
+    else:
+        if r1 > 242 and g1 > 242 and b1 > 242:
+            r1, g1, b1 = 232, 236, 242
+        if r2 > 242 and g2 > 242 and b2 > 242:
+            r2, g2, b2 = 232, 236, 242
+
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    rect = QRectF(0.75, 0.75, width - 1.5, height - 1.5)
+
+    clip = QPainterPath()
+    clip.addRoundedRect(rect, 3.0, 3.0)
+    p.setClipPath(clip)
+
+    # Left half: primary club color (BG); right half: secondary club color (FG)
+    split_x = width * 0.56
+    p.fillRect(QRectF(0, 0, split_x, height), QColor(r1, g1, b1))
+    p.fillRect(QRectF(split_x, 0, width - split_x, height), QColor(r2, g2, b2))
+
+    p.setClipping(False)
+    border_c = QColor(15, 23, 42, 95) if is_light else QColor(255, 255, 255, 115)
+    p.setPen(border_c)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(rect, 3.0, 3.0)
+    p.end()
+    return pm
+
+
+def club_badge_pixmap(
+    bg_rgb: int | None,
+    fg_rgb: int | None,
+    pal: dict[str, Any],
+    *,
+    club_uid: int = -1,
+    club_name: str = "",
+    width: int = 16,
+    height: int = 14,
+) -> QPixmap:
+    """Return a cached 2x HiDPI dual-color club crest swatch pixmap."""
+    c_bg, c_fg = resolve_club_rgb_pair(bg_rgb, fg_rgb, club_uid=club_uid, club_name=club_name)
+    is_light = str(pal.get("key") or "").lower() == "daylight"
+    return _club_badge_pixmap_cached(c_bg, c_fg, width, height, is_light)
+
+
+def clear_pixmap_caches() -> None:
+    """Release all cached QPixmap objects safely before QApplication teardown."""
+    flag_pixmap.cache_clear()
+    _club_badge_pixmap_cached.cache_clear()
+
+
+_COMBO_ARROW_SB_CLS: Any = None
+
+
+def _get_combo_arrow_sb_class() -> Any:
+    """Lazily define _ComboArrowScrollBar ONCE at module level (prevents Shiboken QMetaObject leaks!)."""
+    global _COMBO_ARROW_SB_CLS
+    if _COMBO_ARROW_SB_CLS is not None:
+        return _COMBO_ARROW_SB_CLS
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QPolygonF
+    from PySide6.QtWidgets import QScrollBar, QStyle, QStyleOptionSlider
+
+    class _ComboArrowScrollBar(QScrollBar):
+        def paintEvent(self, event: Any) -> None:
+            super().paintEvent(event)
+            if self.orientation() != Qt.Orientation.Vertical:
+                return
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            sub_r = self.style().subControlRect(
+                QStyle.ComplexControl.CC_ScrollBar, opt, QStyle.SubControl.SC_ScrollBarSubLine, self
+            )
+            add_r = self.style().subControlRect(
+                QStyle.ComplexControl.CC_ScrollBar, opt, QStyle.SubControl.SC_ScrollBarAddLine, self
+            )
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            arrow_col = self.palette().color(QPalette.ColorRole.ButtonText)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(arrow_col)
+            if sub_r.isValid() and sub_r.height() >= 8:
+                cx = sub_r.center().x() + 0.5
+                cy = sub_r.center().y() + 0.5
+                p.drawPolygon(QPolygonF([
+                    QPointF(cx, cy - 3.2),
+                    QPointF(cx - 4.0, cy + 2.4),
+                    QPointF(cx + 4.0, cy + 2.4),
+                ]))
+            if add_r.isValid() and add_r.height() >= 8:
+                cx = add_r.center().x() + 0.5
+                cy = add_r.center().y() + 0.5
+                p.drawPolygon(QPolygonF([
+                    QPointF(cx, cy + 3.2),
+                    QPointF(cx - 4.0, cy - 2.4),
+                    QPointF(cx + 4.0, cy - 2.4),
+                ]))
+            p.end()
+
+    _COMBO_ARROW_SB_CLS = _ComboArrowScrollBar
+    return _COMBO_ARROW_SB_CLS
+
+
+def install_scrollable_combo(cb: Any, *, max_visible: int = 16) -> None:
+    """Equip a QComboBox popup with crisp vector top/bottom scroll-arrow buttons (zero class leak)."""
+    cb.setMaxVisibleItems(max(8, int(max_visible)))
+    view = cb.view()
+    if view is not None:
+        sb_cls = _get_combo_arrow_sb_class()
+        sb = sb_cls(Qt.Orientation.Vertical, view)
+        sb.setProperty("comboArrow", True)
+        view.setVerticalScrollBar(sb)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)

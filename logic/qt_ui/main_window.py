@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import time
 import uuid
 from pathlib import Path
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -46,8 +48,10 @@ from qt_ui.columns import (
     nation_display_name,
     parse_height_bound,
     parse_money_bound,
+    qf_fields_to_col_filters,
     set_tooltip_theme,
 )
+from qt_ui.clubs_view import ClubsWorkspace
 from qt_ui.dialogs import (
     ClickCheckListWidget,
     ColumnsDialog,
@@ -64,10 +68,15 @@ from qt_ui.dialogs import (
 )
 from qt_ui.drawer import PlayerDrawer
 from qt_ui.settings_dialog import SettingsDialog
+from qt_ui.stats_view import PlayerStatsModal, StatisticsWorkspace
 from qt_ui.table_model import PlayerTableWidget
 from qt_ui.theme import build_qpalette, build_qss, flag_pixmap, resolve_palette
 from setup_helper import resolve_exports_dir, resolve_games_dir
 from updater import spawn_library_upgrade_and_restart, spawn_restarted_app
+
+
+# Keep still-running QThreads alive across closeEvent so Qt never aborts with "Destroyed while thread is still running"
+_DETACHED_MAIN_WORKERS: set[QThread] = set()
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -110,7 +119,7 @@ class _ChunkWorker(QThread):
         params = self.params
         self.params = {}
         try:
-            res = self.state.query(params)
+            res = self.state.query(params, cancel_existing=False)
             if res.get("cancelled"):
                 self.chunkFailed.emit(self.req_id, self.chunk_idx)
             else:
@@ -139,6 +148,57 @@ class _SaveLoadWorker(QThread):
             self.saveFailed.emit(str(exc))
 
 
+class _DbExportWorker(QThread):
+    exportDone = Signal(dict)
+    exportFailed = Signal(str)
+
+    def __init__(self, state: Any, dest_path: str) -> None:
+        super().__init__()
+        self.state = state
+        self.dest_path = dest_path
+
+    def run(self) -> None:
+        try:
+            res = self.state.export_database(Path(self.dest_path))
+            self.exportDone.emit(res)
+        except Exception as exc:
+            self.exportFailed.emit(str(exc))
+
+
+class _StatsLoadWorker(QThread):
+    statsLoaded = Signal(int, dict)
+    statsFailed = Signal(int, str)
+
+    def __init__(self, req_id: int, state: Any) -> None:
+        super().__init__()
+        self.req_id = int(req_id)
+        self.state = state
+
+    def run(self) -> None:
+        try:
+            res = self.state.ensure_advanced_stats()
+            self.statsLoaded.emit(self.req_id, res)
+        except Exception as exc:
+            self.statsFailed.emit(self.req_id, str(exc))
+
+
+class _ClubsLoadWorker(QThread):
+    clubsLoaded = Signal(int, dict)
+    clubsFailed = Signal(int, str)
+
+    def __init__(self, req_id: int, state: Any) -> None:
+        super().__init__()
+        self.req_id = int(req_id)
+        self.state = state
+
+    def run(self) -> None:
+        try:
+            res = self.state.ensure_clubs_data()
+            self.clubsLoaded.emit(self.req_id, res)
+        except Exception as exc:
+            self.clubsFailed.emit(self.req_id, str(exc))
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Import CSV Multi-Select Popup (merge, upload, delete)
 # ─────────────────────────────────────────────────────────────────────
@@ -164,10 +224,13 @@ class ExportCsvDialog(QDialog):
 
         row1 = QHBoxLayout()
         b_up = QPushButton("Upload File(s)…", self)
+        b_up.setAutoDefault(False)
         b_del = QPushButton("Delete Selected File", self)
         b_del.setProperty("variant", "danger")
+        b_del.setAutoDefault(False)
         self.btn_del = b_del
         b_none = QPushButton("None (Full Save)", self)
+        b_none.setAutoDefault(False)
         b_up.clicked.connect(self._upload_files)
         b_del.clicked.connect(self._delete_selected)
         b_none.clicked.connect(self._clear_all)
@@ -181,8 +244,11 @@ class ExportCsvDialog(QDialog):
         foot = QHBoxLayout()
         foot.addStretch(1)
         b_cancel = QPushButton("Cancel", self)
+        b_cancel.setAutoDefault(False)
         b_apply = QPushButton("Apply Selection", self)
         b_apply.setProperty("variant", "primary")
+        b_apply.setAutoDefault(True)
+        b_apply.setDefault(True)
         b_cancel.clicked.connect(self.reject)
         b_apply.clicked.connect(self._apply_selection)
         foot.addWidget(b_cancel)
@@ -409,21 +475,37 @@ class ScoutMainWindow(QMainWindow):
         super().__init__()
         self.state = state
         self.app = app
-        self.setWindowTitle("FMPYTHONSCOUT")
+        self.setWindowTitle("FMPY27")
         self.resize(1420, 860)
         self.setMinimumSize(920, 580)
 
         self._client_id = str(uuid.uuid4())
         self._view_rev = 0
+        self._closing: bool = False
         self._query_req_id = 0
         self._query_worker: _QueryWorker | None = None
         self._chunk_worker: _ChunkWorker | None = None
         self._chunk_queue: list[int] = []
         self._chunk_size: int = 100
         self._active_query_base: dict[str, Any] | None = None
+        self._pending_query_params: dict[int, dict[str, Any]] = {}
         self._last_query_ms: float = 0.0
         self._reset_scroll_on_done: bool = True
         self._save_worker: _SaveLoadWorker | None = None
+        self._export_worker: _DbExportWorker | None = None
+        self._stats_worker: _StatsLoadWorker | None = None
+        self._stats_req_id: int = 0
+        self._stats_buffers_cleared: bool = False
+        self._stats_modal_open: bool = False
+        self._clubs_worker: _ClubsLoadWorker | None = None
+        self._clubs_req_id: int = 0
+        self._clubs_dataset: dict[str, Any] | None = None
+        self._clubs_buffers_cleared: bool = False
+        self._overlay_owner: str = ""
+        self._adv_stats_dataset: dict[str, Any] | None = None
+        self._pending_stats_modal_uid: int | None = None
+        self._active_tab: str = "players"  # "players" | "statistics" | "shortlist"
+        self._shortlist_uids: set[int] = set(int(x) for x in (self.state.shortlist_uids() if hasattr(self.state, "shortlist_uids") else []))
         self._old_workers: list[QThread] = []
 
         self.status: dict[str, Any] = self.state.status_payload(include_auto=True)
@@ -465,6 +547,7 @@ class ScoutMainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_theme_and_zoom()
+        self._sync_club_colors_to_views()
         self._sync_header_and_controls()
         self._refresh_table_structure()
 
@@ -518,7 +601,7 @@ class ScoutMainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self._set_zoom(self.zoom_pct + 10))
         QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self._set_zoom(self.zoom_pct - 10))
         QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self._set_zoom(100))
-        QShortcut(QKeySequence("F5"), self, activated=lambda: self._run_query(reset_page=False))
+        QShortcut(QKeySequence("F5"), self, activated=self._on_refresh_shortcut)
         QShortcut(QKeySequence("Escape"), self, activated=self._close_drawer)
 
         # Trigger initial query (or prompt Setup Wizard on very first run if uninitialized & no save)
@@ -557,7 +640,14 @@ class ScoutMainWindow(QMainWindow):
                 self.visible_keys = vis
         raw_widths = av.get("col_widths") if isinstance(av.get("col_widths"), dict) else av.get("widths")
         if isinstance(raw_widths, dict):
-            self.col_widths = {str(k): int(v) for k, v in raw_widths.items() if str(v).isdigit()}
+            cw_clean: dict[str, int] = {}
+            for k, v in raw_widths.items():
+                if isinstance(v, bool):
+                    continue
+                sv = str(v).strip()
+                if sv.isascii() and sv.isdigit():
+                    cw_clean[str(k)] = int(sv)
+            self.col_widths = cw_clean
         wm = av.get("width_mode") or av.get("fitMode")
         if wm in ("fit", "compact", "auto"):
             self.width_mode = str(wm)
@@ -569,8 +659,11 @@ class ScoutMainWindow(QMainWindow):
             self.simplify_roles = bool(av["simplify_roles"])
         if av.get("currency"):
             self.currency = str(av["currency"])
-        if av.get("zoom"):
-            self.zoom_pct = max(50, min(200, int(av["zoom"])))
+        if av.get("zoom") is not None and not isinstance(av.get("zoom"), bool):
+            try:
+                self.zoom_pct = max(50, min(200, int(av["zoom"])))
+            except (TypeError, ValueError):
+                pass
         if av.get("main_scroll_speed") is not None:
             try:
                 self.main_scroll_speed = max(25, min(400, int(av["main_scroll_speed"])))
@@ -694,9 +787,57 @@ class ScoutMainWindow(QMainWindow):
         else:
             self._bg_trim_stage = 0
 
+    def _show_overlay(self, owner: str, title: str, subtitle: str) -> None:
+        self._overlay_owner = owner
+        self.overlay.show_message(title, subtitle)
+
+    def _hide_overlay_if(self, owner: str) -> None:
+        if not self._overlay_owner or self._overlay_owner == owner:
+            self._overlay_owner = ""
+            self.overlay.hide()
+
+    def _on_refresh_shortcut(self) -> None:
+        if self._closing or self.overlay.isVisible():
+            return
+        if self._active_tab == "statistics":
+            if self.status.get("save"):
+                if self._adv_stats_dataset and self._adv_stats_dataset.get("ready"):
+                    self._stats_buffers_cleared = False
+                    self.stats_workspace.set_dataset(self._adv_stats_dataset)
+                else:
+                    self._ensure_stats_loaded_async()
+            return
+        if self._active_tab == "clubs":
+            if self.status.get("save"):
+                if self._clubs_dataset and self._clubs_dataset.get("ready"):
+                    self._clubs_buffers_cleared = False
+                    self.clubs_workspace.set_dataset(self._clubs_dataset)
+                else:
+                    self._ensure_clubs_loaded_async()
+            return
+        self._run_query(reset_page=False)
+
+    def _maybe_restore_stats_workspace(self) -> None:
+        if self._closing or not self.status.get("save"):
+            return
+        if self._active_tab == "statistics" and hasattr(self, "stats_workspace") and self._stats_buffers_cleared:
+            self._stats_buffers_cleared = False
+            if self._adv_stats_dataset is None or not self._adv_stats_dataset.get("ready"):
+                self._ensure_stats_loaded_async()
+            else:
+                self.stats_workspace.set_dataset(self._adv_stats_dataset)
+        elif self._active_tab == "clubs" and hasattr(self, "clubs_workspace") and self._clubs_buffers_cleared:
+            self._clubs_buffers_cleared = False
+            if self._clubs_dataset is None or not self._clubs_dataset.get("ready"):
+                self._ensure_clubs_loaded_async()
+            else:
+                self.clubs_workspace.set_dataset(self._clubs_dataset)
+
     def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
         if state == Qt.ApplicationState.ApplicationActive:
             self._cancel_bg_trim()
+            if not self.isMinimized():
+                self._maybe_restore_stats_workspace()
             self._schedule_mem_trim()
         else:
             self._flush_pending_bg_timers()
@@ -718,8 +859,32 @@ class ScoutMainWindow(QMainWindow):
         try:
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             QPixmapCache.clear()
+            if drop_role_cache:
+                try:
+                    from qt_ui.theme import flag_pixmap
+                    flag_pixmap.cache_clear()
+                except Exception:
+                    pass
+                if (self.isMinimized() or not self.isVisible()) and hasattr(self, "stats_workspace"):
+                    self.stats_workspace.clear_view_buffers()
+                    self._stats_buffers_cleared = True
+                    self._adv_stats_dataset = None
+                if (self.isMinimized() or not self.isVisible()) and hasattr(self, "clubs_workspace"):
+                    self.clubs_workspace.clear_view_buffers()
+                    self._clubs_buffers_cleared = True
+                    self._clubs_dataset = None
+            drop_stats = bool(
+                not self._stats_modal_open
+                and (drop_role_cache or getattr(self, "_active_tab", "players") != "statistics")
+            )
+            drop_clubs = bool(drop_role_cache or getattr(self, "_active_tab", "players") != "clubs")
             if hasattr(self.state, "trim_memory"):
-                self.state.trim_memory(drop_role_cache=drop_role_cache, release_workers=release_workers)
+                self.state.trim_memory(
+                    drop_role_cache=drop_role_cache,
+                    release_workers=release_workers,
+                    drop_stats_cache=drop_stats,
+                    drop_clubs_cache=drop_clubs,
+                )
         except Exception:
             pass
 
@@ -761,7 +926,7 @@ class ScoutMainWindow(QMainWindow):
         l1.setContentsMargins(12, 6, 12, 6)
         l1.setSpacing(7)
 
-        brand = QLabel("FMPYTHONSCOUT", bar1)
+        brand = QLabel("FMPY27", bar1)
         brand.setObjectName("BrandTitle")
         brand.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
 
@@ -776,11 +941,11 @@ class ScoutMainWindow(QMainWindow):
 
         self.btn_pin = QPushButton("Pin", bar1)
         self.btn_pin.setCheckable(True)
-        self.btn_pin.setToolTip("Keep FMPYTHONSCOUT floating above FM27")
+        self.btn_pin.setToolTip("Keep FMPY27 floating above FM27")
         self.btn_setup = QPushButton("Setup", bar1)
         self.btn_updates = QPushButton("Updates", bar1)
         self.btn_report_bug = QPushButton("Report Bug", bar1)
-        self.btn_report_bug.setToolTip("Report a bug or issue directly from FMPYTHONSCOUT")
+        self.btn_report_bug.setToolTip("Report a bug or issue directly from FMPY27")
         self.btn_configs = QPushButton("Configs", bar1)
         self.btn_settings = QPushButton("Settings && Formulas", bar1)
         self.btn_export_csv = QPushButton("Export CSV", bar1)
@@ -831,8 +996,13 @@ class ScoutMainWindow(QMainWindow):
         self.cb_save.activated.connect(self._on_save_combo_activated)
 
         self.btn_browse_save = QPushButton("Browse…", bar2)
-        self.btn_browse_save.setToolTip("Browse your FM27 saves folder for a .fm save file")
+        self.btn_browse_save.setToolTip("Browse for a .fm save file or previously exported .db database")
         self.btn_browse_save.clicked.connect(self._browse_save_file)
+
+        self.btn_export_db = QPushButton("Export DB…", bar2)
+        self.btn_export_db.setToolTip("Export the loaded in-memory database to a custom .db file (supports multiple exports)")
+        self.btn_export_db.clicked.connect(self._export_save_db)
+        self.btn_export_db.setEnabled(False)
 
         self.btn_reload = QPushButton("Reload", bar2)
         self.btn_reload.setToolTip("Reload current FM27 save from disk")
@@ -890,6 +1060,7 @@ class ScoutMainWindow(QMainWindow):
 
         l2.addWidget(self.cb_save, 1)
         l2.addWidget(self.btn_browse_save)
+        l2.addWidget(self.btn_export_db)
         l2.addWidget(self.btn_reload)
         l2.addWidget(self.btn_import_csv)
         l2.addWidget(self.cb_currency)
@@ -905,9 +1076,71 @@ class ScoutMainWindow(QMainWindow):
         l2.addWidget(self.sp_zoom)
         root.addWidget(bar2)
 
+        # ═══ VIEW NAVIGATION BAR: Players | Statistics | Clubs | ★ Shortlist (N) ═══
+        self.nav_bar = QFrame(central)
+        self.nav_bar.setObjectName("ToolBar")
+        lnav = QHBoxLayout(self.nav_bar)
+        lnav.setContentsMargins(12, 4, 12, 4)
+        lnav.setSpacing(6)
+
+        self.btn_tab_players = QPushButton("Players", self.nav_bar)
+        self.btn_tab_players.setCheckable(True)
+        self.btn_tab_players.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_players.setToolTip("Main scouting player table")
+        self.btn_tab_players.clicked.connect(lambda: self._switch_tab("players"))
+
+        self.btn_tab_stats = QPushButton("Statistics", self.nav_bar)
+        self.btn_tab_stats.setCheckable(True)
+        self.btn_tab_stats.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_stats.setToolTip("Season statistics table (Heatmap & Percentiles), Scatter Plot & Player Radar")
+        self.btn_tab_stats.clicked.connect(lambda: self._switch_tab("statistics"))
+
+        self.btn_tab_clubs = QPushButton("Clubs", self.nav_bar)
+        self.btn_tab_clubs.setCheckable(True)
+        self.btn_tab_clubs.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_clubs.setToolTip("Clubs overview: valuations, wage bills, managers, leagues, nations & squad quality")
+        self.btn_tab_clubs.clicked.connect(lambda: self._switch_tab("clubs"))
+
+        self.btn_tab_shortlist = QPushButton("★ Shortlist", self.nav_bar)
+        self.btn_tab_shortlist.setCheckable(True)
+        self.btn_tab_shortlist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tab_shortlist.setToolTip("View shortlisted players (Ctrl+click any player row to add/remove)")
+        self.btn_tab_shortlist.clicked.connect(lambda: self._switch_tab("shortlist"))
+
+        self.btn_export_shortlist = QPushButton("Export Shortlist…", self.nav_bar)
+        self.btn_export_shortlist.setProperty("variant", "primary")
+        self.btn_export_shortlist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export_shortlist.setToolTip("Export shortlisted players to FMPY27/exports/shortlists/ (CSV or JSON)")
+        self.btn_export_shortlist.clicked.connect(self._export_shortlist)
+        self.btn_export_shortlist.hide()
+
+        self.btn_import_shortlist = QPushButton("Import Shortlist…", self.nav_bar)
+        self.btn_import_shortlist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_import_shortlist.setToolTip("Import player UIDs from an exported shortlist (.json or .csv)")
+        self.btn_import_shortlist.clicked.connect(self._import_shortlist)
+        self.btn_import_shortlist.hide()
+
+        self.btn_clear_shortlist = QPushButton("Clear Shortlist", self.nav_bar)
+        self.btn_clear_shortlist.setProperty("variant", "danger")
+        self.btn_clear_shortlist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_shortlist.setToolTip("Remove all players from this save's Shortlist")
+        self.btn_clear_shortlist.clicked.connect(self._clear_shortlist_confirm)
+        self.btn_clear_shortlist.hide()
+
+        lnav.addWidget(self.btn_tab_players)
+        lnav.addWidget(self.btn_tab_stats)
+        lnav.addWidget(self.btn_tab_clubs)
+        lnav.addWidget(self.btn_tab_shortlist)
+        lnav.addStretch(1)
+        lnav.addWidget(self.btn_import_shortlist)
+        lnav.addWidget(self.btn_export_shortlist)
+        lnav.addWidget(self.btn_clear_shortlist)
+        root.addWidget(self.nav_bar)
+
         # ═══ BAR 3: FilterBar (Scope, Search, Positions, Roles, Paging, Run, Filters, Clear) ═══
         bar3 = QFrame(central)
         bar3.setObjectName("FilterBar")
+        self._filter_bar = bar3
         l3 = QHBoxLayout(bar3)
         l3.setContentsMargins(12, 5, 12, 5)
         l3.setSpacing(6)
@@ -985,13 +1218,16 @@ class ScoutMainWindow(QMainWindow):
         l3.addWidget(self.sp_main_scroll)
         root.addWidget(bar3)
 
-        # ═══ MAIN WORKSPACE: Resizable QSplitter (Table + Right Player Drawer) ═══
+        # ═══ MAIN WORKSPACE: Resizable QSplitter (Stacked Views + Right Player Drawer) ═══
         self.splitter = QSplitter(Qt.Orientation.Horizontal, central)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(4)
 
-        self.table_widget = PlayerTableWidget(self.splitter)
+        self.workspace_stack = QStackedWidget(self.splitter)
+
+        self.table_widget = PlayerTableWidget(self.workspace_stack)
         self.table_widget.playerClicked.connect(self._on_player_row_clicked)
+        self.table_widget.playerCtrlClicked.connect(self._on_shortlist_toggled)
         self.table_widget.playerRightClicked.connect(self._copy_player_name)
         self.table_widget.sortRequested.connect(self._on_header_sort)
         self.table_widget.sortDeselectRequested.connect(self._on_header_deselect_sort)
@@ -1004,15 +1240,36 @@ class ScoutMainWindow(QMainWindow):
         self.table_widget.chunkRequested.connect(self._on_chunk_requested)
         self.table_widget.visibleRangeChanged.connect(self._on_visible_range_changed)
 
+        self.stats_workspace = StatisticsWorkspace(self.state, self.workspace_stack)
+        self.stats_workspace.openStatsModalRequested.connect(self._open_player_stats_modal)
+        self.stats_workspace.openDrawerRequested.connect(self._open_player_drawer)
+        self.stats_workspace.shortlistToggled.connect(self._on_shortlist_toggled)
+        self.stats_workspace.copyNameRequested.connect(lambda name: self._copy_player_name(name, 0))
+        self.stats_workspace.countChanged.connect(self._on_stats_count_changed)
+
+        self.clubs_workspace = ClubsWorkspace(self.state, self.workspace_stack)
+        self.clubs_workspace.openPlayerStatsRequested.connect(self._open_player_stats_modal)
+        self.clubs_workspace.openPlayerDrawerRequested.connect(self._open_player_drawer)
+        self.clubs_workspace.filterPlayersByClubRequested.connect(self._filter_players_by_club)
+        self.clubs_workspace.filterStatsByClubRequested.connect(self._filter_stats_by_club)
+        self.clubs_workspace.copyTextRequested.connect(lambda txt: self._copy_player_name(txt, 0))
+        self.clubs_workspace.countChanged.connect(self._on_clubs_count_changed)
+
+        self.workspace_stack.addWidget(self.table_widget)
+        self.workspace_stack.addWidget(self.stats_workspace)
+        self.workspace_stack.addWidget(self.clubs_workspace)
+
         self.drawer = PlayerDrawer(self.splitter)
         self.drawer.hide()
         self.drawer.closed.connect(self._on_drawer_closed)
         self.drawer.rawToggled.connect(self._on_drawer_raw_toggled)
         self.drawer.copyNameRequested.connect(lambda name: self._copy_player_name(name, 0))
+        self.drawer.shortlistToggled.connect(self._on_shortlist_toggled)
+        self.drawer.statsRequested.connect(self._open_player_stats_modal)
         self.drawer.wagePeriodChanged.connect(self._on_drawer_wage_period_changed)
         self.drawer.scrollSpeedChanged.connect(self._on_drawer_scroll_changed)
 
-        self.splitter.addWidget(self.table_widget)
+        self.splitter.addWidget(self.workspace_stack)
         self.splitter.addWidget(self.drawer)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 0)
@@ -1026,7 +1283,10 @@ class ScoutMainWindow(QMainWindow):
         sl.setSpacing(10)
         self.lbl_match_stat = QLabel("Ready", sbar)
         self.lbl_match_stat.setObjectName("StatusPill")
-        self.lbl_row_hint = QLabel("Left-click player row: Open side panel · Right-click: Copy name", sbar)
+        self.lbl_row_hint = QLabel(
+            "Left-click player row: Open side panel · Ctrl+click: Add/remove Shortlist · Right-click: Copy name",
+            sbar,
+        )
         self.lbl_row_hint.setObjectName("MutedLabel")
         sl.addWidget(self.lbl_match_stat)
         sl.addWidget(self.lbl_row_hint)
@@ -1085,6 +1345,26 @@ class ScoutMainWindow(QMainWindow):
         self.update_banner.apply_palette(self._palette)
         if getattr(self, "_last_update_snap", None):
             self._sync_update_indicator(self._last_update_snap)
+        if hasattr(self, "stats_workspace"):
+            self.stats_workspace.set_theme_context(
+                palette=self._palette,
+                currency=self.currency,
+                eur_rate=self._eur_rate(),
+                privacy=self._privacy(),
+                height_unit=self._height_unit(),
+                skills_catalog=self.status.get("skills", []),
+            )
+        if hasattr(self, "clubs_workspace"):
+            self.clubs_workspace.set_theme_context(
+                palette=self._palette,
+                currency=self.currency,
+                eur_rate=self._eur_rate(),
+                privacy=self._privacy(),
+                zoom_pct=self.zoom_pct,
+                height_unit=self._height_unit(),
+            )
+        if hasattr(self, "btn_tab_players"):
+            self._sync_nav_tabs()
         if hasattr(self, "btn_positions"):
             self._sync_filter_badges()
 
@@ -1137,6 +1417,8 @@ class ScoutMainWindow(QMainWindow):
 
     # ── Startup & Polling ────────────────────────────────────────────
     def _startup_kickoff(self) -> None:
+        if self._closing:
+            return
         setup = self.state.setup_payload()
         if self.status.get("save"):
             self._run_query(reset_page=True)
@@ -1199,7 +1481,7 @@ class ScoutMainWindow(QMainWindow):
             app_info = upd.get("app") or {}
             if app_info.get("update_available"):
                 rel = app_info.get("release_name") or f"v{app_info.get('latest_version', '')}"
-                lines.append(f"• FMPYTHONSCOUT: v{app_info.get('current_version', '')} → {rel}")
+                lines.append(f"• FMPY27: v{app_info.get('current_version', '')} → {rel}")
             for lib in upd.get("libraries") or []:
                 if lib.get("update_available"):
                     lines.append(f"• {lib.get('name')}: {lib.get('installed')} → {lib.get('latest')}")
@@ -1217,18 +1499,18 @@ class ScoutMainWindow(QMainWindow):
                     "QPushButton { background-color: rgba(34, 197, 94, 0.16); color: #4ade80; "
                     "border: 1.5px solid #22c55e; font-weight: 700; }"
                 )
-            self.btn_updates.setToolTip("Update installed — open Updates to restart FMPYTHONSCOUT cleanly.")
+            self.btn_updates.setToolTip("Update installed — open Updates to restart FMPY27 cleanly.")
         else:
             self.btn_updates.setText("Updates")
             self.btn_updates.setStyleSheet("")
-            self.btn_updates.setToolTip("Check for FMPYTHONSCOUT (GitHub) and Python library updates")
+            self.btn_updates.setToolTip("Check for FMPY27 (GitHub) and Python library updates")
 
     def _show_startup_update_notice(self, upd: dict[str, Any]) -> None:
         parts: list[str] = []
         app_info = upd.get("app") or {}
         if app_info.get("update_available"):
             rel = str(app_info.get("release_name") or f"v{app_info.get('latest_version', '')}").strip()
-            parts.append(f"FMPYTHONSCOUT {rel}")
+            parts.append(f"FMPY27 {rel}")
         lib_names = [
             f"{lib.get('name')} {lib.get('latest')}"
             for lib in (upd.get("libraries") or [])
@@ -1292,6 +1574,8 @@ class ScoutMainWindow(QMainWindow):
         else:
             self.cb_save.setCurrentIndex(0)
         self.cb_save.blockSignals(False)
+        if hasattr(self, "btn_export_db"):
+            self.btn_export_db.setEnabled(bool(sv))
 
         # Currency combo
         self.cb_currency.blockSignals(True)
@@ -1341,6 +1625,7 @@ class ScoutMainWindow(QMainWindow):
 
         self._sync_export_button()
         self._sync_filter_badges()
+        self._sync_shortlist_ui()
 
     def _sync_export_button(self) -> None:
         exp = self.state.exports_payload().get("active_export")
@@ -1429,78 +1714,19 @@ class ScoutMainWindow(QMainWindow):
                 if val is not None and spec.get(bound_k) != val:
                     spec[bound_k] = val
                     changed = True
+                elif val is None and bound_k in spec:
+                    spec.pop(bound_k, None)
+                    changed = True
         return changed
 
     def _merged_col_filters(self) -> dict[str, Any]:
-        merged_filters = copy.deepcopy(self.col_filters)
-        money_keys = {"value", "wage_yr", "wage_mo", "wage_wk", "release_clause"}
-        eur_rate = self._eur_rate()
-        h_unit = self._height_unit()
-        for ck, spec in merged_filters.items():
-            if not isinstance(spec, dict):
-                continue
-            if ck in money_keys or ck == "height_cm":
-                is_money = ck in money_keys
-                for raw_k, bound_k in (("min_raw", "min"), ("max_raw", "max")):
-                    raw_s = str(spec.get(raw_k) or "").strip()
-                    if raw_s:
-                        val = parse_money_bound(raw_s, self.currency, eur_rate) if is_money else parse_height_bound(raw_s, h_unit)
-                        if val is not None:
-                            spec[bound_k] = val
-
-        # Apply Quick Filter numeric fields (supports legacy keys + all 13 hidden & all 47 attribute min/max pairs!)
-        qf_map = {
-            "age_min": ("age", "min", False), "age_max": ("age", "max", False),
-            "ca_min": ("ca", "min", False), "ca_max": ("ca", "max", False),
-            "pa_min": ("pa", "min", False), "pa_max": ("pa", "max", False),
-            "gap_min": ("gap", "min", False), "gap_max": ("gap", "max", False),
-            "dev_min": ("dev_pct", "min", False), "dev_max": ("dev_pct", "max", False),
-            "proj_min": ("proj_ca", "min", False), "proj_max": ("proj_ca", "max", False),
-            "height_min": ("height_cm", "min", False), "height_max": ("height_cm", "max", False),
-            "val_min": ("value", "min", True), "val_max": ("value", "max", True),
-            "wage_min": ("wage_yr", "min", True), "wage_max": ("wage_yr", "max", True),
-            "rc_min": ("release_clause", "min", True), "rc_max": ("release_clause", "max", True),
-            "det_min": ("det", "min", False), "det_max": ("det", "max", False),
-            "wor_min": ("work_rate", "min", False), "wor_max": ("work_rate", "max", False),
-            "pace_min": ("attr:Pace", "min", False), "pace_max": ("attr:Pace", "max", False),
-            "acc_min": ("attr:Acceleration", "min", False), "acc_max": ("attr:Acceleration", "max", False),
-            "prof_min": ("prof", "min", False), "prof_max": ("prof", "max", False),
-            "amb_min": ("amb", "min", False), "amb_max": ("amb", "max", False),
-            "pres_min": ("pres", "min", False), "pres_max": ("pres", "max", False),
-            "cons_min": ("cons", "min", False), "cons_max": ("cons", "max", False),
-            "impm_min": ("imp_m", "min", False), "impm_max": ("imp_m", "max", False),
-            "inj_min": ("inj", "min", False), "inj_max": ("inj", "max", False),
-        }
-        for fk, raw_val in self.qf_fields.items():
-            raw = str(raw_val or "").strip()
-            if not raw:
-                continue
-            col_key = ""
-            bound = ""
-            is_money = False
-            if fk in qf_map:
-                col_key, bound, is_money = qf_map[fk]
-            elif fk.startswith("attr:") and (fk.endswith(":min") or fk.endswith(":max")):
-                bound = "min" if fk.endswith(":min") else "max"
-                col_key = fk[:-4]
-            elif fk.startswith("col:") and (fk.endswith(":min") or fk.endswith(":max")):
-                bound = "min" if fk.endswith(":min") else "max"
-                col_key = fk[4:-4]
-            else:
-                continue
-            if is_money or col_key in money_keys:
-                val = parse_money_bound(raw, self.currency, eur_rate)
-            elif col_key == "height_cm":
-                val = parse_height_bound(raw, h_unit)
-            else:
-                try:
-                    val = float(raw)
-                except ValueError:
-                    val = None
-            if val is not None:
-                entry = merged_filters.setdefault(col_key, {})
-                entry[bound] = val
-        return merged_filters
+        return qf_fields_to_col_filters(
+            self.qf_fields,
+            currency=self.currency,
+            eur_rate=self._eur_rate(),
+            height_unit=self._height_unit(),
+            base_col_filters=self.col_filters,
+        )
 
     def _active_header_filter_map(self) -> dict[str, Any]:
         hdr = self._merged_col_filters()
@@ -1537,6 +1763,7 @@ class ScoutMainWindow(QMainWindow):
     def _refresh_table_structure(self, rows: list[dict[str, Any]] | None = None) -> None:
         cols = self._effective_columns()
         self.table_widget.set_freeze_first(self.freeze_first)
+        eff_scope = "shortlist" if self._active_tab == "shortlist" else self.scope
         self.table_widget.set_columns_and_rows(
             cols,
             list(rows) if rows is not None else None,
@@ -1548,7 +1775,7 @@ class ScoutMainWindow(QMainWindow):
             existing_filters=self.col_filters,
             selected_pos=self._filter_strip_pos_labels(),
             height_unit=self._height_unit(),
-            scope=self.scope,
+            scope=eff_scope,
         )
         self.table_widget.model.set_sort_state(
             self.sort_bys, self.sort_dirs, self._active_header_filter_map(), self.selected_positions
@@ -1567,8 +1794,10 @@ class ScoutMainWindow(QMainWindow):
 
         search_txt = self.le_search.text().strip() if hasattr(self, "le_search") else self._search_text
         self._search_text = search_txt
+        eff_scope = "shortlist" if self._active_tab == "shortlist" else self.scope
         params: dict[str, Any] = {
-            "scope": self.scope,
+            "scope": eff_scope,
+            "shortlist_only": bool(self._active_tab == "shortlist"),
             "search": search_txt,
             "pos": self._pos_spec_str(),
             "roles": req_roles,
@@ -1596,12 +1825,25 @@ class ScoutMainWindow(QMainWindow):
             self.table_widget.scroll_to_top()
 
     def _update_match_status(self) -> None:
+        if self._active_tab == "statistics":
+            shown, total_n = self.stats_workspace.last_counts() if hasattr(self, "stats_workspace") else (0, 0)
+            self.lbl_match_stat.setText(f"Statistics · {shown:,} players" + (f" (of {total_n:,})" if total_n else ""))
+            self.btn_top.setEnabled(False)
+            return
+        if self._active_tab == "clubs":
+            shown, total_n = self.clubs_workspace.last_counts() if hasattr(self, "clubs_workspace") else (0, 0)
+            self.lbl_match_stat.setText(f"Clubs · {shown:,} clubs" + (f" (of {total_n:,})" if total_n else ""))
+            self.btn_top.setEnabled(False)
+            return
         if not self.status.get("save"):
             self.lbl_match_stat.setText("No save loaded — pick a .fm save above")
             self.btn_top.setEnabled(False)
             return
         if self.total_matched <= 0:
-            self.lbl_match_stat.setText(f"Matched 0 · {self._last_query_ms:.0f} ms")
+            if self._active_tab == "shortlist" and not self._shortlist_uids:
+                self.lbl_match_stat.setText("Shortlist empty — Ctrl+click any player row to add")
+            else:
+                self.lbl_match_stat.setText(f"Matched 0 · {self._last_query_ms:.0f} ms")
             self.btn_top.setEnabled(False)
             return
         first_r, last_r = self.table_widget.visible_row_range()
@@ -1627,9 +1869,11 @@ class ScoutMainWindow(QMainWindow):
         self._query_req_id += 1
         req_id = self._query_req_id
         self._chunk_queue.clear()
+        self._active_query_base = None
         params = self._build_query_params(for_export=False)
-        self._active_query_base = copy.deepcopy(params)
-        self.lbl_match_stat.setText("Querying…")
+        self._pending_query_params = {req_id: copy.deepcopy(params)}
+        if self._active_tab not in ("statistics", "clubs"):
+            self.lbl_match_stat.setText("Querying…")
 
         worker = _QueryWorker(req_id, self.state, params)
         worker.queryDone.connect(self._on_query_done)
@@ -1649,13 +1893,21 @@ class ScoutMainWindow(QMainWindow):
             self._chunk_worker = None
         if self._save_worker is w:
             self._save_worker = None
+        if self._export_worker is w:
+            self._export_worker = None
+        if self._stats_worker is w:
+            self._stats_worker = None
+        if self._clubs_worker is w:
+            self._clubs_worker = None
         if w in self._old_workers:
             self._old_workers.remove(w)
         w.deleteLater()
 
     def _on_query_done(self, req_id: int, res: dict[str, Any]) -> None:
-        if req_id != self._query_req_id or res.get("cancelled"):
+        if self._closing or req_id != self._query_req_id or res.get("cancelled"):
+            self._pending_query_params.pop(req_id, None)
             return
+        self._active_query_base = self._pending_query_params.pop(req_id, None)
         rows = res.get("rows", [])
         self.total_matched = int(res.get("total_matched", 0))
         self._last_query_ms = float(res.get("elapsed_ms", 0.0))
@@ -1667,6 +1919,7 @@ class ScoutMainWindow(QMainWindow):
         self.table_widget.frozen_header.viewport().update()
         prev_scroll = self.table_widget.table.verticalScrollBar().value()
         self.table_widget.model.set_virtual_total(self.total_matched, rows, chunk_size=self._chunk_size)
+        self.table_widget.refit_club_column()
         self.table_widget.model.set_active_uid(self._active_drawer_uid)
         if self._reset_scroll_on_done or prev_scroll <= 0:
             self.table_widget.scroll_to_top()
@@ -1730,24 +1983,29 @@ class ScoutMainWindow(QMainWindow):
     def _on_chunk_done(self, req_id: int, chunk_idx: int, rows: list[dict[str, Any]]) -> None:
         if self._chunk_worker is self.sender():
             self._chunk_worker = None
-        if req_id != self._query_req_id:
+        if self._closing:
             return
-        self.table_widget.model.put_chunk(chunk_idx, rows)
+        if req_id == self._query_req_id:
+            self.table_widget.model.put_chunk(chunk_idx, rows)
         self._drain_chunk_queue()
 
     def _on_chunk_failed(self, req_id: int, chunk_idx: int) -> None:
         if self._chunk_worker is self.sender():
             self._chunk_worker = None
+        if self._closing:
+            return
         if req_id == self._query_req_id:
             self.table_widget.model.clear_pending_chunk(chunk_idx)
-            self._drain_chunk_queue()
+        self._drain_chunk_queue()
 
     def _on_query_failed(self, req_id: int, msg: str) -> None:
-        if req_id != self._query_req_id:
+        self._pending_query_params.pop(req_id, None)
+        if self._closing or req_id != self._query_req_id:
             return
         if hasattr(self.state, "record_runtime_error"):
             self.state.record_runtime_error("Query", msg)
-        self.lbl_match_stat.setText("Query error")
+        if self._active_tab not in ("statistics", "clubs"):
+            self.lbl_match_stat.setText("Query error")
         self._show_toast(f"Query failed: {msg}")
 
     # ── Save Loading ─────────────────────────────────────────────────
@@ -1768,12 +2026,67 @@ class ScoutMainWindow(QMainWindow):
     def _browse_save_file(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
             self,
-            "Select FM27 Save File",
+            "Select FM27 Save or Exported Database",
             self._default_save_browse_dir(),
-            "FM Saves (*.fm);;All Files (*)",
+            "FM Saves & Databases (*.fm *.db);;FM Saves (*.fm);;Exported Databases (*.db);;All Files (*)",
         )
         if chosen:
             self._load_save_async(chosen)
+
+    def _export_save_db(self) -> None:
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._show_toast("Database export is already in progress.")
+            return
+        sv = self.status.get("save")
+        if not isinstance(sv, dict) or not sv.get("path"):
+            self._show_toast("Load a save first before exporting a database.")
+            return
+        stem = Path(str(sv.get("name") or sv["path"])).stem or "fm_save"
+        try:
+            export_dir = core_ui.ensure_export_subdir("saves")
+            suggested = str(export_dir / f"{stem}.db")
+        except OSError:
+            suggested = str(Path.home() / f"{stem}.db")
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Database Snapshot",
+            suggested,
+            "SQLite Database (*.db);;All Files (*)",
+        )
+        if not out_path:
+            return
+        self._show_overlay(
+            "export",
+            f"Exporting {Path(out_path).name}…",
+            "Writing standalone SQLite database snapshot.",
+        )
+        worker = _DbExportWorker(self.state, out_path)
+        worker.exportDone.connect(self._on_db_export_done)
+        worker.exportFailed.connect(self._on_db_export_failed)
+        worker.finished.connect(self._on_worker_thread_finished)
+        self._old_workers.append(worker)
+        self._export_worker = worker
+        worker.start()
+
+    def _on_db_export_done(self, info: dict[str, Any]) -> None:
+        if self._closing:
+            return
+        self._hide_overlay_if("export")
+        sz_mb = float(info.get("size_bytes", 0)) / 1_048_576
+        cnt = int(info.get("player_count", 0))
+        name = str(info.get("name") or Path(str(info.get("path") or "")).name or "database.db")
+        self.status = self.state.status_payload()
+        self._sync_header_and_controls()
+        self._show_toast(f"Exported {name} ({cnt:,} players · {sz_mb:.1f} MB)")
+        self._schedule_mem_trim()
+
+    def _on_db_export_failed(self, msg: str) -> None:
+        if self._closing:
+            return
+        self._hide_overlay_if("export")
+        if hasattr(self.state, "record_runtime_error"):
+            self.state.record_runtime_error("DbExport", msg)
+        QMessageBox.warning(self, "Database Export Failed", msg)
 
     def _on_save_combo_activated(self, idx: int) -> None:
         data = str(self.cb_save.itemData(idx) or "")
@@ -1788,7 +2101,22 @@ class ScoutMainWindow(QMainWindow):
             self.cb_save.showPopup()
 
     def _load_save_async(self, path_str: str) -> None:
-        self.overlay.show_message(
+        if self._save_worker is not None and self._save_worker.isRunning():
+            self._show_toast("A save load is already in progress.")
+            return
+        self._stats_req_id += 1
+        self._pending_stats_modal_uid = None
+        self._adv_stats_dataset = None
+        self._stats_buffers_cleared = False
+        if hasattr(self, "stats_workspace"):
+            self.stats_workspace.reset_for_new_save()
+        self._clubs_req_id += 1
+        self._clubs_dataset = None
+        self._clubs_buffers_cleared = False
+        if hasattr(self, "clubs_workspace"):
+            self.clubs_workspace.reset_for_new_save()
+        self._show_overlay(
+            "save",
             f"Loading {Path(path_str).name}…",
             "Reading players, clubs, and contract records from the save.",
         )
@@ -1801,16 +2129,65 @@ class ScoutMainWindow(QMainWindow):
         worker.start()
 
     def _on_save_loaded(self, new_status: dict[str, Any]) -> None:
-        self.overlay.hide()
+        if self._closing:
+            return
+        self._hide_overlay_if("save")
         self.status = new_status
+        self._stats_req_id += 1
+        self._adv_stats_dataset = None
+        self._pending_stats_modal_uid = None
+        self._stats_buffers_cleared = False
+        if hasattr(self, "stats_workspace"):
+            self.stats_workspace.reset_for_new_save()
+            self.stats_workspace.set_skills_catalog(new_status.get("skills", []))
+        self._clubs_req_id += 1
+        self._clubs_dataset = None
+        self._clubs_buffers_cleared = False
+        if hasattr(self, "clubs_workspace"):
+            self.clubs_workspace.reset_for_new_save()
+        sv = new_status.get("save")
+        has_save = isinstance(sv, dict) and bool(sv)
+        if has_save and not sv.get("managed_club") and self.scope == "my_club":
+            self.scope = "all"
+        self._sync_club_colors_to_views()
         self._sync_header_and_controls()
         self._close_drawer()
         self._run_query(reset_page=True)
-        self._show_toast(f"Loaded {new_status.get('save', {}).get('name', 'save')}")
+        if self._active_tab == "statistics" and has_save:
+            self._ensure_stats_loaded_async()
+        elif not has_save and hasattr(self, "stats_workspace"):
+            self.stats_workspace.set_dataset({"ready": False, "has_match_stats": False, "active_count": 0})
+        if self._active_tab == "clubs" and has_save:
+            self._ensure_clubs_loaded_async()
+        elif not has_save and hasattr(self, "clubs_workspace"):
+            self.clubs_workspace.set_dataset({"ready": False})
+        save_name = sv.get("name", "save") if isinstance(sv, dict) else ""
+        self._show_toast(f"Loaded {save_name}" if save_name else "Save unloaded")
         self._schedule_mem_trim()
 
+    def _sync_club_colors_to_views(self) -> None:
+        by_uid: dict[int, tuple[int, int]] = {}
+        by_name: dict[str, tuple[int, int]] = {}
+        if hasattr(self.state, "club_colors"):
+            try:
+                by_uid, by_name = self.state.club_colors()
+            except Exception:
+                by_uid, by_name = {}, {}
+        if hasattr(self, "table_widget") and hasattr(self.table_widget, "model"):
+            self.table_widget.model.set_club_colors(by_uid, by_name)
+        if hasattr(self, "stats_workspace") and hasattr(self.stats_workspace, "table_model"):
+            self.stats_workspace.table_model.set_club_colors(by_name)
+
     def _on_save_failed(self, msg: str) -> None:
-        self.overlay.hide()
+        if self._closing:
+            return
+        self._hide_overlay_if("save")
+        self._sync_header_and_controls()
+        if self.status.get("save"):
+            if self._active_tab == "clubs":
+                self._ensure_clubs_loaded_async()
+            elif self._active_tab == "statistics":
+                self._ensure_stats_loaded_async()
         if hasattr(self.state, "record_runtime_error"):
             self.state.record_runtime_error("SaveLoad", msg)
         QMessageBox.warning(self, "Save Load Failed", msg)
@@ -1963,7 +2340,7 @@ class ScoutMainWindow(QMainWindow):
         detail = self.state.player_detail(
             uid,
             drawer="raw" if self.drawer_raw_mode else "drawer",
-            use_export=(self.scope != "my_club"),
+            use_export=(self._active_tab != "players" or self.scope != "my_club"),
         )
         if detail is None:
             return
@@ -1972,6 +2349,7 @@ class ScoutMainWindow(QMainWindow):
         self.table_widget.model.set_active_uid(uid)
         face_path = self.state.resolve_face(uid) if detail.get("has_face") else None
         self.drawer.show_player(detail, face_path, raw_mode=self.drawer_raw_mode)
+        self.drawer.set_shortlisted(int(uid) in self._shortlist_uids)
         if was_hidden:
             total = max(900, self.splitter.width())
             drawer_w = min(580, max(525, int(total * 0.42)))
@@ -2005,6 +2383,438 @@ class ScoutMainWindow(QMainWindow):
             return
         QGuiApplication.clipboard().setText(name)
         self._show_toast(f"Copied: {name}")
+
+    # ── Navigation Tabs, Shortlist, Statistics & Clubs ───────────────
+    def _sync_nav_tabs(self) -> None:
+        is_light = self._palette.get("key") == "daylight"
+        accent = self._palette.get("accent", "#60a5fa")
+        pink = "#c02696" if is_light else "#e846b8"
+        emerald = "#059669" if is_light else "#10b981"
+        gold = "#d97706" if is_light else "#facc15"
+        tab_styles = {
+            "players": (self.btn_tab_players, accent, "#ffffff"),
+            "statistics": (self.btn_tab_stats, pink, "#ffffff"),
+            "clubs": (self.btn_tab_clubs, emerald, "#ffffff"),
+            "shortlist": (self.btn_tab_shortlist, gold, "#0b1220" if not is_light else "#ffffff"),
+        }
+        for key, (btn, bg_col, fg_col) in tab_styles.items():
+            active = self._active_tab == key
+            btn.setChecked(active)
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {bg_col}; color: {fg_col}; border: 1px solid {bg_col}; "
+                    f"font-weight: 700; padding: 3px 13px; border-radius: 6px; }}"
+                )
+            else:
+                btn.setStyleSheet("QPushButton { padding: 3px 13px; border-radius: 6px; font-weight: 600; }")
+
+        is_stats = self._active_tab == "statistics"
+        is_clubs = self._active_tab == "clubs"
+        is_sl = self._active_tab == "shortlist"
+        if hasattr(self, "_filter_bar"):
+            self._filter_bar.setVisible(not (is_stats or is_clubs))
+        if hasattr(self, "cb_scope"):
+            self.cb_scope.setVisible(not is_sl)
+        if hasattr(self, "workspace_stack"):
+            self.workspace_stack.setCurrentIndex(1 if is_stats else (2 if is_clubs else 0))
+        if hasattr(self, "btn_import_shortlist"):
+            self.btn_import_shortlist.setVisible(is_sl)
+        if hasattr(self, "btn_export_shortlist"):
+            self.btn_export_shortlist.setVisible(is_sl and len(self._shortlist_uids) > 0)
+        if hasattr(self, "btn_clear_shortlist"):
+            self.btn_clear_shortlist.setVisible(is_sl and len(self._shortlist_uids) > 0)
+        if hasattr(self, "lbl_row_hint"):
+            if is_stats:
+                self.lbl_row_hint.setText(
+                    "Left-click player: Open Stats & Radar · Ctrl+click: Add/remove Shortlist · Right-click: Side panel / actions"
+                )
+            elif is_clubs:
+                self.lbl_row_hint.setText(
+                    "Left-click club: Open Club Overview & Squad · Right-click: Jump to Players / Statistics or copy name"
+                )
+            else:
+                self.lbl_row_hint.setText(
+                    "Left-click player row: Open side panel · Ctrl+click: Add/remove Shortlist · Right-click: Copy name"
+                )
+
+    def _sync_shortlist_ui(self) -> None:
+        sl = set(int(x) for x in (self.state.shortlist_uids() if hasattr(self.state, "shortlist_uids") else []))
+        self._shortlist_uids = sl
+        if hasattr(self, "btn_tab_shortlist"):
+            self.btn_tab_shortlist.setText(f"★ Shortlist ({len(sl)})" if sl else "★ Shortlist")
+        if hasattr(self, "table_widget"):
+            self.table_widget.model.set_shortlist_uids(sl)
+        if hasattr(self, "stats_workspace"):
+            self.stats_workspace.set_shortlist_uids(sl)
+        if hasattr(self, "drawer") and self._active_drawer_uid is not None:
+            self.drawer.set_shortlisted(int(self._active_drawer_uid) in sl)
+        if hasattr(self, "btn_tab_players"):
+            self._sync_nav_tabs()
+
+    def _on_stats_count_changed(self, shown: int, total: int) -> None:
+        if self._active_tab == "statistics":
+            self.lbl_match_stat.setText(f"Statistics · {shown:,} players (of {total:,})")
+
+    def _on_clubs_count_changed(self, shown: int, total: int) -> None:
+        if self._active_tab == "clubs":
+            self.lbl_match_stat.setText(f"Clubs · {shown:,} clubs (of {total:,})")
+
+    def _switch_tab(self, tab: str) -> None:
+        if tab not in ("players", "statistics", "clubs", "shortlist"):
+            return
+        prev = self._active_tab
+        if tab == prev:
+            self._sync_nav_tabs()
+            return
+        self._pending_stats_modal_uid = None
+        self._active_tab = tab
+        self._sync_nav_tabs()
+        if prev == "statistics" and tab != "statistics":
+            # Immediately release all UI stats buffers & ephemeral Rust StatsSoaCache (0 idle RAM!)
+            self.stats_workspace.clear_view_buffers()
+            self._stats_buffers_cleared = True
+            if hasattr(self.state, "release_stats_cache"):
+                self.state.release_stats_cache()
+            self._schedule_mem_trim()
+        if prev == "clubs" and tab != "clubs":
+            # Immediately release all UI clubs buffers & ephemeral Rust ClubsCache (0 idle RAM!)
+            self.clubs_workspace.clear_view_buffers()
+            self._clubs_buffers_cleared = True
+            if hasattr(self.state, "release_clubs_cache"):
+                self.state.release_clubs_cache()
+            self._schedule_mem_trim()
+        if tab == "statistics":
+            if not self.status.get("save"):
+                self.stats_workspace.show_loading(
+                    "No Save Loaded",
+                    "Pick an FM27 .fm save above to explore season statistics, radars & scatter plots.",
+                )
+            elif self._adv_stats_dataset is not None and self._adv_stats_dataset.get("ready"):
+                self._stats_buffers_cleared = False
+                self.stats_workspace.set_dataset(self._adv_stats_dataset)
+            else:
+                self._ensure_stats_loaded_async()
+            self._update_match_status()
+        elif tab == "clubs":
+            if not self.status.get("save"):
+                self.clubs_workspace.show_loading(
+                    "No Save Loaded",
+                    "Pick an FM27 .fm save above to browse clubs, valuations, managers, leagues & nations.",
+                )
+            elif self._clubs_dataset is not None and self._clubs_dataset.get("ready"):
+                self._clubs_buffers_cleared = False
+                self.clubs_workspace.set_dataset(self._clubs_dataset)
+            else:
+                self._ensure_clubs_loaded_async()
+            self._update_match_status()
+        else:
+            if (prev == "shortlist" or tab == "shortlist") and str(self._privacy().get("attribute_masking_mode") or "off").strip().lower() != "off":
+                self._refresh_table_structure()
+            self._run_query(reset_page=True)
+
+    def _ensure_clubs_loaded_async(self) -> None:
+        if self._clubs_worker is not None and self._clubs_worker.isRunning() and getattr(self._clubs_worker, "req_id", -1) == self._clubs_req_id:
+            return
+        self._clubs_req_id += 1
+        req_id = self._clubs_req_id
+        self.clubs_workspace.show_loading(
+            "Loading FM27 Clubs & Managers…",
+            "Scanning club valuations, head managers, nations, leagues & squad quality in parallel Rust.",
+        )
+        w = _ClubsLoadWorker(req_id, self.state)
+        w.clubsLoaded.connect(self._on_clubs_loaded)
+        w.clubsFailed.connect(self._on_clubs_failed)
+        w.finished.connect(self._on_worker_thread_finished)
+        self._old_workers.append(w)
+        self._clubs_worker = w
+        w.start()
+
+    def _on_clubs_loaded(self, req_id: int, meta: dict[str, Any]) -> None:
+        if self._closing or req_id != self._clubs_req_id:
+            return
+        if not self.status.get("save"):
+            return
+        self._clubs_dataset = meta
+        if self._active_tab == "clubs" and not (self.isMinimized() or not self.isVisible()):
+            self._clubs_buffers_cleared = False
+            self.clubs_workspace.set_dataset(meta)
+            self._update_match_status()
+        else:
+            self._clubs_buffers_cleared = True
+            if hasattr(self.state, "release_clubs_cache"):
+                self.state.release_clubs_cache()
+        self._schedule_mem_trim()
+
+    def _on_clubs_failed(self, req_id: int, msg: str) -> None:
+        if self._closing or req_id != self._clubs_req_id:
+            return
+        self._clubs_buffers_cleared = False
+        self.clubs_workspace.show_loading("Clubs Unavailable", msg)
+        self._show_toast(f"Clubs load failed: {msg}")
+
+    def _filter_players_by_club(self, club_name: str, gender_mode: str = "exclude_women") -> None:
+        cname = str(club_name or "").strip()
+        if not cname:
+            return
+        self._search_timer.stop()
+        was_players = self._active_tab == "players"
+        gmode = gender_mode if gender_mode in ("exclude_women", "men", "women", "all") else "exclude_women"
+        self.scope = "all"
+        self._search_text = ""
+        if hasattr(self, "le_search"):
+            self.le_search.blockSignals(True)
+            self.le_search.clear()
+            self.le_search.blockSignals(False)
+        self._set_position_mins({})
+        self.qf_fields = {}
+        self.adv_filters = {"gender_mode": gmode}
+        self.col_filters = {"club": {"text": cname}}
+        if "club" not in self.visible_keys and "club" in self.col_by_key:
+            insert_at = min(2, len(self.visible_keys))
+            self.visible_keys.insert(insert_at, "club")
+        self._sync_header_and_controls()
+        self._refresh_table_structure()
+        self._schedule_view_save()
+        if was_players:
+            self._run_query(reset_page=True)
+        else:
+            self._switch_tab("players")
+        self._show_toast(f"Showing Players at {cname}")
+
+    def _filter_stats_by_club(self, club_name: str) -> None:
+        cname = str(club_name or "").strip()
+        if not cname:
+            return
+        self.stats_workspace.apply_club_search(cname)
+        self._switch_tab("statistics")
+        self._show_toast(f"Showing Statistics for {cname}")
+
+    def _on_shortlist_toggled(self, uid: int, name: str) -> None:
+        if int(uid) <= 0:
+            return
+        added, total = self.state.toggle_shortlist(int(uid))
+        self._sync_shortlist_ui()
+        label = name or f"UID {uid}"
+        if added:
+            self._show_toast(f"★ Added {label} to Shortlist ({total})")
+        else:
+            self._show_toast(f"Removed {label} from Shortlist ({total})")
+        if self._active_tab == "shortlist":
+            self._run_query(reset_page=False)
+
+    def _clear_shortlist_confirm(self) -> None:
+        if not self._shortlist_uids:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Clear Shortlist",
+            f"Remove all {len(self._shortlist_uids):,} players from this save's Shortlist?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.state.clear_shortlist()
+        self._sync_shortlist_ui()
+        self._show_toast("Shortlist cleared")
+        if self._active_tab == "shortlist":
+            self._run_query(reset_page=True)
+
+    def _export_shortlist(self) -> None:
+        if not self.status.get("save"):
+            QMessageBox.information(self, "No Save Loaded", "Load a save file before exporting your shortlist.")
+            return
+        if not self._shortlist_uids:
+            QMessageBox.information(self, "Shortlist Empty", "Add players to your shortlist (Ctrl+click any row) before exporting.")
+            return
+        sv = self.status.get("save") or {}
+        raw_stem = Path(str(sv.get("name") or sv.get("path") or "fm27")).stem
+        safe_stem = "".join(ch if (ch.isalnum() or ch in ("_", "-", " ")) else "_" for ch in raw_stem).strip().replace(" ", "_") or "fm27"
+        try:
+            exp_dir = core_ui.ensure_export_subdir("shortlists")
+        except OSError:
+            exp_dir = Path.home()
+        suggested = str(exp_dir / f"{safe_stem}_shortlist.csv")
+        out_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Shortlist",
+            suggested,
+            "CSV Spreadsheet (*.csv);;FMPY27 Shortlist JSON (*.json)",
+        )
+        if not out_path:
+            return
+        dest = Path(out_path)
+        want_json = dest.suffix.lower() == ".json" or ("*.json" in str(selected_filter) and dest.suffix.lower() != ".csv")
+        if want_json and dest.suffix.lower() != ".json":
+            dest = dest.with_suffix(".json")
+        elif (not want_json) and dest.suffix.lower() != ".csv":
+            dest = dest.with_suffix(".csv")
+        try:
+            params = {
+                "scope": "shortlist",
+                "shortlist_only": True,
+                "pos": "",
+                "search": "",
+                "roles": list(self.target_roles),
+                "sort_bys": list(self.sort_bys),
+                "sort_dirs": dict(self.sort_dirs),
+                "col_filters": {},
+                "adv_filters": {},
+                "qf_fields": {},
+                "currency": self.currency,
+                "limit": 200000,
+                "offset": 0,
+                "use_export": False,
+            }
+            res = self.state.query(params, full_roles=False, cancel_existing=False)
+            rows = res.get("rows") or []
+            if want_json:
+                info = self.state.export_shortlist_json(dest, rows)
+                self._show_toast(f"Exported {info['count']:,} shortlisted players to exports/shortlists/{dest.name}")
+            else:
+                extra_roles = [str(r) for r in (self.target_roles or [])]
+                core_analyze.write_csv(
+                    rows,
+                    dest,
+                    False,
+                    self.state.engine,
+                    self.currency,
+                    self._eur_rate(),
+                    extra_roles,
+                )
+                self._show_toast(f"Exported {len(rows):,} shortlisted players to exports/shortlists/{dest.name}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Shortlist Export Failed", str(exc))
+
+    def _import_shortlist(self) -> None:
+        if not self.status.get("save"):
+            QMessageBox.information(self, "No Save Loaded", "Load a save file before importing a shortlist.")
+            return
+        try:
+            exp_dir = core_ui.ensure_export_subdir("shortlists")
+        except OSError:
+            exp_dir = Path.home()
+        src_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Shortlist",
+            str(exp_dir),
+            "Shortlist Files (*.json *.csv *.txt);;FMPY27 Shortlist JSON (*.json);;CSV Files (*.csv);;All Files (*)",
+        )
+        if not src_path:
+            return
+        try:
+            uids = self.state.parse_shortlist_file(Path(src_path))
+            if not uids:
+                QMessageBox.information(self, "Import Shortlist", "No valid player UIDs were found in the selected file.")
+                return
+            added, total = self.state.add_shortlist_uids(uids)
+            self._sync_shortlist_ui()
+            if self._active_tab == "shortlist":
+                self._run_query(reset_page=True)
+            self._show_toast(f"Imported {added:,} player(s) into Shortlist ({total:,} total)")
+        except Exception as exc:
+            QMessageBox.warning(self, "Shortlist Import Failed", str(exc))
+
+    def _ensure_stats_loaded_async(self, *, pending_modal_uid: int | None = None) -> None:
+        if pending_modal_uid is not None:
+            self._pending_stats_modal_uid = int(pending_modal_uid)
+        if self._stats_worker is not None and self._stats_worker.isRunning() and getattr(self._stats_worker, "req_id", -1) == self._stats_req_id:
+            return
+        self._stats_req_id += 1
+        req_id = self._stats_req_id
+        if self._active_tab == "statistics" and pending_modal_uid is None:
+            self.stats_workspace.show_loading(
+                "Loading FM27 Match Statistics…",
+                "Extracting season match records, per-90 rates & percentiles (cached for this save).",
+            )
+        else:
+            self._show_overlay(
+                "stats",
+                "Loading Match Statistics…",
+                "Preparing Statistical Radar, Position Benchmark & Per-90 Breakdown.",
+            )
+        w = _StatsLoadWorker(req_id, self.state)
+        w.statsLoaded.connect(self._on_stats_loaded)
+        w.statsFailed.connect(self._on_stats_failed)
+        w.finished.connect(self._on_worker_thread_finished)
+        self._old_workers.append(w)
+        self._stats_worker = w
+        w.start()
+
+    def _on_stats_loaded(self, req_id: int, dataset: dict[str, Any]) -> None:
+        if self._closing or req_id != self._stats_req_id:
+            return
+        self._hide_overlay_if("stats")
+        if not self.status.get("save"):
+            return
+        self._adv_stats_dataset = dataset
+        puid = self._pending_stats_modal_uid
+        self._pending_stats_modal_uid = None
+        is_hidden = self.isMinimized() or not self.isVisible()
+        if self._active_tab == "statistics" and not is_hidden:
+            self.stats_workspace.set_shortlist_uids(self._shortlist_uids, recompute=False)
+            self._stats_buffers_cleared = False
+            self.stats_workspace.set_dataset(dataset)
+        else:
+            self.stats_workspace.set_shortlist_uids(self._shortlist_uids, recompute=False)
+            self._stats_buffers_cleared = True
+            if puid is None and hasattr(self.state, "release_stats_cache"):
+                self.state.release_stats_cache()
+        if puid is not None and not is_hidden:
+            self._show_player_stats_modal_now(puid)
+        elif puid is not None and hasattr(self.state, "release_stats_cache"):
+            self.state.release_stats_cache()
+        self._schedule_mem_trim()
+
+    def _on_stats_failed(self, req_id: int, msg: str) -> None:
+        if self._closing or req_id != self._stats_req_id:
+            return
+        self._hide_overlay_if("stats")
+        self._pending_stats_modal_uid = None
+        self._stats_buffers_cleared = False
+        self.stats_workspace.show_loading("Statistics Unavailable", msg)
+        self._show_toast(f"Stats load failed: {msg}")
+
+    def _open_player_stats_modal(self, uid: int) -> None:
+        if not self.status.get("save"):
+            self._show_toast("Load a save first to view player statistics.")
+            return
+        if not (self._adv_stats_dataset and self._adv_stats_dataset.get("ready")):
+            self._ensure_stats_loaded_async(pending_modal_uid=int(uid))
+            return
+        self._show_player_stats_modal_now(int(uid))
+
+    def _show_player_stats_modal_now(self, uid: int) -> None:
+        ds = self._adv_stats_dataset
+        if ds is None or not ds.get("ready"):
+            return
+        dlg = PlayerStatsModal(
+            state=self.state,
+            uid=int(uid),
+            palette=self._palette,
+            shortlist_uids=self._shortlist_uids,
+            currency=self.currency,
+            eur_rate=self._eur_rate(),
+            privacy=self._privacy(),
+            parent=self,
+        )
+        if not dlg._rec1:
+            self._dispose_dialog(dlg)
+            self._show_toast("Statistics unavailable for this player.")
+            if self._active_tab != "statistics" and hasattr(self.state, "release_stats_cache"):
+                self.state.release_stats_cache()
+            return
+        dlg.shortlistToggled.connect(self._on_shortlist_toggled)
+        self._stats_modal_open = True
+        try:
+            self._set_modal_backdrop(True)
+            dlg.exec()
+        finally:
+            self._stats_modal_open = False
+            self._set_modal_backdrop(False)
+            self._dispose_dialog(dlg)
+            if self._active_tab != "statistics" and hasattr(self.state, "release_stats_cache"):
+                self.state.release_stats_cache()
 
     # ── Toolbar & Filterbar Handlers ─────────────────────────────────
     def _toggle_pin(self, checked: bool) -> None:
@@ -2120,6 +2930,16 @@ class ScoutMainWindow(QMainWindow):
                             "profile": self.state.active_profile or None,
                         })
                         self.status = new_st
+                        self._stats_req_id += 1
+                        self._adv_stats_dataset = None
+                        if hasattr(self, "stats_workspace"):
+                            self.stats_workspace.clear_view_buffers()
+                            self._stats_buffers_cleared = True
+                        self._clubs_req_id += 1
+                        self._clubs_dataset = None
+                        if hasattr(self, "clubs_workspace"):
+                            self.clubs_workspace.clear_view_buffers()
+                            self._clubs_buffers_cleared = True
                         deg_lbl, _ = familiarity_degree_info(new_min)
                         self._show_toast(f"Min Position Familiarity saved: {deg_lbl} ({new_min}+)")
                     except Exception as exc:
@@ -2223,11 +3043,12 @@ class ScoutMainWindow(QMainWindow):
             self._dispose_dialog(dlg)
 
     def _open_quick_filters(self) -> None:
+        eff_scope = "shortlist" if self._active_tab == "shortlist" else self.scope
         dlg = QuickFiltersDialog(
             self.state,
             adv_filters=self.adv_filters,
             qf_fields=self.qf_fields,
-            scope=self.scope,
+            scope=eff_scope,
             pos_str=self._pos_spec_str(),
             skills_catalog=self.status.get("skills", []),
             privacy=self._privacy(),
@@ -2345,7 +3166,22 @@ class ScoutMainWindow(QMainWindow):
                 self._dispose_dialog(dlg)
 
     def _on_settings_applied(self, new_status: dict[str, Any]) -> None:
+        old_mode = str(self.status.get("config", {}).get("dwrs", {}).get("rating_mode", "strict"))
+        new_mode = str(new_status.get("config", {}).get("dwrs", {}).get("rating_mode", "strict"))
+        pos_modes = ("strict", "positional_blank")
+        if (old_mode in pos_modes) != (new_mode in pos_modes):
+            self.simplify_roles = new_mode in pos_modes
         self.status = new_status
+        self._stats_req_id += 1
+        self._adv_stats_dataset = None
+        if hasattr(self, "stats_workspace"):
+            self.stats_workspace.clear_view_buffers()
+            self._stats_buffers_cleared = True
+        self._clubs_req_id += 1
+        self._clubs_dataset = None
+        if hasattr(self, "clubs_workspace"):
+            self.clubs_workspace.clear_view_buffers()
+            self._clubs_buffers_cleared = True
         self._rebuild_col_catalog()
         self._reparse_unit_col_filters()
         self._apply_theme_and_zoom()
@@ -2361,6 +3197,10 @@ class ScoutMainWindow(QMainWindow):
         if hasattr(self, "btn_positions"):
             self._sync_filter_badges()
         self._run_query(reset_page=False)
+        if self._active_tab == "statistics" and self.status.get("save"):
+            self._ensure_stats_loaded_async()
+        if self._active_tab == "clubs" and self.status.get("save"):
+            self._ensure_clubs_loaded_async()
         self._show_toast("Settings & formulas applied")
 
     def _open_configs(self) -> None:
@@ -2378,6 +3218,20 @@ class ScoutMainWindow(QMainWindow):
 
     def _on_profile_loaded(self, res: dict[str, Any]) -> None:
         self.status = res.get("state") or self.state.status_payload(include_auto=True)
+        self._stats_req_id += 1
+        self._adv_stats_dataset = None
+        if hasattr(self, "stats_workspace"):
+            self.stats_workspace.clear_view_buffers()
+            self._stats_buffers_cleared = True
+        if hasattr(self.state, "release_stats_cache"):
+            self.state.release_stats_cache()
+        self._clubs_req_id += 1
+        self._clubs_dataset = None
+        if hasattr(self, "clubs_workspace"):
+            self.clubs_workspace.clear_view_buffers()
+            self._clubs_buffers_cleared = True
+        if hasattr(self.state, "release_clubs_cache"):
+            self.state.release_clubs_cache()
         prof = res.get("profile") or {}
         self._rebuild_col_catalog()
         self._apply_view_dict(prof, reset_missing=True)
@@ -2386,6 +3240,10 @@ class ScoutMainWindow(QMainWindow):
         self._refresh_table_structure()
         self._schedule_view_save()
         self._run_query(reset_page=True)
+        if self._active_tab == "statistics" and self.status.get("save"):
+            self._ensure_stats_loaded_async()
+        if self._active_tab == "clubs" and self.status.get("save"):
+            self._ensure_clubs_loaded_async()
         self._show_toast(f"Loaded config '{res.get('name', '')}'")
 
     def _open_setup(self) -> None:
@@ -2458,13 +3316,23 @@ class ScoutMainWindow(QMainWindow):
         if not self.status.get("save"):
             QMessageBox.information(self, "No Save Loaded", "Load a save file before exporting CSV.")
             return
-        default_name = "fm27_players_all79.csv" if all_roles else "fm27_players.csv"
-        out_path, _ = QFileDialog.getSaveFileName(self, "Export Filtered Players to CSV", default_name, "CSV Files (*.csv)")
+        is_sl = self._active_tab == "shortlist"
+        default_name = (
+            "fm27_shortlist_all79.csv" if (is_sl and all_roles)
+            else "fm27_shortlist.csv" if is_sl
+            else ("fm27_players_all79.csv" if all_roles else "fm27_players.csv")
+        )
+        try:
+            exp_dir = core_ui.ensure_export_subdir("shortlists" if is_sl else "players")
+            suggested = str(exp_dir / default_name)
+        except OSError:
+            suggested = default_name
+        out_path, _ = QFileDialog.getSaveFileName(self, "Export Filtered Players to CSV", suggested, "CSV Files (*.csv)")
         if not out_path:
             return
         try:
             params = self._build_query_params(for_export=True)
-            res = self.state.query(params, full_roles=all_roles)
+            res = self.state.query(params, full_roles=all_roles, cancel_existing=False)
             extra_roles = [str(r) for r in (params.get("roles") or [])]
             core_analyze.write_csv(
                 res["rows"],
@@ -2541,12 +3409,15 @@ class ScoutMainWindow(QMainWindow):
                 self._schedule_bg_trim(minimized=True, stage=1)
             elif not self._is_backgrounded():
                 self._cancel_bg_trim()
+                self._maybe_restore_stats_workspace()
         elif et == QEvent.Type.WindowDeactivate:
             if self._is_backgrounded():
                 self._flush_pending_bg_timers()
                 self._schedule_bg_trim(minimized=self.isMinimized(), stage=1)
         elif et == QEvent.Type.WindowActivate:
             self._cancel_bg_trim()
+            if not self.isMinimized():
+                self._maybe_restore_stats_workspace()
 
     def hideEvent(self, event: Any) -> None:
         super().hideEvent(event)
@@ -2567,6 +3438,7 @@ class ScoutMainWindow(QMainWindow):
             self.table_widget.apply_column_widths("fit", self.col_widths)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
         self._mem_trim_timer.stop()
         self._cancel_bg_trim()
         app_inst = QApplication.instance()
@@ -2578,8 +3450,18 @@ class ScoutMainWindow(QMainWindow):
         self._search_timer.stop()
         self._view_save_timer.stop()
         self._toast_timer.stop()
+        if hasattr(self, "clubs_workspace"):
+            self.clubs_workspace.clear_view_buffers()
+        if hasattr(self, "stats_workspace"):
+            self.stats_workspace.clear_view_buffers()
         self._chunk_queue.clear()
+        self._pending_query_params.clear()
         self._chunk_worker = None
+        if hasattr(self.state, "_cancel_inflight_query"):
+            try:
+                self.state._cancel_inflight_query()
+            except Exception:
+                pass
         if hasattr(self.state, "set_on_exports_changed"):
             self.state.set_on_exports_changed(None)
         if hasattr(self.state, "set_on_updates_changed"):
@@ -2591,7 +3473,18 @@ class ScoutMainWindow(QMainWindow):
             self.state.stop_session_stats()
         self.state.stop_watches()
         for w in list(self._old_workers):
+            for sig_name in ("queryDone", "queryFailed", "chunkLoaded", "chunkFailed", "saveLoaded", "saveFailed", "exportDone", "exportFailed", "statsLoaded", "statsFailed", "clubsLoaded", "clubsFailed", "finished"):
+                sig = getattr(w, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
             if w.isRunning():
-                w.wait(600)
+                w.wait(2000)
+            if w.isRunning():
+                _DETACHED_MAIN_WORKERS.add(w)
+                w.finished.connect(lambda _w=w: (_DETACHED_MAIN_WORKERS.discard(_w), _w.deleteLater()))
+        self._old_workers.clear()
         super().closeEvent(event)
 

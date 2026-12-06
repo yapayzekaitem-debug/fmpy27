@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 import analyze as core_analyze
@@ -66,12 +67,12 @@ def _attr_cat(name: str) -> str:
 
 
 BASE_COLS: tuple[ColDef, ...] = (
-    ColDef("name", "Bio", "name", "Name", False, False, False, 205, 110, tip_title="Player Name", tip_body="Display name from save. Left-click row to open expanded profile; right-click row to copy name; click header to sort A-Z / Z-A."),
+    ColDef("name", "Bio", "name", "Name", False, False, False, 205, 110, tip_title="Player Name", tip_body="Display name from save. Left-click row to open expanded profile; Ctrl+click to add/remove Shortlist; right-click row to copy name; click header to sort A-Z / Z-A."),
     ColDef("uid", "Bio", "uid", "UID", True, False, False, 98, 72, tip_title="Unique ID", tip_body="FM27 database Unique ID matching in-game Unique ID and F8/F9 export columns."),
     ColDef("age", "Bio", "age", "Age", True, False, False, 60, 48, tip_title="Age", tip_body="Player age at current save date."),
     ColDef("birth_date", "Bio", "birth_date", "DOB", False, False, False, 98, 78, tip_title="Date of Birth", tip_body="Player birth date stored in the save."),
     ColDef("nation", "Bio", "nation", "Nation", False, True, False, 92, 66, tip_title="Nationality", tip_body="Primary and secondary nationality flags. Click the Nation filter button below the header to filter by country."),
-    ColDef("club", "Bio", "club", "Club", False, False, False, 165, 92, tip_title="Club", tip_body="Current club holding the player's registration."),
+    ColDef("club", "Bio", "club", "Club", False, False, False, 144, 84, tip_title="Club", tip_body="Current club holding the player's registration."),
     ColDef("positions", "Bio", "positions", "Pos", False, False, False, 122, 70, tip_title="Playable Positions", tip_body="Positions >= Min Natural Pos Rating (default 15 = Accomplished). Click the Pos filter below header to filter."),
     ColDef("height_cm", "Bio", "height_cm", "Height", True, False, False, 86, 64, tip_title="Height", tip_body="Player height (cm or feet & inches — switch unit in Settings → Theme & Display)."),
     ColDef("left_foot", "Bio", "left_foot", "L Foot", True, False, False, 64, 50, tip_title="Left Foot (1-20)", tip_body="Left foot proficiency (1-20)."),
@@ -345,6 +346,7 @@ def is_col_hidden_by_privacy(key: str, privacy: dict[str, Any] | None) -> bool:
 
 _MASKED_ATTR_COLS = frozenset({
     "pace", "acc", "sta", "jmp", "det", "work_rate", "nat_fit", "cons", "imp_m", "pres",
+    "left_foot", "right_foot",
 })
 _MASKED_RATING_COLS = frozenset({
     "best_ip", "best_ip_score", "best_oop", "best_oop_score",
@@ -387,26 +389,107 @@ def col_header_label(col: ColDef, currency: str, simplify_roles: bool) -> str:
     return col.label
 
 
+import re as _re
+
+_CURRENCY_STRIP_TOKENS: tuple[str, ...] = tuple(
+    sorted(
+        {
+            *(sym.strip() for sym, _, _ in core_analyze.CURRENCIES.values() if sym.strip()),
+            *(code.strip() for code in core_analyze.CURRENCIES.keys() if code.strip()),
+            "€", "£", "$", "₺", "¥", "₩", "₹", "₽", "₫", "₱", "฿", "₪", "₦",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+_CURRENCY_SYM_NONALPHA: tuple[str, ...] = tuple(
+    tok for tok in _CURRENCY_STRIP_TOKENS if not tok.isalpha()
+)
+_CURRENCY_SYM_ALPHA: tuple[str, ...] = tuple(
+    tok for tok in _CURRENCY_STRIP_TOKENS if tok.isalpha()
+)
+_CURRENCY_ALT_PAT = "|".join(_re.escape(tok) for tok in _CURRENCY_STRIP_TOKENS)
+_CURRENCY_PREFIX_RE = _re.compile(rf"^(?:{_CURRENCY_ALT_PAT})(?=\s|$|[\d.,+-])", _re.IGNORECASE)
+_CURRENCY_SUFFIX_PARTS: list[str] = []
+if _CURRENCY_SYM_NONALPHA:
+    _na_pat = "|".join(_re.escape(tok) for tok in _CURRENCY_SYM_NONALPHA)
+    _CURRENCY_SUFFIX_PARTS.append(rf"(?:^|\s|(?<=[\d.,kmb]))(?:{_na_pat})$")
+if _CURRENCY_SYM_ALPHA:
+    _a2 = [tok for tok in _CURRENCY_SYM_ALPHA if len(tok) >= 2]
+    _a1 = [tok for tok in _CURRENCY_SYM_ALPHA if len(tok) == 1]
+    if _a2:
+        _a2_pat = "|".join(_re.escape(tok) for tok in _a2)
+        _CURRENCY_SUFFIX_PARTS.append(rf"(?:^|\s|(?<=[\d.,])|(?<=\d[kmb]))(?:{_a2_pat})$")
+    if _a1:
+        _a1_pat = "|".join(_re.escape(tok) for tok in _a1)
+        _CURRENCY_SUFFIX_PARTS.append(rf"(?:^|\s|(?<=[\d.,]))(?:{_a1_pat})$")
+_CURRENCY_SUFFIX_RE = _re.compile("|".join(_CURRENCY_SUFFIX_PARTS), _re.IGNORECASE)
+
+
+def _normalize_money_number_str(s: str) -> str:
+    """Normalize decimal vs thousands separators ('1,5' -> '1.5', '1,500,000' -> '1500000', '1.500,50' -> '1500.50')."""
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            return s.replace(".", "").replace(",", ".")
+        return s.replace(",", "")
+    if "," in s:
+        parts = s.split(",")
+        if len(parts) == 2 and len(parts[1]) != 3:
+            return parts[0] + "." + parts[1]
+        if all(len(p) == 3 for p in parts[1:]):
+            return "".join(parts)
+        return s.replace(",", ".")
+    if s.count(".") > 1:
+        parts = s.split(".")
+        if all(len(p) == 3 for p in parts[1:]):
+            return "".join(parts)
+    return s
+
+
 def parse_money_bound(raw: str, currency: str, eur_rate: float) -> float | None:
-    s = str(raw or "").strip().replace(",", "")
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    # Strip active currency symbol/code or any known symbol/ISO code ONLY at prefix/suffix boundaries
+    cur_sym = core_analyze.currency_symbol(currency).strip()
+    cur_code = str(currency or "").strip()
+    for _ in range(3):
+        prev = s
+        if cur_sym and s.lower().startswith(cur_sym.lower()):
+            s = s[len(cur_sym):].strip()
+        elif cur_code and len(cur_code) >= 2 and s.lower().startswith(cur_code.lower()) and (len(s) == len(cur_code) or not s[len(cur_code)].isalpha()):
+            s = s[len(cur_code):].strip()
+        else:
+            s = _CURRENCY_PREFIX_RE.sub("", s).strip()
+        if cur_sym and s.lower().endswith(cur_sym.lower()):
+            s = s[: len(s) - len(cur_sym)].strip()
+        elif cur_code and len(cur_code) >= 2 and s.lower().endswith(cur_code.lower()) and (len(s) == len(cur_code) or not s[len(s) - len(cur_code) - 1].isalpha()):
+            s = s[: len(s) - len(cur_code)].strip()
+        else:
+            s = _CURRENCY_SUFFIX_RE.sub("", s).strip()
+        if s == prev:
+            break
     if not s:
         return None
     mult = 1.0
     low = s.lower()
     if low.endswith("b"):
         mult = 1_000_000_000.0
-        s = s[:-1]
+        s = s[:-1].strip()
     elif low.endswith("m"):
         mult = 1_000_000.0
-        s = s[:-1]
+        s = s[:-1].strip()
     elif low.endswith("k"):
         mult = 1_000.0
-        s = s[:-1]
-    for ch in ("€", "£", "$", "₺", "¥", "₩", "₹", "₽", "₫", "₱", "฿", "₪", "₦"):
-        s = s.replace(ch, "")
+        s = s[:-1].strip()
+    s = _normalize_money_number_str(s.replace(" ", "").replace("\u00a0", ""))
+    if not s:
+        return None
     try:
-        val = float(s.strip()) * mult
+        val = float(s) * mult
     except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0.0:
         return None
     rate = core_analyze.currency_rate(currency, eur_rate)
     return val / rate if rate > 0 else val
@@ -469,10 +552,15 @@ def nation_display_name(key: str) -> str:
 
 def format_height(cm_val: Any, height_unit: str = "cm") -> str:
     """Format height in cm ('192 cm') or feet & inches (6'4\")."""
+    if isinstance(cm_val, bool):
+        return "—"
     try:
-        cm = int(round(float(cm_val)))
+        fv = float(cm_val)
     except (TypeError, ValueError):
         return "—"
+    if not math.isfinite(fv):
+        return "—"
+    cm = int(round(fv))
     if cm <= 0:
         return "—"
     if str(height_unit or "cm").lower() == "ft":
@@ -483,28 +571,153 @@ def format_height(cm_val: Any, height_unit: str = "cm") -> str:
 
 
 def parse_height_bound(raw: str, height_unit: str = "cm") -> float | None:
-    """Parse height filter input in cm (e.g. '185') or feet/inches (e.g. 6'2\", 6'2, 6.2, 6ft2) -> cm."""
-    import re
-
-    s = str(raw or "").strip().lower().replace("cm", "").strip()
+    """Parse height filter input in cm (e.g. '185'), meters ('1.85m'), or feet/inches (e.g. 6'2\", 6'2, 6.2, 6ft2) -> cm."""
+    s = (
+        str(raw or "")
+        .strip()
+        .lower()
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u2032", "'")
+        .replace("\u201d", '"')
+        .replace("\u201c", '"')
+        .replace("\u2033", '"')
+    )
     if not s:
         return None
-    m = re.match(r"^(\d+)\s*(?:'|ft)\s*(\d{1,2})?\s*(?:\"|in)?$", s)
+    # Explicit meters suffix (e.g. '1.85m' or '1,85 m')
+    m_meters = _re.match(r"^([0-9]+(?:[.,][0-9]+)?)\s*m$", s)
+    if m_meters:
+        try:
+            mv = float(m_meters.group(1).replace(",", "."))
+            if math.isfinite(mv) and 0.0 <= mv < 4.0:
+                return round(mv * 100.0, 1)
+        except ValueError:
+            return None
+        return None
+    s = s.replace("cm", "").strip()
+    if not s:
+        return None
+    m = _re.match(r"^([0-9]+)\s*(?:'|ft)\s*([0-9]{1,2})?\s*(?:\"|in)?$", s)
     if m:
         ft = int(m.group(1))
         inch = int(m.group(2) or 0)
+        if inch >= 12:
+            return None
         return round((ft * 12 + inch) * 2.54, 1)
+    s_num = s.replace(",", ".")
     try:
-        num = float(s)
+        num = float(s_num)
     except ValueError:
         return None
+    if not math.isfinite(num) or num < 0.0:
+        return None
     if str(height_unit or "cm").lower() == "ft" and num < 10.0:
-        # e.g. 6.2 -> 6'2" or 6 -> 6'0"
-        if "." in s:
-            parts = s.split(".", 1)
-            ft = int(parts[0])
-            inch = int(parts[1][:2]) if parts[1].isdigit() else 0
-            if inch < 12:
-                return round((ft * 12 + inch) * 2.54, 1)
+        # e.g. 6.2 -> 6'2", 6.10 -> 6'10", 6 -> 6'0"; reject >2 fractional digits as decimal feet
+        if "." in s_num:
+            parts = s_num.split(".", 1)
+            if parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit() and len(parts[1]) in (1, 2):
+                ft = int(parts[0])
+                inch = int(parts[1])
+                if inch < 12:
+                    return round((ft * 12 + inch) * 2.54, 1)
         return round(num * 30.48, 1)
     return num
+
+
+_QF_MONEY_KEYS = frozenset({"value", "wage_yr", "wage_mo", "wage_wk", "release_clause"})
+
+_QF_FIELD_MAP: dict[str, tuple[str, str, bool]] = {
+    "age_min": ("age", "min", False), "age_max": ("age", "max", False),
+    "ca_min": ("ca", "min", False), "ca_max": ("ca", "max", False),
+    "pa_min": ("pa", "min", False), "pa_max": ("pa", "max", False),
+    "gap_min": ("gap", "min", False), "gap_max": ("gap", "max", False),
+    "dev_min": ("dev_pct", "min", False), "dev_max": ("dev_pct", "max", False),
+    "proj_min": ("proj_ca", "min", False), "proj_max": ("proj_ca", "max", False),
+    "height_min": ("height_cm", "min", False), "height_max": ("height_cm", "max", False),
+    "val_min": ("value", "min", True), "val_max": ("value", "max", True),
+    "wage_min": ("wage_yr", "min", True), "wage_max": ("wage_yr", "max", True),
+    "rc_min": ("release_clause", "min", True), "rc_max": ("release_clause", "max", True),
+    "det_min": ("det", "min", False), "det_max": ("det", "max", False),
+    "wor_min": ("work_rate", "min", False), "wor_max": ("work_rate", "max", False),
+    "pace_min": ("attr:Pace", "min", False), "pace_max": ("attr:Pace", "max", False),
+    "acc_min": ("attr:Acceleration", "min", False), "acc_max": ("attr:Acceleration", "max", False),
+    "prof_min": ("prof", "min", False), "prof_max": ("prof", "max", False),
+    "amb_min": ("amb", "min", False), "amb_max": ("amb", "max", False),
+    "pres_min": ("pres", "min", False), "pres_max": ("pres", "max", False),
+    "cons_min": ("cons", "min", False), "cons_max": ("cons", "max", False),
+    "impm_min": ("imp_m", "min", False), "impm_max": ("imp_m", "max", False),
+    "inj_min": ("inj", "min", False), "inj_max": ("inj", "max", False),
+}
+
+
+def qf_fields_to_col_filters(
+    qf_fields: dict[str, Any] | None,
+    *,
+    currency: str,
+    eur_rate: float,
+    height_unit: str = "cm",
+    base_col_filters: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Convert Quick Filters numeric fields into canonical `col_filters` (shared by Players & Statistics tabs)."""
+    import copy
+
+    merged_filters: dict[str, Any] = copy.deepcopy(base_col_filters) if isinstance(base_col_filters, dict) else {}
+    for ck, spec in merged_filters.items():
+        if not isinstance(spec, dict):
+            continue
+        if ck in _QF_MONEY_KEYS or ck == "height_cm":
+            is_money = ck in _QF_MONEY_KEYS
+            for raw_k, bound_k in (("min_raw", "min"), ("max_raw", "max")):
+                raw_s = str(spec.get(raw_k) or "").strip()
+                if raw_s:
+                    val = parse_money_bound(raw_s, currency, eur_rate) if is_money else parse_height_bound(raw_s, height_unit)
+                    if val is not None:
+                        spec[bound_k] = val
+                    else:
+                        spec.pop(bound_k, None)
+
+    if not isinstance(qf_fields, dict):
+        return merged_filters
+
+    for fk, raw_val in qf_fields.items():
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        raw = str(raw_val).strip()
+        if not raw:
+            continue
+        col_key = ""
+        bound = ""
+        is_money = False
+        if fk in _QF_FIELD_MAP:
+            col_key, bound, is_money = _QF_FIELD_MAP[fk]
+        elif fk.startswith("attr:") and (fk.endswith(":min") or fk.endswith(":max")):
+            bound = "min" if fk.endswith(":min") else "max"
+            col_key = fk[:-4]
+            if len(col_key) <= 5:
+                continue
+        elif fk.startswith("col:") and (fk.endswith(":min") or fk.endswith(":max")):
+            bound = "min" if fk.endswith(":min") else "max"
+            col_key = fk[4:-4]
+            if not col_key:
+                continue
+        else:
+            continue
+        if is_money or col_key in _QF_MONEY_KEYS:
+            val = parse_money_bound(raw, currency, eur_rate)
+        elif col_key == "height_cm":
+            val = parse_height_bound(raw, height_unit)
+        else:
+            try:
+                fv = float(raw)
+                val = fv if math.isfinite(fv) else None
+            except ValueError:
+                val = None
+        if val is not None:
+            entry = merged_filters.get(col_key)
+            if not isinstance(entry, dict):
+                entry = {}
+                merged_filters[col_key] = entry
+            entry[bound] = val
+            entry.pop(f"{bound}_raw", None)
+    return merged_filters

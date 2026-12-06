@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import struct
 import sys
+import threading
 from array import array
 from collections import OrderedDict
 from pathlib import Path
@@ -214,6 +216,7 @@ _LIB = _load_native_core()
 HAS_RUST_CORE: bool = _LIB is not None
 
 # Strictly bounded LRU caches for compiled wire blobs (zero per-query serialization cost).
+_BRIDGE_CACHE_LOCK = threading.Lock()
 _SINGLE_PLAN_CACHE_MAX = 256
 _SINGLE_PLAN_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
 
@@ -228,10 +231,11 @@ _SUM_BLOB_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
 
 
 def _pack_single_plan(spec: tuple[Any, ...]) -> bytes:
-    cached = _SINGLE_PLAN_CACHE.get(spec)
-    if cached is not None:
-        _SINGLE_PLAN_CACHE.move_to_end(spec)
-        return cached
+    with _BRIDGE_CACHE_LOCK:
+        cached = _SINGLE_PLAN_CACHE.get(spec)
+        if cached is not None:
+            _SINGLE_PLAN_CACHE.move_to_end(spec)
+            return cached
 
     vec_items, synergies, prof_item, sport_item, wf_item, pos_fam_item, denom, min_cov = spec
     parts: list[bytes] = [_PACK_PLAN_HDR(float(denom), float(min_cov), len(vec_items))]
@@ -272,30 +276,36 @@ def _pack_single_plan(spec: tuple[Any, ...]) -> bytes:
             parts.append(_PACK_SYN_TERM(int(kind), int(idx), int(pmask), *shape21[:21]))
 
     blob = b"".join(parts)
-    _SINGLE_PLAN_CACHE[spec] = blob
-    while len(_SINGLE_PLAN_CACHE) > _SINGLE_PLAN_CACHE_MAX:
-        _SINGLE_PLAN_CACHE.popitem(last=False)
+    with _BRIDGE_CACHE_LOCK:
+        _SINGLE_PLAN_CACHE[spec] = blob
+        _SINGLE_PLAN_CACHE.move_to_end(spec)
+        while len(_SINGLE_PLAN_CACHE) > _SINGLE_PLAN_CACHE_MAX:
+            _SINGLE_PLAN_CACHE.popitem(last=False)
     return blob
 
 
 def pack_plans_blob(specs: Sequence[tuple[Any, ...]]) -> bytes:
     key = tuple(specs)
-    cached = _PLANS_BLOB_CACHE.get(key)
-    if cached is not None:
-        _PLANS_BLOB_CACHE.move_to_end(key)
-        return cached
+    with _BRIDGE_CACHE_LOCK:
+        cached = _PLANS_BLOB_CACHE.get(key)
+        if cached is not None:
+            _PLANS_BLOB_CACHE.move_to_end(key)
+            return cached
     blob = _PACK_U16(len(key)) + b"".join(_pack_single_plan(sp) for sp in key)
-    _PLANS_BLOB_CACHE[key] = blob
-    while len(_PLANS_BLOB_CACHE) > _PLANS_BLOB_CACHE_MAX:
-        _PLANS_BLOB_CACHE.popitem(last=False)
+    with _BRIDGE_CACHE_LOCK:
+        _PLANS_BLOB_CACHE[key] = blob
+        _PLANS_BLOB_CACHE.move_to_end(key)
+        while len(_PLANS_BLOB_CACHE) > _PLANS_BLOB_CACHE_MAX:
+            _PLANS_BLOB_CACHE.popitem(last=False)
     return blob
 
 
 def pack_dev_blob(dev_kernel: tuple[Any, ...]) -> bytes:
-    cached = _DEV_BLOB_CACHE.get(dev_kernel)
-    if cached is not None:
-        _DEV_BLOB_CACHE.move_to_end(dev_kernel)
-        return cached
+    with _BRIDGE_CACHE_LOCK:
+        cached = _DEV_BLOB_CACHE.get(dev_kernel)
+        if cached is not None:
+            _DEV_BLOB_CACHE.move_to_end(dev_kernel)
+            return cached
 
     (
         is_emp,
@@ -331,10 +341,21 @@ def pack_dev_blob(dev_kernel: tuple[Any, ...]) -> bytes:
         parts.append(_PACK_65D(*age_out[:65]))
 
     blob = b"".join(parts)
-    _DEV_BLOB_CACHE[dev_kernel] = blob
-    while len(_DEV_BLOB_CACHE) > _DEV_BLOB_CACHE_MAX:
-        _DEV_BLOB_CACHE.popitem(last=False)
+    with _BRIDGE_CACHE_LOCK:
+        _DEV_BLOB_CACHE[dev_kernel] = blob
+        _DEV_BLOB_CACHE.move_to_end(dev_kernel)
+        while len(_DEV_BLOB_CACHE) > _DEV_BLOB_CACHE_MAX:
+            _DEV_BLOB_CACHE.popitem(last=False)
     return blob
+
+
+def clear_bridge_caches() -> None:
+    """Drop serialized plan/dev/summary FFI blob caches to keep idle memory minimal."""
+    with _BRIDGE_CACHE_LOCK:
+        _SINGLE_PLAN_CACHE.clear()
+        _PLANS_BLOB_CACHE.clear()
+        _DEV_BLOB_CACHE.clear()
+        _SUM_BLOB_CACHE.clear()
 
 
 def _pack_u16_pairs(pairs: Sequence[tuple[int, int]]) -> bytes:
@@ -354,10 +375,11 @@ def _pack_u16_pairs(pairs: Sequence[tuple[int, int]]) -> bytes:
 
 
 def pack_summary_blob(summary_dispatch: tuple[Any, ...]) -> bytes:
-    cached = _SUM_BLOB_CACHE.get(summary_dispatch)
-    if cached is not None:
-        _SUM_BLOB_CACHE.move_to_end(summary_dispatch)
-        return cached
+    with _BRIDGE_CACHE_LOCK:
+        cached = _SUM_BLOB_CACHE.get(summary_dispatch)
+        if cached is not None:
+            _SUM_BLOB_CACHE.move_to_end(summary_dispatch)
+            return cached
 
     (
         plan_specs,
@@ -380,9 +402,11 @@ def pack_summary_blob(summary_dispatch: tuple[Any, ...]) -> bytes:
     parts.append(_pack_u16_pairs(out_pure_oop))
 
     blob = b"".join(parts)
-    _SUM_BLOB_CACHE[summary_dispatch] = blob
-    while len(_SUM_BLOB_CACHE) > _SUM_BLOB_CACHE_MAX:
-        _SUM_BLOB_CACHE.popitem(last=False)
+    with _BRIDGE_CACHE_LOCK:
+        _SUM_BLOB_CACHE[summary_dispatch] = blob
+        _SUM_BLOB_CACHE.move_to_end(summary_dispatch)
+        while len(_SUM_BLOB_CACHE) > _SUM_BLOB_CACHE_MAX:
+            _SUM_BLOB_CACHE.popitem(last=False)
     return blob
 
 
@@ -1011,8 +1035,10 @@ def check_save_parser_compatibility(fmsave_mod: Any | None = None, info: Any | N
     }
 
 
-def decode_season_stats_rust(save: Any, season_layout: Any) -> dict[int, tuple[int, int, int, int, float | None]]:
-    """Decode FM season-statistics section in Rust; returns map pindex -> (caps, apps, goals, assists, avg_rating)."""
+def decode_season_stats_rust_with_frame(
+    save: Any, season_layout: Any
+) -> tuple[dict[int, tuple[int, int, int, int, float | None]], bytes | None]:
+    """Decode FM season-statistics section in Rust AND return the raw matched frame body (single read!)."""
     if _LIB is None:
         raise RuntimeError("fm_rust_core not loaded")
     from fmsave._container import read_chosen_region_frames, region_frame_heads
@@ -1027,6 +1053,7 @@ def decode_season_stats_rust(save: Any, season_layout: Any) -> dict[int, tuple[i
     sl_blob = pack_season_layout_blob(season_layout)
 
     out_map: dict[int, tuple[int, int, int, int, float | None]] | None = None
+    matched_body: bytes | None = None
     for body in read_chosen_region_frames(index, SPAN_REGION, spans):
         need = int(_LIB.fm_decode_season_stats(body, len(body), sl_blob, len(sl_blob), 0, 0))
         if need < 0:
@@ -1035,6 +1062,7 @@ def decode_season_stats_rust(save: Any, season_layout: Any) -> dict[int, tuple[i
             if out_map is not None:
                 raise ReaderCheckError("Multiple season-statistics frames")
             out_map = {}
+            matched_body = bytes(body)
             continue
         buf = ctypes.create_string_buffer(need * SEASON_STAT_STRUCT.size)
         got = int(
@@ -1051,16 +1079,24 @@ def decode_season_stats_rust(save: Any, season_layout: Any) -> dict[int, tuple[i
             memoryview(buf).cast("B")
         ):
             if key > 0:
+                ar_f = float(avg_r)
                 parsed[key - 1] = (
                     caps,
                     apps,
                     goals,
                     assists,
-                    round(float(avg_r), 2) if has_avg else None,
+                    round(ar_f, 2) if (has_avg and math.isfinite(ar_f)) else None,
                 )
         out_map = parsed
+        matched_body = bytes(body)
     if out_map is None:
-        raise ReaderCheckError("No valid season-statistics frame decoded")
+        raise ReaderCheckError("No valid season-statistics frame")
+    return out_map, matched_body
+
+
+def decode_season_stats_rust(save: Any, season_layout: Any) -> dict[int, tuple[int, int, int, int, float | None]]:
+    """Decode FM season-statistics section in Rust; returns map pindex -> (caps, apps, goals, assists, avg_rating)."""
+    out_map, _ = decode_season_stats_rust_with_frame(save, season_layout)
     return out_map
 
 
@@ -1079,12 +1115,12 @@ def decode_save_players_rust(
         raise RuntimeError("fm_rust_core not loaded")
 
     def _u64_arr(vals: Any) -> tuple[array, int]:
-        if vals.typecode == "Q" and vals.itemsize == 8:
-            return vals, vals.buffer_info()[0]
+        if getattr(vals, "typecode", None) == "Q" and getattr(vals, "itemsize", 0) == 8 and sys.byteorder == "little":
+            return vals, (vals.buffer_info()[0] if len(vals) > 0 else 0)
         cp = array("Q", vals)
         if sys.byteorder != "little":
             cp.byteswap()
-        return cp, cp.buffer_info()[0]
+        return cp, (cp.buffer_info()[0] if len(cp) > 0 else 0)
 
     fn_arr, fn_ptr = _u64_arr(name_pools.first_names.entry_offsets)
     sn_arr, sn_ptr = _u64_arr(name_pools.surnames.entry_offsets)

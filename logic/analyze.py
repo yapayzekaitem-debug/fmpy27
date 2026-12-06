@@ -5,11 +5,13 @@ import argparse
 import csv
 import html
 import json
+import math
 import os
 import shutil
 import struct
 import sys
 import tempfile
+import threading
 import time
 import warnings
 from collections.abc import Iterator
@@ -236,41 +238,44 @@ def save_snapshot(path: Path) -> Iterator[Path]:
 
 
 _MEM_SAVE_BUFFERS: dict[int, bytes] = {}
+_MEM_SAVE_LOCK = threading.Lock()
 _MEM_PATCH_INSTALLED = False
 
 
 def _install_mem_open_verified() -> bool:
     global _MEM_PATCH_INSTALLED
-    if _MEM_PATCH_INSTALLED:
+    with _MEM_SAVE_LOCK:
+        if _MEM_PATCH_INSTALLED:
+            return True
+        try:
+            import io
+            import fmsave._container as _fc
+            import fmsave._save as _fs
+        except Exception:
+            return False
+        orig = getattr(_fc, "open_verified", None)
+        if orig is None:
+            return False
+
+        @contextmanager
+        def _patched_open_verified(container_index: Any) -> Iterator[Any]:
+            with _MEM_SAVE_LOCK:
+                buf = _MEM_SAVE_BUFFERS.get(id(container_index))
+            if buf is not None:
+                bio = io.BytesIO(buf)
+                try:
+                    yield bio
+                finally:
+                    bio.close()
+                return
+            with orig(container_index) as f:
+                yield f
+
+        _fc.open_verified = _patched_open_verified
+        if hasattr(_fs, "open_verified"):
+            _fs.open_verified = _patched_open_verified
+        _MEM_PATCH_INSTALLED = True
         return True
-    try:
-        import io
-        import fmsave._container as _fc
-        import fmsave._save as _fs
-    except Exception:
-        return False
-    orig = getattr(_fc, "open_verified", None)
-    if orig is None:
-        return False
-
-    @contextmanager
-    def _patched_open_verified(container_index: Any) -> Iterator[Any]:
-        buf = _MEM_SAVE_BUFFERS.get(id(container_index))
-        if buf is not None:
-            bio = io.BytesIO(buf)
-            try:
-                yield bio
-            finally:
-                bio.close()
-            return
-        with orig(container_index) as f:
-            yield f
-
-    _fc.open_verified = _patched_open_verified
-    if hasattr(_fs, "open_verified"):
-        _fs.open_verified = _patched_open_verified
-    _MEM_PATCH_INSTALLED = True
-    return True
 
 
 def _build_mem_save(path: Path) -> tuple[Any, Any]:
@@ -341,12 +346,14 @@ def _build_mem_save(path: Path) -> tuple[Any, Any]:
         regions=MappingProxyType(_fc.build_regions(entries, trailer_offset, file_name)),
         limits=effective_limits,
     )
-    _MEM_SAVE_BUFFERS[id(idx)] = raw
+    with _MEM_SAVE_LOCK:
+        _MEM_SAVE_BUFFERS[id(idx)] = raw
     try:
         info = _fs.read_save_info(idx)
-        save = _fs.Save(idx, info, strict=False, competition_names=None)
-    except Exception:
-        _MEM_SAVE_BUFFERS.pop(id(idx), None)
+        save = _fs.Save(idx, info, strict=False)
+    except BaseException:
+        with _MEM_SAVE_LOCK:
+            _MEM_SAVE_BUFFERS.pop(id(idx), None)
         raise
     return save, idx
 
@@ -376,7 +383,8 @@ def open_save_in_memory(path: Path, reader: Any = fmsave) -> Iterator[Any]:
                 yield save
         finally:
             if idx is not None:
-                _MEM_SAVE_BUFFERS.pop(id(idx), None)
+                with _MEM_SAVE_LOCK:
+                    _MEM_SAVE_BUFFERS.pop(id(idx), None)
         return
 
     with save_snapshot(path) as snapshot, reader.open(snapshot) as save_fb:
@@ -396,22 +404,23 @@ def resolve_save_path(cli_save: str | None, cfg: dict[str, Any]) -> Path:
             raise FileNotFoundError(f"Configured save_path not found: {p}")
         return p
     games_dir = resolve_games_dir(cfg)
-    saves = sorted(games_dir.glob("*.fm"), key=lambda x: x.stat().st_mtime, reverse=True)
-    if not saves:
+    saves_with_mt: list[tuple[float, Path]] = []
+    for x in games_dir.glob("*.fm"):
+        try:
+            saves_with_mt.append((x.stat().st_mtime, x))
+        except OSError:
+            continue
+    saves_with_mt.sort(key=lambda t: t[0], reverse=True)
+    if not saves_with_mt:
         raise FileNotFoundError(f"No .fm save files found in {games_dir}. Pass --save PATH.")
-    return saves[0]
+    return saves_with_mt[0][1]
 
 
 def matches_pos_filter(positions: list[str], pos_query: str) -> bool:
     q = pos_query.strip().upper().replace(" ", "")
     if not q:
         return True
-    for pos in positions:
-        norm = pos.upper().replace(" ", "")
-        if q == norm or q in norm:
-            return True
-    # Also support shorthand like ST -> ST(C), DC -> D(C), DL -> D(L), DR -> D(R), MC -> M(C)
-    shorthand = {
+    shorthand_map = {
         "ST": "ST(C)",
         "DC": "D(C)",
         "DL": "D(L)",
@@ -424,9 +433,17 @@ def matches_pos_filter(positions: list[str], pos_query: str) -> bool:
         "AMC": "AM(C)",
         "AML": "AM(L)",
         "AMR": "AM(R)",
-    }.get(q)
-    if shorthand:
-        return any(shorthand == p.upper().replace(" ", "") for p in positions)
+    }
+    target = shorthand_map.get(q)
+    if target is not None:
+        return any(target == p.upper().replace(" ", "") for p in positions)
+    if "(" in q:
+        return any(q == p.upper().replace(" ", "") for p in positions)
+    for pos in positions:
+        norm = pos.upper().replace(" ", "")
+        base = norm.split("(", 1)[0]
+        if q == norm or q == base:
+            return True
     return False
 
 
@@ -629,10 +646,13 @@ def currency_catalog() -> list[dict[str, Any]]:
 
 
 def format_money(value: Any, prefix: str = "£") -> str:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return ""
     if isinstance(value, (int, float)):
-        v = int(value)
+        fv = float(value)
+        if not math.isfinite(fv):
+            return ""
+        v = int(fv)
         if v <= 0:
             return f"{prefix}0"
         if v >= 1_000_000_000:
@@ -651,12 +671,17 @@ def format_money_in_currency(
     eur_rate: float = EUR_PER_GBP,
     custom_rates: dict[str, Any] | None = None,
 ) -> str:
-    if gbp_value is None:
+    if gbp_value is None or isinstance(gbp_value, bool):
         return ""
     if isinstance(gbp_value, (int, float)):
+        fv = float(gbp_value)
+        if not math.isfinite(fv):
+            return ""
         cur = normalize_currency_code(currency, "GBP")
         rate = currency_rate(cur, eur_rate, custom_rates)
-        scaled = float(gbp_value) * rate
+        scaled = fv * rate
+        if not math.isfinite(scaled):
+            return ""
         return format_money(round(scaled), currency_symbol(cur))
     return str(gbp_value)
 
@@ -802,11 +827,11 @@ def write_csv(
         "prof", "amb", "det", "work_rate", "pres", "cons", "imp_m", "inj",
         "pace", "acc", "sta", "jmp", "value", "wage_yr", "contract_end",
     ]
-    if rows and rows[0]["target_role"]:
+    if rows and rows[0].get("target_role"):
         base_cols.insert(10, "target_role")
         base_cols.insert(11, "target_score")
     header_rename = {"value": f"Value {sym}", "wage_yr": f"Wage {sym}/yr"}
-    extra_cols = sorted({k for r in rows for k in r["extra"].keys() if k.lower() not in ("uid", "unique id", "name")})
+    extra_cols = sorted({k for r in rows for k in (r.get("extra") or {}).keys() if k.lower() not in ("uid", "unique id", "name")})
     if include_all_roles:
         role_cols = list(engine.valid_roles)
     else:
@@ -836,9 +861,10 @@ def write_csv(
         writer.writerow(headers)
         for r in rows:
             line = [_csv_val(r, c) for c in base_cols]
-            line.extend(r["extra"].get(c, "") for c in extra_cols)
+            extra_map = r.get("extra") or {}
+            line.extend(extra_map.get(c, "") for c in extra_cols)
             if role_cols:
-                scores = r["all_scores"] if include_all_roles else (r.get("role_scores") or r.get("all_scores", {}))
+                scores = (r.get("all_scores") or r.get("role_scores") or {}) if include_all_roles else (r.get("role_scores") or r.get("all_scores") or {})
                 line.extend(scores.get(role, "") for role in role_cols)
             writer.writerow(line)
 
@@ -931,7 +957,7 @@ document.getElementById("meta-line").textContent =
 const roleSel = document.getElementById("roleCol");
 const roles = Object.keys(DATA.role_phases).sort();
 roleSel.innerHTML = `<option value="">-- Optional Role Column --</option>` +
-  roles.map(r => `<option value="${{r}}" ${{meta.target_role === r ? "selected" : ""}}>${{r}} (${{DATA.role_phases[r].toUpperCase()}}) - ${{DATA.role_display[r] || r}}</option>`).join("");
+  roles.map(r => `<option value="${{esc(r)}}" ${{meta.target_role === r ? "selected" : ""}}>${{esc(r)}} (${{esc(DATA.role_phases[r].toUpperCase())}}) - ${{esc(DATA.role_display[r] || r)}}</option>`).join("");
 
 let sortKey = meta.target_role ? "_selRole" : "proj_ca";
 let sortDir = -1;
@@ -978,10 +1004,12 @@ function renderHead() {{
 function valOf(r, k) {{
   if (k === "_selRole") {{
     const sel = roleSel.value;
-    return sel ? (r.all_scores[sel] ?? 0) : 0;
+    return sel ? (r.all_scores[sel] ?? null) : null;
   }}
-  return r[k] ?? "";
+  return r[k] ?? null;
 }}
+
+const fmt1 = v => (typeof v === "number" && Number.isFinite(v)) ? v.toFixed(1) : "-";
 
 function render() {{
   renderHead();
@@ -1005,6 +1033,11 @@ function render() {{
 
   filtered.sort((a, b) => {{
     const va = valOf(a, sortKey), vb = valOf(b, sortKey);
+    const na = va == null || va === "";
+    const nb = vb == null || vb === "";
+    if (na && nb) return 0;
+    if (na) return 1;
+    if (nb) return -1;
     if (typeof va === "number" || typeof vb === "number") return (Number(va) - Number(vb)) * sortDir;
     return String(va).localeCompare(String(vb)) * sortDir;
   }});
@@ -1013,7 +1046,7 @@ function render() {{
   const sel = roleSel.value;
   const tbody = document.getElementById("tbody");
   tbody.innerHTML = filtered.slice(0, 500).map((r, i) => {{
-    const selScore = sel ? (r.all_scores[sel] !== undefined ? r.all_scores[sel].toFixed(1) : "-") : "-";
+    const selScore = sel ? fmt1(r.all_scores[sel]) : "-";
     return `<tr class="row" data-uid="${{r.uid}}">
       <td><strong>${{esc(r.name)}}</strong> <span class="meta">#${{r.uid}}</span></td>
       <td class="num">${{r.age ?? ""}}</td>
@@ -1022,11 +1055,11 @@ function render() {{
       <td class="num">${{r.ca}}</td>
       <td class="num">${{r.pa}}</td>
       <td class="num">${{r.gap}}</td>
-      <td class="num ${{r.dev_pct >= 65 ? "hi" : (r.dev_pct >= 35 ? "mid" : "")}}">${{r.dev_pct == null ? "" : r.dev_pct.toFixed(1) + "%"}}</td>
+      <td class="num ${{r.dev_pct >= 65 ? "hi" : (r.dev_pct >= 35 ? "mid" : "")}}">${{r.dev_pct == null ? "" : fmt1(r.dev_pct) + "%"}}</td>
       <td class="num"><strong>${{r.proj_ca == null ? "" : Math.trunc(r.proj_ca)}}</strong></td>
-      <td class="num"><span class="meta">${{esc(r.best_ip_role)}}</span> <strong>${{r.best_ip_score.toFixed(1)}}</strong></td>
-      <td class="num"><span class="meta">${{esc(r.best_oop_role)}}</span> <strong>${{r.best_oop_score.toFixed(1)}}</strong></td>
-      <td class="num"><span class="meta">${{esc(r.pure_ip_role)}}</span> ${{r.pure_ip_score.toFixed(1)}}</td>
+      <td class="num"><span class="meta">${{esc(r.best_ip_role)}}</span> <strong>${{fmt1(r.best_ip_score)}}</strong></td>
+      <td class="num"><span class="meta">${{esc(r.best_oop_role)}}</span> <strong>${{fmt1(r.best_oop_score)}}</strong></td>
+      <td class="num"><span class="meta">${{esc(r.pure_ip_role)}}</span> ${{fmt1(r.pure_ip_score)}}</td>
       <td class="num"><strong>${{selScore}}</strong></td>
       <td class="num">${{r.prof}}</td>
       <td class="num">${{r.amb}}</td>
@@ -1056,7 +1089,7 @@ function openDrawer(uid) {{
   const oopRoles = Object.entries(r.all_scores).filter(([k]) => DATA.role_phases[k] === "oop").sort((a,b) => b[1] - a[1]);
 
   const roleHtml = list => list.map(([role, score]) =>
-    `<div class="rline"><span class="${{natSet.has(role) ? "nat" : ""}}">${{esc(role)}} · ${{esc(DATA.role_display[role] || role)}}</span><strong>${{score.toFixed(1)}}</strong></div>`
+    `<div class="rline"><span class="${{natSet.has(role) ? "nat" : ""}}">${{esc(role)}} · ${{esc(DATA.role_display[role] || role)}}</span><strong>${{fmt1(score)}}</strong></div>`
   ).join("");
 
   const extraHtml = Object.keys(r.extra).length
@@ -1068,7 +1101,7 @@ function openDrawer(uid) {{
     <div class="card">
       <h3>Development & Hidden Profile</h3>
       <div class="rline"><span>CA / PA / Gap</span><strong>${{r.ca}} / ${{r.pa}} (+${{r.gap}})</strong></div>
-      <div class="rline"><span>Dev Probability / Projected CA</span><strong>${{r.dev_pct == null ? "Age unknown" : r.dev_pct.toFixed(1) + "% → " + Math.trunc(r.proj_ca)}}</strong></div>
+      <div class="rline"><span>Dev Probability / Projected CA</span><strong>${{r.dev_pct == null ? "Age unknown" : fmt1(r.dev_pct) + "%" + (r.proj_ca == null ? "" : " → " + Math.trunc(r.proj_ca))}}</strong></div>
       <div class="rline"><span>Prof / Amb / Det / InjProneness</span><strong>${{r.prof}} / ${{r.amb}} / ${{r.det}} / ${{r.inj}}</strong></div>
       <div class="rline"><span>Pressure / Consistency / Imp.Matches</span><strong>${{r.pres}} / ${{r.cons}} / ${{r.imp_m}}</strong></div>
       <div class="rline"><span>Contract / Value / Wage</span><strong>${{r.contract_end || "-"}} / ${{r.value || "-"}} / ${{r.wage || "-"}}</strong></div>

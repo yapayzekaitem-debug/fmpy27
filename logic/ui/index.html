@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="utf-8">
-  <title>FMPYTHONSCOUT · FM27 Analyzer</title>
+  <title>FMPY27 · FM27 Analyzer</title>
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 
@@ -11,7 +11,7 @@
 
   <header>
     <div class="brand">
-      <h1>FMPYTHONSCOUT</h1>
+      <h1>FMPY27</h1>
       <span class="pill" id="saveBadge">Loading save...</span>
       <span class="pill" id="autoLoadPill" onclick="toggleProfileModal()" style="cursor:pointer"
         data-tip-title="Auto-Load &amp; Active Config"
@@ -27,7 +27,7 @@
       <button id="btnSetup" type="button" onclick="openSetupModal(1)" data-tip-title="Setup, Paths &amp; BepInEx Guide"
         data-tip-body="Configure Windows/macOS/Linux save, facepack &amp; self-contained CSV paths, set up FM View Exporter (BepInEx), and open the annotated 6-step CSV walkthrough.">Setup</button>
       <button id="btnUpdates" type="button" onclick="openUpdatesModal()" data-tip-title="Check for Updates (Manual)"
-        data-tip-body="View FMPYTHONSCOUT release status (GitHub) and Python library versions (fmsave, pywebview). Checked once at launch; never forces an update.">Updates<span id="updatesDot" class="upd-dot" hidden></span></button>
+        data-tip-body="View FMPY27 release status (GitHub) and Python library versions (fmsave, pywebview). Checked once at launch; never forces an update.">Updates<span id="updatesDot" class="upd-dot" hidden></span></button>
       <button id="btnProfiles" onclick="toggleProfileModal()"
         data-tip-title="Saved Configs &amp; Layouts (logic/profiles)"
         data-tip-body="Save, load, overwrite, rename, delete, or set Auto-Load for columns, widths, filters, currency, formulas, and settings.">Configs
@@ -57,7 +57,7 @@
       <label>Import CSV</label>
       <button id="exportDropBtn" type="button" onclick="toggleExportPop(event)"
         data-tip-title="Self-Contained Exports Dropdown (Live)"
-        data-tip-body="Lists CSV/HTML files directly from FMPYTHONSCOUT's self-contained logic/exports subfolder — no File Explorer popup. Updates live on F8/F9. Click a row to load 1 file, or use checkboxes / Ctrl / Shift to merge multiple slices."><span
+        data-tip-body="Lists CSV/HTML files directly from FMPY27's self-contained logic/exports subfolder — no File Explorer popup. Updates live on F8/F9. Click a row to load 1 file, or use checkboxes / Ctrl / Shift to merge multiple slices."><span
           id="exportBtnLabel">None (Full Save)</span> ▾</button>
     </div>
 
@@ -440,21 +440,21 @@
         </div>
       </div>
 
-      <!-- EXPORT / IMPORT WEIGHINGS PRESET BAR (FMPYTHONSCOUT/exported_weighings/) -->
+      <!-- EXPORT / IMPORT WEIGHINGS PRESET BAR (FMPY27/exports/weighings/) -->
       <div class="weighings-io-bar">
         <div class="wio-group">
-          <span class="wio-label">Weighings Folder <span class="setup-code-tag">exported_weighings/</span></span>
+          <span class="wio-label">Weighings Folder <span class="setup-code-tag">exports/weighings/</span></span>
           <input id="weighingExportName" type="text" placeholder="Preset name (e.g. HighPress_v1)..." style="width:205px"
             onkeydown="if (event.key === 'Enter') exportWeighingPresetAction()">
           <button type="button" onclick="exportWeighingPresetAction()">Export Weighings</button>
         </div>
         <div class="wio-group">
-          <select id="weighingPresetSelect" style="min-width:190px;max-width:250px" onfocus="refreshWeighingsList()" title="Saved JSON presets in FMPYTHONSCOUT/exported_weighings/"></select>
+          <select id="weighingPresetSelect" style="min-width:190px;max-width:250px" onfocus="refreshWeighingsList()" title="Saved JSON presets in FMPY27/exports/weighings/"></select>
           <button type="button" onclick="importSelectedWeighingAction()">Import &amp; Apply</button>
           <button type="button" onclick="document.getElementById('weighingFileInput').click()" title="Import any weighing preset .json file from disk">From File...</button>
           <input id="weighingFileInput" type="file" accept=".json,application/json" hidden onchange="importWeighingFileAction(this.files); this.value='';">
-          <button type="button" class="danger" onclick="deleteSelectedWeighingAction()" title="Delete selected preset from exported_weighings/">Delete</button>
-          <button type="button" onclick="openSetupFolder('weighings')" title="Open FMPYTHONSCOUT/exported_weighings folder">Open Folder</button>
+          <button type="button" class="danger" onclick="deleteSelectedWeighingAction()" title="Delete selected preset from exports/weighings/">Delete</button>
+          <button type="button" onclick="openSetupFolder('weighings')" title="Open FMPY27/exports/weighings folder">Open Folder</button>
         </div>
       </div>
 
@@ -846,10 +846,10 @@
 
   <!-- Initialization, Cross-Platform Paths, BepInEx & Visual Guide Modal -->
   <div id="setupModalBackdrop" onclick="if (event.target === this) closeSetupModal()">
-    <div id="setupModal" role="dialog" aria-label="FMPYTHONSCOUT Setup and Guide">
+    <div id="setupModal" role="dialog" aria-label="FMPY27 Setup and Guide">
       <div class="modal-head setup-modal-head">
         <div class="group" style="gap:10px">
-          <h2>FMPYTHONSCOUT Setup</h2>
+          <h2>FMPY27 Setup</h2>
           <span class="pill ok" id="setupOsPill">Detecting OS...</span>
         </div>
         <button class="close-x" onclick="closeSetupModal()" title="Close" aria-label="Close">✕</button>
@@ -940,7 +940,7 @@
               <p>Read CA/PA and attributes from <code>.fm</code> saves, but <strong>cannot use FM27's live in-game Transferable / Loanable filters</strong> (player interest is calculated live in the FM UI, not stored statically in saves).</p>
             </div>
             <div class="setup-compare-col highlight">
-              <div class="setup-compare-title">FMPYTHONSCOUT (Save + BepInEx CSV)</div>
+              <div class="setup-compare-title">FMPY27 (Save + BepInEx CSV)</div>
               <p>Connects both: the read-only <strong>FM View Exporter</strong> mod exports your live in-game <em>Interested in Transfer / Loan</em> <code>Unique ID</code> list into <code>logic/exports</code>, and we merge it with full <code>.fm</code> save data.</p>
             </div>
           </div>
@@ -971,7 +971,7 @@
               </div>
               <span class="pill ok">Automatic · No Manual Editing</span>
             </div>
-            <p class="setup-desc">You do <strong>not</strong> edit any config file yourself. Select your Football Manager 27 install folder below and click <strong>Auto-Configure Exporter</strong> — FMPYTHONSCOUT writes <code>de.electrohugin.fmviewexporter.cfg</code> automatically so CSVs save straight into <code>logic/exports</code>.</p>
+            <p class="setup-desc">You do <strong>not</strong> edit any config file yourself. Select your Football Manager 27 install folder below and click <strong>Auto-Configure Exporter</strong> — FMPY27 writes <code>de.electrohugin.fmviewexporter.cfg</code> automatically so CSVs save straight into <code>logic/exports</code>.</p>
 
             <div class="setup-status-strip">
               <span class="pill" id="chkFmDir">FM27 Folder</span>
@@ -1042,7 +1042,7 @@
             <summary>Quick Reference · CSV Export Rules &amp; Troubleshooting (1 column · &lt;10k · Merge slices)</summary>
             <div class="setup-os-hint">
               <ol class="setup-guide-list">
-                <li><strong>1 column (<code>Unique ID</code>) only:</strong> FMPYTHONSCOUT reads all stats, hidden traits, CA/PA &amp; finances directly from your <code>.fm</code> save. Exporting only <code>Unique ID</code> keeps <code>ScanColumns = false</code>, finishes in seconds, and creates tiny KB files.</li>
+                <li><strong>1 column (<code>Unique ID</code>) only:</strong> FMPY27 reads all stats, hidden traits, CA/PA &amp; finances directly from your <code>.fm</code> save. Exporting only <code>Unique ID</code> keeps <code>ScanColumns = false</code>, finishes in seconds, and creates tiny KB files.</li>
                 <li><strong>Keep each export under 10,000 players:</strong> FM27 caps tables at <code>10,000</code> rows. Use <strong>Edit Search</strong> (Position or Age slices) + <strong>Player's interest</strong> until <code>(First 10000 Shown)</code> disappears.</li>
                 <li><strong>Hands off after pressing your hotkey (e.g. <code>F8</code>):</strong> Wait until scrolling stops (or <code>Export fertig</code> appears in <code>BepInEx/LogOutput.log</code>).</li>
                 <li><strong>Live import &amp; merging:</strong> CSVs appear automatically in <strong>Import CSV</strong>. Click 1 file, or check multiple slices (Ctrl/Shift) → <strong>Apply Selected</strong> to merge them.</li>
@@ -1080,7 +1080,7 @@
       <div class="upd-body">
         <div class="setup-card">
           <div class="setup-card-head">
-            <h3>FMPYTHONSCOUT Application (GitHub)</h3>
+            <h3>FMPY27 Application (GitHub)</h3>
             <span class="pill" id="updAppStatus">Checking...</span>
           </div>
           <div class="upd-row">
@@ -1098,7 +1098,7 @@
           </div>
           <p class="setup-desc">Checked automatically on startup. Updates are never installed automatically — click update only when you want to upgrade.</p>
           <div class="upd-lib-list" id="updLibList"></div>
-          <div class="upd-restart-note" id="updRestartNote" hidden>Update complete. Restart FMPYTHONSCOUT whenever convenient to use the new version.</div>
+          <div class="upd-restart-note" id="updRestartNote" hidden>Update complete. Restart FMPY27 whenever convenient to use the new version.</div>
         </div>
       </div>
       <div class="fm-foot">

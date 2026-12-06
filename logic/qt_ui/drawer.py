@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html as _html
+import math
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +159,16 @@ class _WageHoverLabel(QLabel):
         self._popup.hide_timer.stop()
         self._popup.adjustSize()
         pos = self.mapToGlobal(QPoint(0, self.height() + 3))
+        scr = QApplication.screenAt(pos) or self.screen()
+        if scr is not None:
+            av = scr.availableGeometry()
+            pw = self._popup.width()
+            ph = self._popup.height()
+            x = max(av.left() + 4, min(pos.x(), av.right() - pw - 4))
+            y = pos.y()
+            if y + ph > av.bottom() - 4:
+                y = max(av.top() + 4, self.mapToGlobal(QPoint(0, 0)).y() - ph - 3)
+            pos = QPoint(x, y)
         self._popup.move(pos)
         self._popup.show()
         self._popup.raise_()
@@ -469,6 +480,8 @@ class PlayerDrawer(QFrame):
     closed = Signal()
     rawToggled = Signal(bool)
     copyNameRequested = Signal(str)
+    statsRequested = Signal(int)
+    shortlistToggled = Signal(int, str)
     wagePeriodChanged = Signal(str)
     scrollSpeedChanged = Signal(int)
 
@@ -499,22 +512,23 @@ class PlayerDrawer(QFrame):
         hdr = QFrame(self)
         hdr.setObjectName("HeaderBar")
         hl = QHBoxLayout(hdr)
-        hl.setContentsMargins(14, 9, 12, 9)
-        hl.setSpacing(6)
+        hl.setContentsMargins(12, 8, 10, 8)
+        hl.setSpacing(5)
         self.title_lbl = QLabel("Player Profile", hdr)
         self.title_lbl.setObjectName("CardTitle")
-        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setWordWrap(False)
         self.title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         scroll_tip = "Player Sidebar Scroll Speed (25%–400%, default 100%)"
         self.lbl_scroll = QLabel("Scroll", hdr)
         self.lbl_scroll.setObjectName("MutedLabel")
         self.lbl_scroll.setToolTip(scroll_tip)
+        self.lbl_scroll.hide()
         self.sl_scroll = QSlider(Qt.Orientation.Horizontal, hdr)
         self.sl_scroll.setRange(25, 400)
         self.sl_scroll.setSingleStep(5)
         self.sl_scroll.setPageStep(25)
-        self.sl_scroll.setFixedWidth(48)
+        self.sl_scroll.setFixedWidth(44)
         self.sl_scroll.setValue(self._scroll_speed_pct)
         self.sl_scroll.setToolTip(scroll_tip)
         self.sl_scroll.valueChanged.connect(self._on_scroll_slider)
@@ -525,21 +539,37 @@ class PlayerDrawer(QFrame):
         self.sp_scroll.setSuffix("%")
         self.sp_scroll.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.sp_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sp_scroll.setFixedWidth(56)
+        self.sp_scroll.setFixedWidth(68)
         self.sp_scroll.setValue(self._scroll_speed_pct)
         self.sp_scroll.setToolTip(scroll_tip)
         self.sp_scroll.valueChanged.connect(self._on_scroll_spin)
 
-        self.btn_copy = QPushButton("Copy Name", hdr)
+        self.btn_shortlist = QPushButton("☆", hdr)
+        self.btn_shortlist.setFixedSize(34, 30)
+        self.btn_shortlist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_shortlist.setToolTip("Add / remove player from Shortlist (Ctrl+Click row)")
+        self.btn_shortlist.clicked.connect(self._on_shortlist_clicked)
+        self.btn_stats = QPushButton("Stats", hdr)
+        self.btn_stats.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_stats.setStyleSheet("QPushButton { padding: 3px 9px; font-weight: 600; }")
+        self.btn_stats.setToolTip("Open full Statistical Radar, Per-90 Breakdown & Player Comparison")
+        self.btn_stats.clicked.connect(self._on_stats_clicked)
+        self.btn_copy = QPushButton("Copy", hdr)
+        self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy.setStyleSheet("QPushButton { padding: 3px 9px; }")
+        self.btn_copy.setToolTip("Copy player name to clipboard")
         self.btn_copy.clicked.connect(self._on_copy)
         self.btn_close = QPushButton("✕", hdr)
-        self.btn_close.setFixedWidth(30)
+        self.btn_close.setFixedSize(30, 30)
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setStyleSheet("QPushButton { padding: 0px; }")
         self.btn_close.setToolTip("Close Player Profile (Esc)")
         self.btn_close.clicked.connect(self._on_close)
         hl.addWidget(self.title_lbl, 1)
-        hl.addWidget(self.lbl_scroll)
         hl.addWidget(self.sl_scroll)
         hl.addWidget(self.sp_scroll)
+        hl.addWidget(self.btn_shortlist)
+        hl.addWidget(self.btn_stats)
         hl.addWidget(self.btn_copy)
         hl.addWidget(self.btn_close)
         root.addWidget(hdr)
@@ -783,6 +813,30 @@ class PlayerDrawer(QFrame):
         if self._detail and self._detail.get("name"):
             self.copyNameRequested.emit(str(self._detail["name"]))
 
+    def _on_stats_clicked(self) -> None:
+        if self._uid:
+            self.statsRequested.emit(int(self._uid))
+
+    def _on_shortlist_clicked(self) -> None:
+        if self._uid and self._detail:
+            self.shortlistToggled.emit(int(self._uid), str(self._detail.get("name") or ""))
+
+    def set_shortlisted(self, is_shortlisted: bool) -> None:
+        is_light = self._palette.get("key") == "daylight"
+        if is_shortlisted:
+            self.btn_shortlist.setText("★")
+            fg = "#b45309" if is_light else "#fbbf24"
+            bg = "rgba(245, 158, 11, 0.18)"
+            self.btn_shortlist.setStyleSheet(
+                f"QPushButton {{ color: {fg}; background-color: {bg}; border: 1px solid {fg}; "
+                f"font-weight: 700; padding: 0px; font-size: 15px; }}"
+            )
+            self.btn_shortlist.setToolTip("Shortlisted — click to remove from Shortlist")
+        else:
+            self.btn_shortlist.setText("☆")
+            self.btn_shortlist.setStyleSheet("QPushButton { padding: 0px; font-size: 15px; }")
+            self.btn_shortlist.setToolTip("Add player to Shortlist (or Ctrl+Click row)")
+
     def _on_close(self) -> None:
         fw = self.focusWidget()
         if fw is not None:
@@ -938,10 +992,19 @@ class PlayerDrawer(QFrame):
         else:
             self._pill_ca.hide()
 
-        if not priv.get("hide_pa") and d.get("pa") is not None and int(d["pa"]) >= 0:
-            pa_col = _hex(ability_color(d["pa"], pal))
+        pa_num: int | None = None
+        raw_pa = d.get("pa")
+        if raw_pa is not None and not isinstance(raw_pa, bool):
+            try:
+                pa_f = float(raw_pa)
+                if math.isfinite(pa_f):
+                    pa_num = int(round(pa_f))
+            except (TypeError, ValueError):
+                pa_num = None
+        if not priv.get("hide_pa") and pa_num is not None and pa_num >= 0:
+            pa_col = _hex(ability_color(pa_num, pal))
             pa_css = f"color: {pa_col}; border: 1px solid {pa_col}; font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-            self._pill_pa.setText(f"PA  {d['pa']}")
+            self._pill_pa.setText(f"PA  {pa_num}")
             if pa_css != self._last_pa_css:
                 self._last_pa_css = pa_css
                 self._pill_pa.setStyleSheet(pa_css)
@@ -1026,7 +1089,15 @@ class PlayerDrawer(QFrame):
                 "ST": ("ST",), "ST (C)": ("ST",),
             }
             nat_groups = {grp for np in nat_pos for grp in pos_to_grps.get(np, ())}
-            ranked = sorted(strict_scores.items(), key=lambda kv: float(kv[1]), reverse=True)
+            ranked_items: list[tuple[Any, float]] = []
+            for plbl, raw_sc in strict_scores.items():
+                try:
+                    fsc = float(raw_sc)
+                    if math.isfinite(fsc):
+                        ranked_items.append((plbl, fsc))
+                except (TypeError, ValueError):
+                    continue
+            ranked = sorted(ranked_items, key=lambda kv: kv[1], reverse=True)
             pos_rows: list[str] = []
             for i in range(0, len(ranked), 2):
                 cells_html = []
@@ -1164,10 +1235,16 @@ class PlayerDrawer(QFrame):
             ip_list = []
             oop_list = []
             for rid, sc in all_scores.items():
+                try:
+                    fsc = float(sc)
+                    if not math.isfinite(fsc):
+                        continue
+                except (TypeError, ValueError):
+                    continue
                 meta = self._roles_meta.get(rid, {})
                 phase = meta.get("phase", "ip")
                 rname = meta.get("name", rid)
-                entry = (rid, rname, float(sc))
+                entry = (rid, rname, fsc)
                 if phase == "oop":
                     oop_list.append(entry)
                 else:

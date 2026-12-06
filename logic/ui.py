@@ -8,6 +8,7 @@ import datetime as dt
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -56,6 +57,7 @@ from parallel_eval import CancelToken, ParallelEvaluator, PlayerSlab
 import rust_bridge
 from rust_bridge import HAS_RUST_CORE
 import save_importer as _save_importer
+from compact_store import CompactPlayerStore
 from bug_stats import (
     SessionStatsTracker,
     collect_diagnostics as _collect_bug_diagnostics,
@@ -406,6 +408,8 @@ def _apply_privacy_to_row(
             ("cons", "Consistency"),
             ("imp_m", "Important Matches"),
             ("pres", "Pressure"),
+            ("left_foot", "Left Foot"),
+            ("right_foot", "Right Foot"),
         ):
             if short_k in row and row[short_k] is not None and short_k not in hidden_keys:
                 row[short_k] = _mask_attr_value(uid, full_n, row[short_k], privacy, export_row)
@@ -447,8 +451,33 @@ PROFILES_DIR = LOGIC_DIR / "profiles"
 PROFILES_DIR.mkdir(parents=True, exist_ok=True)
 QUICK_FILTERS_DIR = LOGIC_DIR / "quick_filters"
 QUICK_FILTERS_DIR.mkdir(parents=True, exist_ok=True)
-EXPORTED_WEIGHINGS_DIR = LOGIC_DIR.parent / "exported_weighings"
-EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
+EXPORTS_DIR = LOGIC_DIR.parent / "exports"
+EXPORTED_WEIGHINGS_DIR = EXPORTS_DIR / "weighings"
+EXPORTED_SAVES_DIR = EXPORTS_DIR / "saves"
+EXPORTED_SHORTLISTS_DIR = EXPORTS_DIR / "shortlists"
+EXPORTED_PLAYERS_DIR = EXPORTS_DIR / "players"
+EXPORTED_CLUBS_DIR = EXPORTS_DIR / "clubs"
+EXPORTED_STATS_DIR = EXPORTS_DIR / "statistics"
+_LEGACY_EXPORTED_SAVES_DIR = LOGIC_DIR.parent / "exported_saves"
+
+
+def ensure_export_subdir(category: str) -> Path:
+    """Return and create a categorized export folder directly under FMPY27/exports/<category>/."""
+    cat_map = {
+        "saves": EXPORTED_SAVES_DIR,
+        "weighings": EXPORTED_WEIGHINGS_DIR,
+        "shortlists": EXPORTED_SHORTLISTS_DIR,
+        "players": EXPORTED_PLAYERS_DIR,
+        "clubs": EXPORTED_CLUBS_DIR,
+        "statistics": EXPORTED_STATS_DIR,
+    }
+    key = str(category or "").strip().lower()
+    target = cat_map.get(key)
+    if target is None:
+        safe = "".join(ch for ch in key if ch.isalnum() or ch in ("_", "-")) or "misc"
+        target = EXPORTS_DIR / safe
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 FLAGS_PATH = LOGIC_DIR / "data" / "flags.json"
 _FLAGS_LOCK = threading.Lock()
 _FLAGS_BYTES: dict[str, bytes] | None = None
@@ -528,41 +557,46 @@ _WIN_EMPTY_WS: Any = None
 _WIN_SET_WS: Any = None
 _WIN_GET_PROC: Any = None
 _WIN_NEG1: int = 0
-_WIN_HEAP_BUF: Any = None
+_WIN_HANDLE_ARRAY_T: Any = None
+_WIN_TRIM_LOCK = threading.Lock()
 
 
 def _init_win_trim() -> None:
     global _WIN_TRIM_INIT, _WIN_GET_HEAPS, _WIN_HEAP_COMPACT
-    global _WIN_EMPTY_WS, _WIN_SET_WS, _WIN_GET_PROC, _WIN_NEG1, _WIN_HEAP_BUF
+    global _WIN_EMPTY_WS, _WIN_SET_WS, _WIN_GET_PROC, _WIN_NEG1, _WIN_HANDLE_ARRAY_T
     if _WIN_TRIM_INIT:
         return
-    _WIN_TRIM_INIT = True
-    if os.name != "nt":
-        return
-    try:
-        import ctypes
-        from ctypes import wintypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.GetCurrentProcess.restype = wintypes.HANDLE
-        k32.GetProcessHeaps.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-        k32.GetProcessHeaps.restype = wintypes.DWORD
-        k32.HeapCompact.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        k32.HeapCompact.restype = ctypes.c_size_t
-        k32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
-        k32.SetProcessWorkingSetSize.restype = wintypes.BOOL
-        empty_ws = getattr(k32, "K32EmptyWorkingSet", None)
-        if empty_ws is not None:
-            empty_ws.argtypes = [wintypes.HANDLE]
-            empty_ws.restype = wintypes.BOOL
-        _WIN_GET_PROC = k32.GetCurrentProcess
-        _WIN_GET_HEAPS = k32.GetProcessHeaps
-        _WIN_HEAP_COMPACT = k32.HeapCompact
-        _WIN_EMPTY_WS = empty_ws
-        _WIN_SET_WS = k32.SetProcessWorkingSetSize
-        _WIN_NEG1 = ctypes.c_size_t(-1).value
-        _WIN_HEAP_BUF = (wintypes.HANDLE * 64)()
-    except Exception:
-        pass
+    with _WIN_TRIM_LOCK:
+        if _WIN_TRIM_INIT:
+            return
+        if os.name != "nt":
+            _WIN_TRIM_INIT = True
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.GetProcessHeaps.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+            k32.GetProcessHeaps.restype = wintypes.DWORD
+            k32.HeapCompact.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.HeapCompact.restype = ctypes.c_size_t
+            k32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+            k32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+            empty_ws = getattr(k32, "K32EmptyWorkingSet", None)
+            if empty_ws is not None:
+                empty_ws.argtypes = [wintypes.HANDLE]
+                empty_ws.restype = wintypes.BOOL
+            _WIN_GET_PROC = k32.GetCurrentProcess
+            _WIN_GET_HEAPS = k32.GetProcessHeaps
+            _WIN_HEAP_COMPACT = k32.HeapCompact
+            _WIN_EMPTY_WS = empty_ws
+            _WIN_SET_WS = k32.SetProcessWorkingSetSize
+            _WIN_NEG1 = ctypes.c_size_t(-1).value
+            _WIN_HANDLE_ARRAY_T = wintypes.HANDLE * 64
+        except Exception:
+            pass
+        _WIN_TRIM_INIT = True
 
 
 def _trim_working_set() -> None:
@@ -575,10 +609,11 @@ def _trim_working_set() -> None:
     if _WIN_GET_PROC is None:
         return
     try:
-        if _WIN_GET_HEAPS is not None and _WIN_HEAP_COMPACT is not None and _WIN_HEAP_BUF is not None:
-            n = int(_WIN_GET_HEAPS(len(_WIN_HEAP_BUF), _WIN_HEAP_BUF))
-            for i in range(min(n, len(_WIN_HEAP_BUF))):
-                h = _WIN_HEAP_BUF[i]
+        if _WIN_GET_HEAPS is not None and _WIN_HEAP_COMPACT is not None and _WIN_HANDLE_ARRAY_T is not None:
+            heap_buf = _WIN_HANDLE_ARRAY_T()
+            n = int(_WIN_GET_HEAPS(len(heap_buf), heap_buf))
+            for i in range(min(n, len(heap_buf))):
+                h = heap_buf[i]
                 if h:
                     _WIN_HEAP_COMPACT(h, 0)
         proc = _WIN_GET_PROC()
@@ -817,6 +852,7 @@ class _ExportDirWatcher:
     def __init__(self, dirs: list[Path], on_change: Any) -> None:
         self._dirs = [d for d in dirs if d.is_dir()]
         self._on_change = on_change
+        self._stop_lock = threading.Lock()
         self._stop_handle: Any = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -879,8 +915,9 @@ class _ExportDirWatcher:
                 k32.CloseHandle(stop_h)
                 return
 
-            self._k32 = k32
-            self._stop_handle = stop_h
+            with self._stop_lock:
+                self._k32 = k32
+                self._stop_handle = stop_h
             handles = [stop_h, *watch_handles]
             arr_t = wintypes.HANDLE * len(handles)
             h_arr = arr_t(*handles)
@@ -903,10 +940,14 @@ class _ExportDirWatcher:
                             k32.FindCloseChangeNotification(wh)
                         except Exception:
                             pass
-                    try:
-                        k32.CloseHandle(stop_h)
-                    except Exception:
-                        pass
+                    with self._stop_lock:
+                        sh = self._stop_handle
+                        self._stop_handle = None
+                    if sh is not None:
+                        try:
+                            k32.CloseHandle(sh)
+                        except Exception:
+                            pass
 
             self._thread = threading.Thread(target=_loop, daemon=True, name="fm27-exp-watch")
             self._thread.start()
@@ -915,12 +956,14 @@ class _ExportDirWatcher:
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._k32 is not None and self._stop_handle is not None:
-            try:
-                self._k32.SetEvent(self._stop_handle)
-            except Exception:
-                pass
-            self._stop_handle = None
+        with self._stop_lock:
+            k32 = self._k32
+            sh = self._stop_handle
+            if k32 is not None and sh is not None:
+                try:
+                    k32.SetEvent(sh)
+                except Exception:
+                    pass
 
 
 def _DaemonThreadingServer(addr: tuple[str, int], handler_cls: Any) -> Any:
@@ -994,7 +1037,7 @@ def _weighing_preset_path(name: str) -> Path:
     EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
     path = (EXPORTED_WEIGHINGS_DIR / f"{safe}.json").resolve()
     if path.parent != EXPORTED_WEIGHINGS_DIR.resolve():
-        raise ValueError("Weighing preset path must stay inside exported_weighings")
+        raise ValueError("Weighing preset path must stay inside exports/weighings")
     return path
 
 
@@ -1045,10 +1088,11 @@ def _ordered_role_entries(engine: DwrsEngine) -> list[dict[str, Any]]:
 
 
 def _parse_bound(val: Any) -> float | None:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return None
     try:
-        return float(val)
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
     except (TypeError, ValueError):
         return None
 
@@ -1292,6 +1336,7 @@ def _result_row(
         "age": r["age"],
         "birth_date": r["birth_date"] or "",
         "club": r["club"],
+        "club_uid": r["club_uid"],
         "nation": r["nation_flags"] or "",
         "nation_code": r["nation_code"] or "",
         "nation_keys": [k for k in (r["nation_keys"] or "").split(",") if k],
@@ -1420,8 +1465,14 @@ class AnalyzerState:
             else None
         )
         self._role_score_cache: OrderedDict[tuple[str, int], array] = OrderedDict()
+        self._store: CompactPlayerStore | None = None
         self._slab: PlayerSlab | None = None
         self._db_verified_sig: tuple[int, int, int] | None = None
+        self._shortlist_path: Path = LOGIC_DIR / "shortlist.json"
+        self._shortlist_by_save: dict[str, list[int]] = self._load_shortlist_disk()
+        self._adv_stats_cache: dict[str, Any] | None = None
+        self._adv_stats_key: str = ""
+        self._adv_stats_lock = threading.RLock()
         self._query_cancel_lock = threading.Lock()
         self._active_query_token: CancelToken | None = None
         self._meta_lock = threading.RLock()
@@ -1434,7 +1485,7 @@ class AnalyzerState:
         self._parser_compat: dict[str, Any] = {}
         self._run_startup_parser_compat_check(persist=True, allow_subproc=False, check_layouts=False)
         if save_override:
-            self.load_save(core_analyze.resolve_save_path(save_override, self.config), include_stats=_view_needs_stats(self.active_view))
+            self.load_save(core_analyze.resolve_save_path(save_override, self.config), include_stats=True)
 
     def _invalidate_db_sig(self) -> None:
         self._db_verified_sig = None
@@ -1479,21 +1530,53 @@ class AnalyzerState:
         """Drop transient slab buffers and return freed pages to the OS after parallel workers go idle."""
         self.trim_memory(drop_role_cache=False)
 
-    def trim_memory(self, *, drop_role_cache: bool = False, release_workers: bool = False) -> None:
-        """Release transient query slab / caches / idle workers and return freed OS pages cleanly."""
+    def trim_memory(
+        self,
+        *,
+        drop_role_cache: bool = False,
+        release_workers: bool = False,
+        drop_stats_cache: bool = False,
+        drop_clubs_cache: bool = False,
+    ) -> None:
+        """Release transient query slab / ephemeral Rust stats & clubs caches / idle workers & compact OS heap."""
         if release_workers and self._parallel is not None:
             try:
                 self._parallel.release_if_idle()
             except Exception:
                 pass
+        trimmed = False
         if self._lock.acquire(blocking=False):
             try:
+                trimmed = True
                 self._slab = None
                 if drop_role_cache:
                     self._role_score_cache.clear()
+                    self._strict_engines.clear()
+                    self._empirical_role_engine = None
+                    if self._store is not None:
+                        self._store.release_caches()
+                    try:
+                        import compact_store as _cs_mod
+                        _cs_mod.clear_module_caches()
+                    except Exception:
+                        pass
+                    try:
+                        _save_importer.clear_importer_caches()
+                    except Exception:
+                        pass
+                    try:
+                        rust_bridge.clear_bridge_caches()
+                    except Exception:
+                        pass
+                else:
+                    if drop_stats_cache and self._store is not None:
+                        self._store.release_stats_cache()
+                    if drop_clubs_cache and self._store is not None:
+                        self._store.release_clubs_cache()
             finally:
                 self._lock.release()
-        _trim_working_set()
+        if trimmed:
+            _trim_working_set()
 
     def prewarm_parallel_pool(self) -> None:
         if self._parallel is not None:
@@ -1518,7 +1601,8 @@ class AnalyzerState:
             inst_id = str(self.config.get("stats_client_id") or "").strip()
             if not inst_id:
                 inst_id = uuid.uuid4().hex
-                self.config["stats_client_id"] = inst_id
+                with self._meta_lock:
+                    self.config["stats_client_id"] = inst_id
                 try:
                     disk = core_analyze.load_config(CONFIG_PATH)
                     if not disk.get("stats_client_id"):
@@ -1642,44 +1726,50 @@ class AnalyzerState:
         is_compat = bool(compat.get("compatible", False))
         detail = str(compat.get("detail") or compat.get("reason") or "")
         with self._lock:
-            self._parser_compat = dict(compat)
-            cur_mode = str(self.config.get("save_parser_mode") or "rust").strip().lower()
-            if cur_mode not in ("rust", "python"):
-                cur_mode = "rust"
-            auto_sw = bool(self.config.get("save_parser_auto_switched", False))
-            old_reason = str(self.config.get("save_parser_auto_reason") or "")
-            changed = False
+            with self._meta_lock:
+                self._parser_compat = dict(compat)
+                cur_mode = str(self.config.get("save_parser_mode") or "rust").strip().lower()
+                if cur_mode not in ("rust", "python"):
+                    cur_mode = "rust"
+                auto_sw = bool(self.config.get("save_parser_auto_switched", False))
+                old_reason = str(self.config.get("save_parser_auto_reason") or "")
+                changed = False
 
-            if cur_mode == "rust" and not is_compat:
-                self.config["save_parser_mode"] = "python"
-                self.config["save_parser_auto_switched"] = True
-                self.config["save_parser_auto_reason"] = detail
-                changed = True
-            elif cur_mode == "python" and auto_sw and is_compat and check_layouts:
-                self.config["save_parser_mode"] = "rust"
-                self.config["save_parser_auto_switched"] = False
-                self.config["save_parser_auto_reason"] = ""
-                changed = True
-            elif cur_mode == "python" and auto_sw and not is_compat and detail != old_reason:
-                self.config["save_parser_auto_reason"] = detail
-                changed = True
+                if cur_mode == "rust" and not is_compat:
+                    self.config["save_parser_mode"] = "python"
+                    self.config["save_parser_auto_switched"] = True
+                    self.config["save_parser_auto_reason"] = detail
+                    changed = True
+                elif cur_mode == "python" and auto_sw and is_compat and check_layouts:
+                    self.config["save_parser_mode"] = "rust"
+                    self.config["save_parser_auto_switched"] = False
+                    self.config["save_parser_auto_reason"] = ""
+                    changed = True
+                elif cur_mode == "python" and auto_sw and not is_compat and detail != old_reason:
+                    self.config["save_parser_auto_reason"] = detail
+                    changed = True
+                new_mode = self.config.get("save_parser_mode", "rust")
+                new_auto = bool(self.config.get("save_parser_auto_switched", False))
+                new_reason = str(self.config.get("save_parser_auto_reason") or "")
 
             if changed and persist:
                 try:
                     disk = core_analyze.load_config(CONFIG_PATH)
-                    disk["save_parser_mode"] = self.config["save_parser_mode"]
-                    disk["save_parser_auto_switched"] = bool(self.config.get("save_parser_auto_switched", False))
-                    disk["save_parser_auto_reason"] = str(self.config.get("save_parser_auto_reason") or "")
+                    disk["save_parser_mode"] = new_mode
+                    disk["save_parser_auto_switched"] = new_auto
+                    disk["save_parser_auto_reason"] = new_reason
                     _write_json(CONFIG_PATH, disk)
                 except Exception:
                     pass
         return self.save_parser_status()
 
     def effective_save_parser_mode(self) -> str:
-        mode = str(self.config.get("save_parser_mode") or "rust").strip().lower()
+        with self._meta_lock:
+            mode = str(self.config.get("save_parser_mode") or "rust").strip().lower()
+            is_compat = bool(self._parser_compat.get("compatible", True))
         if mode not in ("rust", "python"):
             mode = "rust"
-        if mode == "rust" and not bool(self._parser_compat.get("compatible", True)):
+        if mode == "rust" and not is_compat:
             return "python"
         return mode
 
@@ -1819,21 +1909,34 @@ class AnalyzerState:
             pass
         self._cancel_inflight_query()
         self.stop_watches()
-        self._invalidate_db_sig()
-        self._slab = None
-        self._clear_role_cache()
-        self._facepack.clear()
-        if self._parallel is not None:
-            self._parallel.close()
-            self._parallel = None
+        with self._lock:
+            self._invalidate_db_sig()
+            old_store = self._store
+            self._store = None
+            if old_store is not None:
+                old_store.close()
+            self._slab = None
+            self._clear_role_cache()
+            with self._adv_stats_lock:
+                self._adv_stats_cache = None
+                self._adv_stats_key = ""
+            self._facepack.clear()
+            if self._parallel is not None:
+                self._parallel.close()
+                self._parallel = None
 
     @staticmethod
     def _merge_settings_dict(config: dict, src: dict) -> None:
         cur_code = str(src.get("currency", "")).strip().upper()
         if cur_code in core_analyze.CURRENCIES:
             config["currency"] = cur_code
-        if "eur_per_gbp" in src and float(src["eur_per_gbp"]) > 0:
-            config["eur_per_gbp"] = float(src["eur_per_gbp"])
+        if "eur_per_gbp" in src and not isinstance(src["eur_per_gbp"], bool):
+            try:
+                rate_v = float(src["eur_per_gbp"])
+                if math.isfinite(rate_v) and rate_v > 0:
+                    config["eur_per_gbp"] = rate_v
+            except (TypeError, ValueError):
+                pass
         if "save_parser_mode" in src:
             pm = str(src["save_parser_mode"] or "rust").strip().lower()
             if pm in ("rust", "python"):
@@ -1897,22 +2000,23 @@ class AnalyzerState:
         self._cancel_inflight_query()
         with self._lock:
             self._invalidate_db_sig()
+            old_store = self._store
+            self._store = None
+            if old_store is not None:
+                old_store.close()
             self._slab = None
             self._player_count = 0
             self.save_info = None
-            self.save_path = None
+            with self._meta_lock:
+                self.save_path = None
             self._loaded_source_key = None
             self.managed_club_uid = None
             self.managed_club_name = ""
             self.managed_club_nation_id = None
             self._clear_role_cache()
-            for suffix in ("", "-wal", "-shm"):
-                fp = Path(str(SAVE_DB_PATH) + suffix)
-                if fp.exists():
-                    try:
-                        fp.unlink()
-                    except OSError:
-                        pass
+            with self._adv_stats_lock:
+                self._adv_stats_cache = None
+                self._adv_stats_key = ""
             if self._parallel is not None:
                 self._parallel.release_idle_workers()
             _trim_working_set()
@@ -1943,24 +2047,61 @@ class AnalyzerState:
         if _cancel_inflight:
             self._cancel_inflight_query()
         with self._lock:
-            p = path.expanduser()
+            p = Path(path).expanduser()
             if not p.is_file():
                 raise FileNotFoundError(f"Save file not found: {p}")
+
+            # Opening a user-exported SQLite .db file via isolated pipe into compact compressed RAM store (0 pymalloc bloat, 0 lock!)
+            if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+                db_source_key = _source_key(p)
+                if self._store is not None and self._loaded_source_key == db_source_key and self.save_path == p:
+                    return
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                env = dict(os.environ)
+                env.pop("PYTHONDONTWRITEBYTECODE", None)
+                py_cli = self._cli_python_executable()
+                res = subprocess.run(
+                    [str(py_cli), str(LOGIC_DIR / "save_importer.py"), "--db-pipe", str(p)],
+                    capture_output=True,
+                    env=env,
+                    creationflags=flags,
+                )
+                if res.returncode == 0 and res.stdout:
+                    try:
+                        store = CompactPlayerStore.from_wire_bytes(res.stdout)
+                    except Exception:
+                        store = CompactPlayerStore.from_sqlite(p)
+                else:
+                    store = CompactPlayerStore.from_sqlite(p)
+                store.meta["save_path"] = str(p)
+                store.meta["stats_ready"] = "1"
+                store.meta["full_stats_ready"] = "1"
+                store.set_min_pos_rating(int(self.config["dwrs"].get("min_position_rating", 15)))
+                old_store = self._store
+                self._store = store
+                if old_store is not None:
+                    old_store.close()
+                self._apply_cached_save_meta(p, db_source_key, store.meta)
+                _trim_working_set()
+                return
+
             source_key = _source_key(p)
-            cached = {}
-            if SAVE_DB_PATH.is_file():
-                try:
-                    with closing(sqlite3.connect(SAVE_DB_PATH)) as conn:
-                        cached = dict(conn.execute("SELECT key, value FROM meta"))
-                except sqlite3.DatabaseError:
-                    pass  # An incomplete or obsolete cache can be rebuilt from the save.
-            if cached.get("source_key") == source_key and _source_key(p) == source_key:
-                self._apply_cached_save_meta(p, source_key, cached)
+            if (
+                self._store is not None
+                and self._loaded_source_key == source_key
+                and self.save_path == p
+                and (
+                    not include_stats
+                    or (
+                        self._store.meta.get("stats_ready") == "1"
+                        and self._store.meta.get("full_stats_ready", "1") == "1"
+                    )
+                )
+            ):
                 return
 
             use_isolated_worker = (
-                SAVE_DB_PATH == (LOGIC_DIR / "save.db")
-                and isinstance(fmsave, _LazyFmsaveProxy)
+                isinstance(fmsave, _LazyFmsaveProxy)
                 and fmsave.open is _LazyFmsaveProxy.open
                 and "fmsave" not in sys.modules
             )
@@ -1978,67 +2119,152 @@ class AnalyzerState:
                         str(LOGIC_DIR / "save_importer.py"),
                         str(p),
                         "1" if include_stats else "0",
-                        str(SAVE_DB_PATH),
+                        "--mem-pipe",
                         effective_mode,
                     ],
-                    input=json.dumps(self.config),
+                    input=json.dumps(self.config).encode("utf-8"),
                     capture_output=True,
-                    text=True,
                     env=env,
                     creationflags=flags,
                 )
                 if res.returncode != 0:
-                    err_txt = (res.stderr or res.stdout or "Failed to import FM save").strip()
-                    tail = err_txt.splitlines()[-1] if err_txt else "Failed to import FM save"
-                    if "Save changed during import" in err_txt or "OSError:" in err_txt:
+                    err_raw = (res.stderr or res.stdout or b"Failed to import FM save").decode("utf-8", errors="replace").strip()
+                    tail = err_raw.splitlines()[-1] if err_raw else "Failed to import FM save"
+                    if "Save changed during import" in err_raw or "OSError:" in err_raw:
                         raise OSError(tail)
                     raise RuntimeError(tail)
-                with closing(sqlite3.connect(SAVE_DB_PATH)) as conn:
-                    built_meta = dict(conn.execute("SELECT key, value FROM meta"))
-                self._apply_cached_save_meta(p, built_meta.get("source_key", source_key), built_meta)
+                store = CompactPlayerStore.from_wire_bytes(res.stdout)
+                store.set_min_pos_rating(int(self.config["dwrs"].get("min_position_rating", 15)))
+                old_store = self._store
+                self._store = store
+                if old_store is not None:
+                    old_store.close()
+                self._apply_cached_save_meta(p, store.meta.get("source_key", source_key), store.meta)
                 _trim_working_set()
                 return
 
-            info, count, managed_uid, club_name, nation_id = _import_save_to_db_inproc(
-                p, source_key, include_stats, self.config, parser_mode=effective_mode
+            store, info, count, managed_uid, club_name, nation_id, _used = _save_importer.import_save_to_compact_store(
+                p,
+                source_key,
+                include_stats,
+                self.config,
+                reader=fmsave,
+                parser_mode=effective_mode,
             )
+            store.set_min_pos_rating(int(self.config["dwrs"].get("min_position_rating", 15)))
             self._invalidate_db_sig()
+            old_store = self._store
+            self._store = store
+            if old_store is not None:
+                old_store.close()
             self._slab = None
             self.save_info = info
-            self.save_path = p
+            with self._meta_lock:
+                self.save_path = p
             self._loaded_source_key = source_key
             self._player_count = count
             self.managed_club_uid = managed_uid
             self.managed_club_name = club_name
             self.managed_club_nation_id = nation_id
             self._clear_role_cache()
-            self._record_db_sig()
+            with self._adv_stats_lock:
+                self._adv_stats_cache = None
+                self._adv_stats_key = ""
             _trim_working_set()
+
+    def export_database(self, dest_path: Path) -> dict[str, Any]:
+        """Export the active in-memory compressed database to any user-chosen .db file (isolated child, 0 GUI RAM spike)."""
+        with self._lock:
+            store = self._store
+            if store is None or self.save_path is None:
+                raise ValueError("No save is currently loaded to export.")
+            dest = Path(dest_path).expanduser()
+            if dest.suffix.lower() not in (".db", ".sqlite", ".sqlite3"):
+                dest = dest.with_suffix(".db")
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            env = dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            py_cli = self._cli_python_executable()
+            cfg_b = json.dumps(self.config, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            wire = store.to_wire_bytes()
+            pipe_in = struct.pack("<I", len(cfg_b)) + cfg_b + wire
+            del wire, cfg_b
+            res = subprocess.run(
+                [str(py_cli), str(LOGIC_DIR / "save_importer.py"), "--export-pipe", str(dest)],
+                input=pipe_in,
+                capture_output=True,
+                env=env,
+                creationflags=flags,
+            )
+            del pipe_in
+            if res.returncode == 0 and res.stdout:
+                try:
+                    lines = res.stdout.decode("utf-8", errors="replace").strip().splitlines()
+                    if lines:
+                        out = json.loads(lines[-1])
+                        _trim_working_set()
+                        return out
+                except Exception:
+                    pass
+            # Safe in-proc fallback if child subprocess failed
+            saved = store.export_sqlite(dest, config=self.config)
+            size_bytes = saved.stat().st_size if saved.is_file() else 0
+            _trim_working_set()
+            return {
+                "ok": True,
+                "path": str(saved),
+                "name": saved.name,
+                "player_count": store.count,
+                "size_bytes": size_bytes,
+            }
 
     def _apply_cached_save_meta(self, p: Path, source_key: str, cached: dict[str, str]) -> None:
         self._invalidate_db_sig()
         self._slab = None
         self._clear_role_cache()
-        game_date = cached["game_date"]
+        with self._adv_stats_lock:
+            self._adv_stats_cache = None
+            self._adv_stats_key = ""
+        game_date = cached.get("game_date", "")
+        parsed_gdate = None
+        if game_date not in ("", "None"):
+            try:
+                parsed_gdate = dt.date.fromisoformat(str(game_date)[:10])
+            except ValueError:
+                parsed_gdate = None
         self.save_info = SimpleNamespace(
-            game=cached["game"], build=cached["build"],
-            game_date=dt.date.fromisoformat(game_date) if game_date not in ("", "None") else None,
+            game=cached.get("game", "FM27"),
+            build=cached.get("build", ""),
+            game_date=parsed_gdate,
         )
-        self.save_path = p
+        with self._meta_lock:
+            self.save_path = p
         self._loaded_source_key = source_key
-        self._player_count = int(cached["player_count"])
-        self.managed_club_uid = int(cached["managed_club_uid"]) if cached["managed_club_uid"] else None
-        self.managed_club_name = cached["managed_club_name"]
-        self.managed_club_nation_id = int(cached["managed_club_nation_id"]) if cached["managed_club_nation_id"] else None
-        self._record_db_sig()
+        try:
+            self._player_count = int(cached.get("player_count") or (self._store.count if self._store is not None else 0))
+        except (TypeError, ValueError):
+            self._player_count = self._store.count if self._store is not None else 0
+        muid = cached.get("managed_club_uid", "")
+        try:
+            self.managed_club_uid = int(muid) if muid not in ("", "None") else None
+        except (TypeError, ValueError):
+            self.managed_club_uid = None
+        self.managed_club_name = cached.get("managed_club_name", "")
+        mnat = cached.get("managed_club_nation_id", "")
+        try:
+            self.managed_club_nation_id = int(mnat) if mnat not in ("", "None") else None
+        except (TypeError, ValueError):
+            self.managed_club_nation_id = None
 
     def _export_dirs(self) -> list[Path]:
-        return [resolve_exports_dir(self.config)]
+        with self._meta_lock:
+            cfg_snap = dict(self.config)
+        return [resolve_exports_dir(cfg_snap)]
 
-    def _scan_exports_uncached(self) -> list[dict[str, Any]]:
+    def _scan_exports_uncached(self, dirs: list[Path] | None = None) -> list[dict[str, Any]]:
         seen_paths: set[str] = set()
         all_files: list[Path] = []
-        for edir in self._export_dirs():
+        for edir in (dirs if dirs is not None else self._export_dirs()):
             if edir.is_dir():
                 try:
                     entries = list(edir.iterdir())
@@ -2067,8 +2293,9 @@ class AnalyzerState:
 
     def _refresh_exports_cache(self) -> tuple[list[dict[str, Any]], int]:
         changed = False
+        dirs = self._export_dirs()
         with self._exp_cond:
-            items = self._scan_exports_uncached()
+            items = self._scan_exports_uncached(dirs)
             sig = tuple((e["path"], e["mtime"], e["size"]) for e in items)
             if sig != self._exp_sig:
                 self._exp_cache = items
@@ -2132,17 +2359,30 @@ class AnalyzerState:
         games_dir = resolve_games_dir(cfg_snap)
 
         saves = []
+        entries: list[tuple[float, int, Path]] = []
+        seen: set[str] = set()
+        search_specs: list[tuple[Path, tuple[str, ...]]] = []
+        if EXPORTED_SAVES_DIR.is_dir():
+            search_specs.append((EXPORTED_SAVES_DIR, ("*.db",)))
+        if _LEGACY_EXPORTED_SAVES_DIR.is_dir():
+            search_specs.append((_LEGACY_EXPORTED_SAVES_DIR, ("*.db",)))
         if games_dir.is_dir():
-            entries: list[tuple[float, int, Path]] = []
-            for f in games_dir.glob("*.fm"):
-                try:
-                    st = f.stat()
-                    entries.append((st.st_mtime, st.st_size, f))
-                except OSError:
-                    continue
-            entries.sort(key=lambda item: item[0], reverse=True)
-            for mtime, size, f in entries:
-                saves.append({"name": f.name, "path": str(f), "mtime": int(mtime), "size": int(size)})
+            search_specs.append((games_dir, ("*.fm", "*.db")))
+        for folder, pats in search_specs:
+            for pat in pats:
+                for f in folder.glob(pat):
+                    try:
+                        key = os.path.normcase(str(f.resolve()))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        st = f.stat()
+                        entries.append((st.st_mtime, st.st_size, f))
+                    except OSError:
+                        continue
+        entries.sort(key=lambda item: item[0], reverse=True)
+        for mtime, size, f in entries:
+            saves.append({"name": f.name, "path": str(f), "mtime": int(mtime), "size": int(size)})
         return saves
 
     def setup_payload(self) -> dict[str, Any]:
@@ -2155,31 +2395,32 @@ class AnalyzerState:
             old_exports = resolve_exports_dir(self.config)
             old_facepack = str(self.config.get("facepack_dir") or "").strip()
             disk = core_analyze.load_config(CONFIG_PATH)
-            for key in ("games_dir", "exports_dir", "fm_game_dir", "bepinex_hotkey", "facepack_dir"):
-                if key in payload:
-                    val = str(payload[key] or "").strip()
-                    if key == "exports_dir" and not val:
-                        val = DEFAULT_EXPORTS_REL
-                    if key == "bepinex_hotkey" and not val:
-                        val = "F8"
-                    self.config[key] = val
-                    disk[key] = val
-            if isinstance(payload.get("ui"), dict):
-                self._merge_settings_dict(self.config, {"ui": payload["ui"]})
-                disk["ui"] = self.config["ui"]
-            if "save_parser_mode" in payload:
-                pm = str(payload["save_parser_mode"] or "rust").strip().lower()
-                if pm in ("rust", "python"):
-                    self.config["save_parser_mode"] = pm
-                    self.config["save_parser_auto_switched"] = False
-                    self.config["save_parser_auto_reason"] = ""
-                    disk["save_parser_mode"] = pm
-                    disk["save_parser_auto_switched"] = False
-                    disk["save_parser_auto_reason"] = ""
-            if "initialized" in payload:
-                init_val = bool(payload["initialized"])
-                self.config["initialized"] = init_val
-                disk["initialized"] = init_val
+            with self._meta_lock:
+                for key in ("games_dir", "exports_dir", "fm_game_dir", "bepinex_hotkey", "facepack_dir"):
+                    if key in payload:
+                        val = str(payload[key] or "").strip()
+                        if key == "exports_dir" and not val:
+                            val = DEFAULT_EXPORTS_REL
+                        if key == "bepinex_hotkey" and not val:
+                            val = "F8"
+                        self.config[key] = val
+                        disk[key] = val
+                if isinstance(payload.get("ui"), dict):
+                    self._merge_settings_dict(self.config, {"ui": payload["ui"]})
+                    disk["ui"] = self.config["ui"]
+                if "save_parser_mode" in payload:
+                    pm = str(payload["save_parser_mode"] or "rust").strip().lower()
+                    if pm in ("rust", "python"):
+                        self.config["save_parser_mode"] = pm
+                        self.config["save_parser_auto_switched"] = False
+                        self.config["save_parser_auto_reason"] = ""
+                        disk["save_parser_mode"] = pm
+                        disk["save_parser_auto_switched"] = False
+                        disk["save_parser_auto_reason"] = ""
+                if "initialized" in payload:
+                    init_val = bool(payload["initialized"])
+                    self.config["initialized"] = init_val
+                    disk["initialized"] = init_val
             _write_json(CONFIG_PATH, disk)
             if str(self.config.get("facepack_dir") or "").strip() != old_facepack:
                 self._facepack.clear()
@@ -2212,9 +2453,10 @@ class AnalyzerState:
             cfg_path = write_bepinex_cfg(fm_dir, exp_dir, hotkey=hotkey)
 
             disk = core_analyze.load_config(CONFIG_PATH)
-            self.config["fm_game_dir"] = raw_game
-            self.config["exports_dir"] = raw_exports
-            self.config["bepinex_hotkey"] = hotkey
+            with self._meta_lock:
+                self.config["fm_game_dir"] = raw_game
+                self.config["exports_dir"] = raw_exports
+                self.config["bepinex_hotkey"] = hotkey
             disk["fm_game_dir"] = raw_game
             disk["exports_dir"] = raw_exports
             disk["bepinex_hotkey"] = hotkey
@@ -2277,9 +2519,18 @@ class AnalyzerState:
                     global_disk["save_parser_auto_switched"] = bool(updated.get("save_parser_auto_switched", False))
                     global_disk["save_parser_auto_reason"] = str(updated.get("save_parser_auto_reason") or "")
                     _write_json(CONFIG_PATH, global_disk)
-            if updated["dwrs"] != self.config["dwrs"]:
+            if updated["dwrs"] != self.config["dwrs"] or updated["development"] != self.config["development"]:
                 self._clear_role_cache()
-            self.config, self.engine = updated, engine
+                if self._store is not None:
+                    self._store.release_stats_cache()
+                    self._store.release_clubs_cache()
+                with self._adv_stats_lock:
+                    self._adv_stats_cache = None
+                    self._adv_stats_key = ""
+            with self._meta_lock:
+                self.config, self.engine = updated, engine
+            if self._store is not None:
+                self._store.set_min_pos_rating(int(updated["dwrs"].get("min_position_rating", 15)))
             return self.status_payload()
 
     def get_drawer_wage_period(self) -> str:
@@ -2291,7 +2542,8 @@ class AnalyzerState:
         if clean not in ("weekly", "monthly", "yearly"):
             clean = "yearly"
         with self._lock:
-            self.config["drawer_wage_period"] = clean
+            with self._meta_lock:
+                self.config["drawer_wage_period"] = clean
             disk = core_analyze.load_config(CONFIG_PATH)
             disk["drawer_wage_period"] = clean
             _write_json(CONFIG_PATH, disk)
@@ -2316,7 +2568,8 @@ class AnalyzerState:
         disk = core_analyze.load_config(CONFIG_PATH)
         disk["default_profile"] = name
         _write_json(CONFIG_PATH, disk)
-        self.config["default_profile"] = name
+        with self._meta_lock:
+            self.config["default_profile"] = name
 
     def list_profiles(self) -> list[dict[str, Any]]:
         PROFILES_DIR.mkdir(parents=True, exist_ok=True)
@@ -2330,10 +2583,14 @@ class AnalyzerState:
                 rs = data.get("dwrs", {}).get("role_share", "") if isinstance(data, dict) else ""
             except Exception:
                 cols, cur, rs = 0, "EUR", ""
+            try:
+                mtime = int(f.stat().st_mtime)
+            except OSError:
+                continue
             out.append(
                 {
                     "name": f.stem,
-                    "mtime": int(f.stat().st_mtime),
+                    "mtime": mtime,
                     "cols": cols,
                     "currency": cur,
                     "role_share": rs,
@@ -2383,9 +2640,18 @@ class AnalyzerState:
         cleaned = _strip_session_choices(data)
         self._merge_settings_dict(updated, cleaned)
         engine = self.engine if self.config["dwrs"] == updated["dwrs"] else self._build_engine(updated["dwrs"])
-        if updated["dwrs"] != self.config["dwrs"]:
+        if updated["dwrs"] != self.config["dwrs"] or updated["development"] != self.config["development"]:
             self._clear_role_cache()
-        self.config, self.engine = updated, engine
+            if self._store is not None:
+                self._store.release_stats_cache()
+                self._store.release_clubs_cache()
+            with self._adv_stats_lock:
+                self._adv_stats_cache = None
+                self._adv_stats_key = ""
+        with self._meta_lock:
+            self.config, self.engine = updated, engine
+        if self._store is not None:
+            self._store.set_min_pos_rating(int(updated["dwrs"].get("min_position_rating", 15)))
         self.active_view = _view_fields(cleaned)
         self.active_profile = name
 
@@ -2479,8 +2745,10 @@ class AnalyzerState:
         with self._lock:
             cleaned = [str(p).strip() for p in (path_strs or []) if str(p or "").strip()]
             paths = [str(Path(p).expanduser()) for p in cleaned]
-            self.active_export = self._load_export_paths(paths)
-            self.active_export_paths = paths
+            loaded_exp = self._load_export_paths(paths)
+            with self._meta_lock:
+                self.active_export = loaded_exp
+                self.active_export_paths = paths
             return self.status_payload()
 
     @staticmethod
@@ -2505,8 +2773,9 @@ class AnalyzerState:
                 replacement = self._load_export_paths(remaining)
             target.unlink()
             if active_changed:
-                self.active_export = replacement
-                self.active_export_paths = remaining
+                with self._meta_lock:
+                    self.active_export = replacement
+                    self.active_export_paths = remaining
             return {"active_changed": active_changed, **self.exports_payload()}
 
     def set_export_upload(self, filename: str, text: str) -> dict[str, Any]:
@@ -2515,13 +2784,16 @@ class AnalyzerState:
     def set_export_uploads(self, items: list[tuple[str, str]]) -> dict[str, Any]:
         with self._lock:
             if not items:
-                self.active_export = None
-                self.active_export_paths = []
+                with self._meta_lock:
+                    self.active_export = None
+                    self.active_export_paths = []
             else:
                 loaded = [parse_export_text(text, Path(fn).suffix or ".csv", fn) for fn, text in items]
                 label = f"Merged {len(loaded)} uploaded files" if len(loaded) > 1 else None
-                self.active_export = merge_exports(loaded, label=label)
-                self.active_export_paths = []
+                merged = merge_exports(loaded, label=label)
+                with self._meta_lock:
+                    self.active_export = merged
+                    self.active_export_paths = []
             return self.status_payload()
 
     def _read_default_profile_data(self) -> dict[str, Any] | None:
@@ -2541,7 +2813,14 @@ class AnalyzerState:
     def list_weighing_presets(self) -> list[dict[str, Any]]:
         EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
         out: list[dict[str, Any]] = []
-        for f in sorted(EXPORTED_WEIGHINGS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        files_with_mt: list[tuple[float, Path]] = []
+        for f in EXPORTED_WEIGHINGS_DIR.glob("*.json"):
+            try:
+                files_with_mt.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+        files_with_mt.sort(key=lambda t: t[0], reverse=True)
+        for _mt, f in files_with_mt:
             try:
                 st = f.stat()
                 raw = json.loads(f.read_text(encoding="utf-8"))
@@ -2606,7 +2885,7 @@ class AnalyzerState:
             if isinstance(src.get("development"), dict):
                 dev_out.update(src["development"])
             bundle = {
-                "format": "fmpythonscout_weighings_v1",
+                "format": "fmpy27_weighings_v1",
                 "name": safe,
                 "exported_at": dt.datetime.now().isoformat(timespec="seconds"),
                 "dwrs": dwrs_out,
@@ -2649,7 +2928,7 @@ class AnalyzerState:
                 safe = _safe_profile_name(raw_name)
                 target = _weighing_preset_path(safe)
                 if not target.is_file():
-                    raise FileNotFoundError(f"Weighing preset '{safe}' not found in exported_weighings")
+                    raise FileNotFoundError(f"Weighing preset '{safe}' not found in exports/weighings")
                 data = json.loads(target.read_text(encoding="utf-8"))
                 if not isinstance(data, dict) or ("dwrs" not in data and "development" not in data):
                     raise ValueError("Invalid weighing preset JSON file (missing dwrs/development sections)")
@@ -2720,7 +2999,7 @@ class AnalyzerState:
             if not isinstance(data, dict):
                 raise ValueError("Invalid quick filter payload")
             bundle = {
-                "format": "fmpythonscout_quick_filter_v1",
+                "format": "fmpy27_quick_filter_v1",
                 "name": safe,
                 "saved_at": dt.datetime.now().isoformat(timespec="seconds"),
                 "adv_filters": data.get("adv_filters") if isinstance(data.get("adv_filters"), dict) else {},
@@ -2803,6 +3082,8 @@ class AnalyzerState:
                     "game_date": str(self.save_info.game_date) if self.save_info else "",
                     "player_count": self._player_count,
                     "managed_club": self.managed_club_name,
+                    "db_memory_mb": round(self._store.memory_bytes() / 1_048_576, 2) if self._store is not None else 0.0,
+                    "is_exported_db": bool(self.save_path.suffix.lower() in (".db", ".sqlite", ".sqlite3")),
                 }
                 if self.save_path is not None
                 else None,
@@ -2828,75 +3109,671 @@ class AnalyzerState:
                 "cpu_workers": self._parallel.workers if self._parallel is not None else (os.cpu_count() or 4),
                 "default_profile": str(self.config.get("default_profile", "")),
                 "profiles": self.list_profiles(),
+                "shortlist_uids": self.shortlist_uids(),
                 **({"active_view": self.active_view, "active_profile": self.active_profile,
                     "profile_notice": self.profile_notice} if include_auto else {}),
                 "exp_ver": self.exports_version(),
             }
 
+    # ── Shortlist Persistence & Helpers ───────────────────────────────
+    def _load_shortlist_disk(self) -> dict[str, list[int]]:
+        try:
+            if self._shortlist_path.is_file():
+                raw = json.loads(self._shortlist_path.read_text(encoding="utf-8"))
+                by_save = raw.get("by_save") if isinstance(raw, dict) else None
+                if isinstance(by_save, dict):
+                    out: dict[str, list[int]] = {}
+                    for k, vals in by_save.items():
+                        if isinstance(vals, list):
+                            seen: set[int] = set()
+                            clean: list[int] = []
+                            for v in vals:
+                                if isinstance(v, bool):
+                                    continue
+                                try:
+                                    iv = int(v)
+                                except (TypeError, ValueError):
+                                    continue
+                                if iv not in seen:
+                                    seen.add(iv)
+                                    clean.append(iv)
+                            if clean:
+                                out[str(k)] = clean
+                    return out
+        except Exception:
+            pass
+        return {}
+
+    def _save_shortlist_disk(self) -> None:
+        try:
+            _write_json(self._shortlist_path, {"by_save": self._shortlist_by_save})
+        except Exception:
+            pass
+
+    def _shortlist_save_key(self) -> str:
+        return self.save_path.name if self.save_path is not None else "_global"
+
+    def shortlist_uids(self) -> list[int]:
+        with self._meta_lock:
+            return list(self._shortlist_by_save.get(self._shortlist_save_key(), []))
+
+    def shortlist_set(self) -> set[int]:
+        with self._meta_lock:
+            return set(self._shortlist_by_save.get(self._shortlist_save_key(), []))
+
+    def toggle_shortlist(self, uid: int) -> tuple[bool, int]:
+        iv = int(uid)
+        with self._meta_lock:
+            key = self._shortlist_save_key()
+            cur = list(self._shortlist_by_save.get(key, []))
+            if iv in cur:
+                cur = [x for x in cur if x != iv]
+                added = False
+            else:
+                cur.append(iv)
+                added = True
+            if cur:
+                self._shortlist_by_save[key] = cur
+            else:
+                self._shortlist_by_save.pop(key, None)
+            self._save_shortlist_disk()
+            return added, len(cur)
+
+    def clear_shortlist(self) -> None:
+        with self._meta_lock:
+            key = self._shortlist_save_key()
+            if key in self._shortlist_by_save:
+                self._shortlist_by_save.pop(key, None)
+                self._save_shortlist_disk()
+
+    def add_shortlist_uids(self, uids: list[int] | set[int] | tuple[int, ...]) -> tuple[int, int]:
+        """Add unique valid player UIDs to the active save's shortlist; return (added_count, total_count)."""
+        with self._meta_lock:
+            key = self._shortlist_save_key()
+            cur = list(self._shortlist_by_save.get(key, []))
+            seen = set(cur)
+            added = 0
+            for raw in uids:
+                if isinstance(raw, bool):
+                    continue
+                try:
+                    iv = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if iv > 0 and iv not in seen:
+                    seen.add(iv)
+                    cur.append(iv)
+                    added += 1
+            if cur:
+                self._shortlist_by_save[key] = cur
+            if added > 0:
+                self._save_shortlist_disk()
+            return added, len(cur)
+
+    def export_shortlist_json(self, dest_path: Path, rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Write a portable FMPY27 shortlist JSON bundle (UIDs + safe player summary metadata)."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        sl_uids = self.shortlist_uids()
+        by_uid = {int(r["uid"]): r for r in (rows or []) if isinstance(r, dict) and r.get("uid") is not None}
+        players_out: list[dict[str, Any]] = []
+        for uid in sl_uids:
+            r = by_uid.get(uid)
+            if r is not None:
+                players_out.append({
+                    "uid": uid,
+                    "name": str(r.get("name") or ""),
+                    "age": r.get("age"),
+                    "club": str(r.get("club") or ""),
+                    "nation_code": str(r.get("nation_code") or ""),
+                    "positions": str(r.get("positions") or ""),
+                })
+            else:
+                players_out.append({"uid": uid})
+        bundle = {
+            "format": "fmpy27_shortlist_v1",
+            "save": self._shortlist_save_key(),
+            "exported_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "count": len(sl_uids),
+            "uids": sl_uids,
+            "players": players_out,
+        }
+        _write_json(dest, bundle)
+        return {"ok": True, "path": str(dest), "count": len(sl_uids)}
+
+    @staticmethod
+    def parse_shortlist_file(src_path: Path) -> list[int]:
+        """Parse player UIDs from an exported FMPY27 shortlist (.json) or CSV/text file."""
+        p = Path(src_path)
+        suf = p.suffix.lower()
+        out: list[int] = []
+        seen: set[int] = set()
+
+        def _push(v: Any) -> None:
+            if isinstance(v, bool) or v is None:
+                return
+            s = str(v).strip()
+            if s.lower().startswith("r-"):
+                s = s[2:]
+            try:
+                iv = int(s)
+            except ValueError:
+                return
+            if iv > 0 and iv not in seen:
+                seen.add(iv)
+                out.append(iv)
+
+        if suf == ".json":
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for u in (raw.get("uids") or []):
+                    _push(u)
+                for pl in (raw.get("players") or []):
+                    if isinstance(pl, dict):
+                        _push(pl.get("uid"))
+                by_save = raw.get("by_save")
+                if isinstance(by_save, dict) and not out:
+                    for vals in by_save.values():
+                        if isinstance(vals, list):
+                            for u in vals:
+                                _push(u)
+            elif isinstance(raw, list):
+                for item in raw:
+                    _push(item.get("uid") if isinstance(item, dict) else item)
+            return out
+
+        import csv as _csv
+        text = p.read_text(encoding="utf-8-sig", errors="replace")
+        if suf == ".csv":
+            reader = _csv.reader(text.splitlines())
+            header = next(reader, None)
+            if header is not None:
+                uid_col = -1
+                for idx, h in enumerate(header):
+                    hl = str(h).strip().lower()
+                    if hl in ("uid", "unique id", "id", "player_uid", "player id"):
+                        uid_col = idx
+                        break
+                if uid_col >= 0:
+                    for row in reader:
+                        if uid_col < len(row):
+                            _push(row[uid_col])
+                    return out
+                if header:
+                    _push(header[0])
+                for row in reader:
+                    if row:
+                        _push(row[0])
+            return out
+
+        for line in text.splitlines():
+            tok = line.strip().split(",")[0].strip()
+            _push(tok)
+        return out
+
+    # ── Native Rust Zero-Dict Parallel Statistics Engine ───────────────
+    def _stats_hidden_keys(self) -> set[str]:
+        priv = _normalize_privacy_config(self.config.get("privacy"))
+        hidden = _privacy_hidden_keys(priv)
+        if priv.get("attribute_masking_mode", "off") != "off":
+            hidden.update(("pace", "acc", "sta", "jmp"))
+            if priv.get("mask_hide_unscouted_ratings", False):
+                hidden.update(("best_ip_score", "best_oop_score"))
+        return hidden
+
+    def _stats_hidden_ids(self) -> set[int]:
+        from stats_engine import STAT_ID_BY_KEY
+        return {STAT_ID_BY_KEY[k] for k in self._stats_hidden_keys() if k in STAT_ID_BY_KEY}
+
+    def _ensure_stats_derived_locked(self, store: CompactPlayerStore) -> None:
+        """Fast O(1) check via Rust fm_cs_has_derived; auto-restores derived cols after idle trim or config change."""
+        skey = self._loaded_source_key or str(self.save_path or "")
+        store.prepare_and_fill_groups(
+            {"development", "best_ip", "best_oop"},
+            self.config,
+            self.engine,
+            parallel=self._parallel,
+            source_key=skey,
+        )
+
+    def ensure_advanced_stats(self) -> dict[str, Any]:
+        """Ensure derived scouting columns exist & return lightweight Rust stats metadata (< 5 ms, 0 Python dicts)."""
+        with self._lock:
+            if self._store is None or self.save_path is None:
+                return {
+                    "ready": False,
+                    "has_match_stats": False,
+                    "active_count": 0,
+                    "total_with_mins": 0,
+                    "stats_mem_bytes": 0,
+                    "save_key": "",
+                    "managed_uid": None,
+                }
+            skey = self._loaded_source_key or str(self.save_path)
+            store = self._store
+            managed_uid = self.managed_club_uid
+            # Upgrade lazy-loaded (.fm with include_stats=False) stores on demand!
+            if (
+                (store.meta.get("stats_ready") == "0" or store.meta.get("full_stats_ready") == "0")
+                and self.save_path.suffix.lower() not in (".db", ".sqlite", ".sqlite3")
+            ):
+                _save_importer.attach_full_season_stats_to_store(
+                    store,
+                    self.save_path,
+                    store.meta.get("source_key", skey),
+                    parser_mode=self.effective_save_parser_mode(),
+                    reader=fmsave,
+                )
+            self._ensure_stats_derived_locked(store)
+            has_ms, active_cnt, mem_bytes = store.stats_meta()
+            payload = {
+                "ready": True,
+                "has_match_stats": bool(has_ms),
+                "active_count": int(active_cnt),
+                "total_with_mins": int(active_cnt),
+                "stats_mem_bytes": int(mem_bytes),
+                "save_key": skey,
+                "managed_uid": managed_uid,
+            }
+            with self._adv_stats_lock:
+                self._adv_stats_cache = payload
+                self._adv_stats_key = skey
+            return payload
+
+    def release_stats_cache(self) -> None:
+        """Drop ephemeral Rust StatsSoaCache immediately (0 bytes idle stats RAM)."""
+        store = self._store
+        if store is not None:
+            try:
+                store.release_stats_cache()
+            except Exception:
+                pass
+
+    def stats_query_table(
+        self,
+        *,
+        min_mins: int = 270,
+        shortlist_uids: Iterable[int] | None = None,
+        shortlist_only: bool = False,
+        pos_mask_filter: int = 0,
+        query: str = "",
+        stat_ids: Sequence[int] = (),
+        sort_col: int = -4,
+        sort_desc: bool = True,
+        sort_by_pct: bool = False,
+        vs_same_pos: bool = True,
+        allowed_uids: Iterable[int] | None = None,
+    ) -> bytes:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return b""
+            self._ensure_stats_derived_locked(store)
+            hidden_ids = self._stats_hidden_ids()
+            safe_ids = [255 if int(s) in hidden_ids else int(s) for s in stat_ids]
+            eff_sort_col = int(sort_col)
+            if eff_sort_col not in (-4, -3, -2, -1) and not (0 <= eff_sort_col < len(safe_ids)):
+                eff_sort_col = -4
+            elif 0 <= eff_sort_col < len(safe_ids) and safe_ids[eff_sort_col] == 255:
+                eff_sort_col = -4
+            return store.stats_query_table(
+                min_mins=min_mins,
+                shortlist_uids=shortlist_uids,
+                shortlist_only=shortlist_only,
+                pos_mask_filter=pos_mask_filter,
+                query=query,
+                stat_ids=safe_ids,
+                sort_col=eff_sort_col,
+                sort_desc=sort_desc,
+                sort_by_pct=sort_by_pct,
+                vs_same_pos=vs_same_pos,
+                allowed_uids=allowed_uids,
+            )
+
+    def stats_query_scatter(
+        self,
+        *,
+        min_mins: int = 270,
+        shortlist_uids: Iterable[int] | None = None,
+        shortlist_only: bool = False,
+        pos_mask_filter: int = 0,
+        query: str = "",
+        x_stat: int = 12,
+        y_stat: int = 14,
+        xmin: float | None = None,
+        xmax: float | None = None,
+        ymin: float | None = None,
+        ymax: float | None = None,
+        allowed_uids: Iterable[int] | None = None,
+    ) -> bytes:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return b""
+            hidden_ids = self._stats_hidden_ids()
+            if int(x_stat) in hidden_ids or int(y_stat) in hidden_ids:
+                return b""
+            self._ensure_stats_derived_locked(store)
+            return store.stats_scatter(
+                min_mins=min_mins,
+                shortlist_uids=shortlist_uids,
+                shortlist_only=shortlist_only,
+                pos_mask_filter=pos_mask_filter,
+                query=query,
+                x_stat=x_stat,
+                y_stat=y_stat,
+                xmin=xmin,
+                xmax=xmax,
+                ymin=ymin,
+                ymax=ymax,
+                allowed_uids=allowed_uids,
+            )
+
+    # ── Native Parallel Rust Clubs Analytics Engine ───────────────────
+    def _clubs_privacy_flags(self) -> int:
+        priv = _normalize_privacy_config(self.config.get("privacy"))
+        flags = 0
+        if priv.get("hide_ca"):
+            flags |= 1
+        if priv.get("hide_pa"):
+            flags |= 2
+        if priv.get("hide_proj_ca"):
+            flags |= 4
+        if priv.get("attribute_masking_mode", "off") != "off" and priv.get("mask_hide_unscouted_ratings", False):
+            flags |= 8
+        if priv.get("hide_reputation"):
+            flags |= 16
+        return flags
+
+    def ensure_clubs_data(self) -> dict[str, Any]:
+        """Lazily attach club metadata (in isolated subprocess when possible so fmsave + game_db never enter GUI RAM!)."""
+        with self._lock:
+            store = self._store
+            if store is None or self.save_path is None:
+                return {"ready": False, "save_key": "", "club_count": 0}
+            skey = self._loaded_source_key or str(self.save_path)
+            self._ensure_stats_derived_locked(store)
+            if not store.has_clubs_meta():
+                is_db_save = self.save_path.suffix.lower() in (".db", ".sqlite", ".sqlite3")
+                if is_db_save:
+                    try:
+                        store.attach_clubs_meta(_save_importer.build_fallback_clubs_meta_blob(self.managed_club_uid))
+                    except Exception:
+                        pass
+                else:
+                    use_isolated_worker = (
+                        isinstance(fmsave, _LazyFmsaveProxy)
+                        and fmsave.open is _LazyFmsaveProxy.open
+                        and "fmsave" not in sys.modules
+                        and self.save_path.is_file()
+                    )
+                    attached = False
+                    pipe_err = ""
+                    if use_isolated_worker:
+                        try:
+                            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                            env = dict(os.environ)
+                            env.pop("PYTHONDONTWRITEBYTECODE", None)
+                            py_cli = self._cli_python_executable()
+                            mc_arg = str(self.managed_club_uid) if self.managed_club_uid is not None else "-1"
+                            res = subprocess.run(
+                                [
+                                    str(py_cli),
+                                    str(LOGIC_DIR / "save_importer.py"),
+                                    "--clubs-meta-pipe",
+                                    str(self.save_path),
+                                    str(store.meta.get("source_key", skey)),
+                                    mc_arg,
+                                ],
+                                capture_output=True,
+                                env=env,
+                                creationflags=flags,
+                                timeout=90,
+                            )
+                            if res.returncode == 0 and res.stdout:
+                                rc_att = store.attach_clubs_meta(res.stdout)
+                                if rc_att >= 0:
+                                    attached = True
+                                else:
+                                    pipe_err = f"Failed to attach clubs metadata (rc={rc_att})."
+                            else:
+                                pipe_err = (res.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+                                pipe_err = pipe_err[-1] if pipe_err else f"Clubs metadata worker exited ({res.returncode})."
+                        except Exception as exc:
+                            pipe_err = str(exc)
+                    if not attached and not use_isolated_worker:
+                        rc_att = _save_importer.attach_clubs_meta_to_store(
+                            store,
+                            self.save_path,
+                            store.meta.get("source_key", skey),
+                            managed_club_uid=self.managed_club_uid,
+                            reader=fmsave,
+                        )
+                        if rc_att >= 0:
+                            attached = True
+                    if not attached:
+                        raise RuntimeError(pipe_err or "Could not extract Clubs metadata from save. Reload the save and try again.")
+            return {
+                "ready": True,
+                "save_key": skey,
+                "has_meta": store.has_clubs_meta(),
+                "club_count": store.club_count,
+            }
+
+    def release_clubs_cache(self) -> None:
+        store = self._store
+        if store is not None:
+            try:
+                store.release_clubs_cache()
+            except Exception:
+                pass
+
+    def query_clubs(
+        self,
+        *,
+        query: str = "",
+        nation_id: int = -1,
+        league: str = "",
+        gender: int = 0,
+        min_squad: int = 1,
+        loaded_only: bool = False,
+        has_manager_only: bool = False,
+        sort_col: int = 7,
+        sort_desc: bool = True,
+    ) -> bytes:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return b""
+            self._ensure_stats_derived_locked(store)
+            return store.clubs_query(
+                query=query,
+                nation_id=nation_id,
+                league=league,
+                gender=gender,
+                min_squad=min_squad,
+                loaded_only=loaded_only,
+                has_manager_only=has_manager_only,
+                sort_col=sort_col,
+                sort_desc=sort_desc,
+                privacy_flags=self._clubs_privacy_flags(),
+            )
+
+    def clubs_facets(
+        self,
+        *,
+        gender: int = 0,
+        min_squad: int = 1,
+    ) -> tuple[list[tuple[int, str, str, int]], list[tuple[str, int]]]:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return [], []
+            self._ensure_stats_derived_locked(store)
+            return store.clubs_facets(gender=gender, min_squad=min_squad)
+
+    def club_colors(self) -> tuple[dict[int, tuple[int, int]], dict[str, tuple[int, int]]]:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return {}, {}
+            return store.club_colors_map()
+
+    def resolve_quick_filter_uids(self, params: dict[str, Any]) -> list[int]:
+        """Resolve exact matching player UIDs for Quick Filters (with full privacy/masking parity, zero row dicts)."""
+        q_params = dict(params or {})
+        q_params["limit"] = 0
+        q_params["offset"] = 0
+        q_params["sort_by"] = "uid"
+        q_params["sort_bys"] = ["uid"]
+        q_params["sort_dir"] = "asc"
+        q_params["columns"] = ["uid"]
+        q_params["uids_only"] = True
+        res = self.query(q_params, cancel_existing=False)
+        uids = res.get("uids")
+        if isinstance(uids, list):
+            return uids
+        return [int(r["uid"]) for r in (res.get("rows") or ()) if r.get("uid") is not None]
+
+    def stats_player_brief(self, uid: int) -> dict[str, Any] | None:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return None
+            self._ensure_stats_derived_locked(store)
+            return store.stats_player_brief(int(uid))
+
+    def stats_player_modal(
+        self,
+        uid1: int,
+        *,
+        uid2: int = 0,
+        cohort_mode: int = 0,
+        shortlist_uids: Iterable[int] | None = None,
+        bench_ids: Sequence[int] = (),
+        radar_ids: Sequence[int] = (),
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return None
+            self._ensure_stats_derived_locked(store)
+            hidden_keys = self._stats_hidden_keys()
+            hidden_ids = self._stats_hidden_ids()
+            safe_bench = [int(s) for s in bench_ids if int(s) not in hidden_ids]
+            safe_radar = [255 if int(s) in hidden_ids else int(s) for s in radar_ids]
+            res = store.stats_player_modal(
+                int(uid1),
+                uid2=int(uid2 or 0),
+                cohort_mode=int(cohort_mode),
+                shortlist_uids=shortlist_uids,
+                bench_ids=safe_bench,
+                radar_ids=safe_radar,
+            )
+            if res is not None and hidden_keys:
+                for pkey in ("player", "compare"):
+                    rec = res.get(pkey)
+                    if isinstance(rec, dict):
+                        for hk in hidden_keys:
+                            if hk in rec:
+                                rec[hk] = None
+            return res
+
+    def stats_search_compare(
+        self,
+        *,
+        query: str = "",
+        prefer_bucket: int = 2,
+        shortlist_uids: Iterable[int] | None = None,
+        exclude_uid: int = 0,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return []
+            self._ensure_stats_derived_locked(store)
+            priv = _normalize_privacy_config(self.config.get("privacy"))
+            hide_ability = bool(priv.get("hide_ca") or priv.get("hide_proj_ca"))
+            return store.stats_search_compare(
+                query=query,
+                prefer_bucket=prefer_bucket,
+                shortlist_uids=shortlist_uids,
+                exclude_uid=exclude_uid,
+                limit=limit,
+                hide_ability=hide_ability,
+            )
+
+    def search_players_for_compare(self, query_txt: str, *, limit: int = 35) -> list[dict[str, Any]]:
+        """Fast fallback player picker search across ALL 44k players (including 0-min players)."""
+        q = str(query_txt or "").strip()
+        res = self.query({
+            "scope": "all",
+            "search": q,
+            "sort_by": "proj_ca",
+            "sort_dir": "desc",
+            "limit": max(5, min(80, int(limit))),
+            "columns": ["name", "age", "club", "positions", "ca", "proj_ca", "nation"],
+            "use_export": False,
+        }, cancel_existing=False)
+        return list(res.get("rows") or [])
+
     def _ensure_active_save_db(self, *, include_stats: bool = False) -> None:
         if self.save_path is None or not self._loaded_source_key:
             return
-        if not SAVE_DB_PATH.exists():
+        if self._store is None:
             self._invalidate_db_sig()
             self._slab = None
             self.load_save(self.save_path, include_stats=include_stats, _cancel_inflight=False)
-            return
-        try:
-            st = SAVE_DB_PATH.stat()
-            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
-        except OSError:
-            self._invalidate_db_sig()
-            self._slab = None
-            self.load_save(self.save_path, include_stats=include_stats, _cancel_inflight=False)
-            return
-        if self._db_verified_sig == sig:
-            return
-        stale = False
-        try:
-            with closing(sqlite3.connect(SAVE_DB_PATH)) as conn:
-                row = conn.execute("SELECT value FROM meta WHERE key = 'source_key'").fetchone()
-            stale = row is None or row[0] != self._loaded_source_key
-        except sqlite3.DatabaseError:
-            stale = True
-        if stale:
-            self._invalidate_db_sig()
-            self._slab = None
-            self.load_save(self.save_path, include_stats=include_stats, _cancel_inflight=False)
-        else:
-            self._db_verified_sig = sig
 
-    def query(self, params: dict[str, Any], *, full_roles: bool = False) -> dict[str, Any]:
-        cancel_token = self._begin_query_token() if not full_roles else CancelToken()
+    def _ensure_store_season_stats(self) -> None:
+        store = self._store
+        if store is None or store.meta.get("stats_ready") != "0":
+            return
+        raw_path = store.meta.get("save_path", "")
+        if not raw_path:
+            return
+        p = Path(raw_path)
+        if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+            store.meta["stats_ready"] = "1"
+            store.meta["full_stats_ready"] = "1"
+            return
+        _save_importer.attach_full_season_stats_to_store(
+            store,
+            p,
+            store.meta.get("source_key", ""),
+            parser_mode=self.effective_save_parser_mode(),
+            reader=fmsave,
+        )
+
+    def query(
+        self,
+        params: dict[str, Any],
+        *,
+        full_roles: bool = False,
+        cancel_existing: bool = True,
+    ) -> dict[str, Any]:
+        cancel_token = self._begin_query_token() if (not full_roles and cancel_existing) else CancelToken()
         with self._lock:
             if cancel_token.cancelled:
                 return {"cancelled": True, "total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
-            if self.save_path is None or (params.get("scope", "my_club") == "my_club" and self.managed_club_uid is None):
+            if self.save_path is None or (params.get("club_uid") is None and params.get("scope", "my_club") == "my_club" and self.managed_club_uid is None):
                 return {"total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
             self._ensure_active_save_db(include_stats=False)
-            if not SAVE_DB_PATH.exists():
+            store = self._store
+            if store is None:
                 return {"total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
             t0 = time.perf_counter()
             try:
-                with closing(sqlite3.connect(SAVE_DB_PATH)) as conn, conn:
-                    _configure_sqlite_conn(conn)
-                    conn.row_factory = sqlite3.Row
-                    conn.set_progress_handler((lambda: 1 if cancel_token.cancelled else 0), 4096)
-                    try:
-                        conn.execute("BEGIN")
-                        result = self._query_players(conn, params, full_roles, cancel_token=cancel_token)
-                    finally:
-                        conn.set_progress_handler(None, 0)
-                self._record_db_sig()
-            except (InterruptedError, sqlite3.OperationalError) as exc:
-                if cancel_token.cancelled or "interrupted" in str(exc).lower():
-                    return {"cancelled": True, "total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
-                raise
+                result = self._query_players_compact(store, params, full_roles, cancel_token=cancel_token)
+            except InterruptedError:
+                return {"cancelled": True, "total_matched": 0, "returned": 0, "offset": 0, "elapsed_ms": 0.0, "rows": []}
             result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
             return result
 
-    def _query_players(
+    def _query_players_compact(
         self,
-        conn: sqlite3.Connection,
+        store: CompactPlayerStore,
         params: dict[str, Any],
         full_roles: bool,
         *,
@@ -2958,13 +3835,35 @@ class AnalyzerState:
         sort_desc = str(params.get("sort_dir", "desc")).lower() != "asc"
         privacy = _normalize_privacy_config(self.config.get("privacy"))
         hidden_keys = _privacy_hidden_keys(privacy)
+        hidden_attr_names = {
+            _HIDDEN_ATTR_KEY_TO_NAME[k]
+            for k in privacy.get("hide_hidden_attrs", ())
+            if k in _HIDDEN_ATTR_KEY_TO_NAME
+        }
+        raw_ecu = params.get("club_uid")
+        exact_club_uid: int | None = None
+        if raw_ecu is not None and not isinstance(raw_ecu, bool):
+            try:
+                exact_club_uid = int(raw_ecu)
+            except (TypeError, ValueError):
+                exact_club_uid = None
         masking_active = privacy["attribute_masking_mode"] != "off"
-        mask_blocks_external = masking_active and (scope != "my_club" or not privacy.get("mask_allow_own_club", True))
-        _masked_attr_cols = {"pace", "acc", "sta", "jmp", "det", "work_rate", "nat_fit", "cons", "imp_m", "pres"}
+        is_own_club_only = (
+            (self.managed_club_uid is not None and exact_club_uid == self.managed_club_uid)
+            if exact_club_uid is not None
+            else (scope == "my_club")
+        )
+        mask_blocks_external = masking_active and (not is_own_club_only or not privacy.get("mask_allow_own_club", True))
+        _masked_attr_cols = {
+            "pace", "acc", "sta", "jmp", "det", "work_rate", "nat_fit", "cons", "imp_m", "pres",
+            "left_foot", "right_foot",
+        }
         _masked_rating_cols = {"best_ip", "best_ip_score", "best_oop", "best_oop_score", "pure_ip", "pure_ip_score", "pure_oop", "pure_oop_score", "role", "target_score"}
 
         def _is_blocked_col(ck: str) -> bool:
             if ck in hidden_keys:
+                return True
+            if ck.startswith("attr:") and ck[5:] in hidden_attr_names:
                 return True
             if mask_blocks_external:
                 if ck.startswith("attr:") or ck in _masked_attr_cols:
@@ -2979,76 +3878,50 @@ class AnalyzerState:
         for bk in list(text_filters.keys()):
             if _is_blocked_col(bk):
                 text_filters.pop(bk, None)
+        if mask_blocks_external and "foot_mode" in adv_filters:
+            adv_filters = {k: v for k, v in adv_filters.items() if k != "foot_mode"}
         sort_bys = [sk for sk in sort_bys if not _is_blocked_col(sk)]
         if not sort_bys:
             sort_bys = ["name"]
             sort_desc = False
         sort_by = sort_bys[0]
-        use_export = bool(params.get("use_export", True)) and (scope != "my_club") and (self.active_export is not None)
-        export_uids = self.active_export.uids if (use_export and self.active_export is not None) else None
-        export_rows = self.active_export.rows_by_uid if (use_export and self.active_export is not None) else None
+
+        use_export_rows = bool(params.get("use_export", True)) and (scope != "my_club") and (self.active_export is not None)
+        use_export = use_export_rows and (scope != "shortlist")
+        export_uids = set(self.active_export.uids) if (use_export and self.active_export is not None) else None
+        export_rows = self.active_export.rows_by_uid if (use_export_rows and self.active_export is not None) else None
+        if scope == "shortlist" or bool(params.get("shortlist_only")):
+            sl_uids = self.shortlist_set()
+            if not sl_uids:
+                return {
+                    "total_matched": 0,
+                    "returned": 0,
+                    "offset": offset,
+                    "rows": [],
+                    "save_path": str(self.save_path) if self.save_path is not None else "",
+                }
+            export_uids = (export_uids & sl_uids) if export_uids is not None else sl_uids
+            if scope == "shortlist":
+                scope = "all"
         managed_uid = self.managed_club_uid
         managed_nat_id = self.managed_club_nation_id
         engine = self.engine
-        where_parts: list[str] = []
-        bind: list[Any] = []
-        derived_parts: list[str] = []
-        derived_bind: list[Any] = []
-        filter_groups = set()
+        filter_groups: set[str] = set()
         raw_columns = params.get("columns")
         columns = {c for c in raw_columns if isinstance(c, str)} if isinstance(raw_columns, list) else None
         display_groups = set(_GROUP_COLUMNS) if columns is None else {
             _COLUMN_GROUP[c] for c in columns if c in _COLUMN_GROUP
         }
 
-        if scope == "my_club":
-            if managed_uid is not None:
-                where_parts.append("(club_uid = ? OR loan_parent_club_uid = ?)")
-                bind.extend([managed_uid, managed_uid])
-            else:
-                where_parts.append("1=0")
-        elif scope == "club" and club_q:
-            where_parts.append("club_l LIKE ?")
-            bind.append(f"%{club_q}%")
-
-        if search_q:
-            where_parts.append("(name_l LIKE ? OR club_l LIKE ? OR CAST(uid AS TEXT) = ?)")
-            bind.extend([f"%{search_q}%", f"%{search_q}%", search_q])
-
-        if export_uids is not None:
-            if len(export_uids) > 500:
-                conn.execute("CREATE TEMP TABLE export_ids (uid INTEGER PRIMARY KEY)")
-                conn.executemany("INSERT INTO export_ids VALUES (?)", ((uid,) for uid in export_uids))
-                where_parts.append("uid IN (SELECT uid FROM export_ids)")
-            elif export_uids:
-                placeholders = ",".join("?" for _ in export_uids)
-                where_parts.append(f"uid IN ({placeholders})")
-                bind.extend(export_uids)
-            else:
-                where_parts.append("0")
-
-        if nation_codes_filter:
-            nation_parts = []
-            for nc in nation_codes_filter:
-                nation_parts.append("(',' || nation_keys || ',' LIKE ?)")
-                bind.append(f"%,{nc},%")
-            where_parts.append("(" + " OR ".join(nation_parts) + ")")
-
-        for tkey, needle in text_filters.items():
-            if tkey in _TEXT_DB_COL:
-                where_parts.append(f"{_TEXT_DB_COL[tkey]} LIKE ?")
-                bind.append(f"%{needle}%")
-            elif tkey == "on_loan":
-                if "loan".startswith(needle) or needle in ("yes", "ye", "y", "1", "true", "on"):
-                    where_parts.append("on_loan = 1")
-                elif "no".startswith(needle) or needle in ("0", "false", "off", "none", "-", "—"):
-                    where_parts.append("on_loan = 0")
-                else:
-                    where_parts.append("0")
-            elif tkey == "positions":
+        if "positions" in text_filters:
+            filter_groups.add("position")
+        for nkey in num_filters:
+            col = _DB_NUM_COL.get(nkey)
+            grp = _COLUMN_GROUP.get(col) if col else None
+            if grp:
+                filter_groups.add(grp)
+            elif nkey.startswith("role:") or (nkey == "target_score" and target_role):
                 filter_groups.add("position")
-                derived_parts.append("instr(lower(positions), ?) > 0")
-                derived_bind.append(needle)
 
         default_min_pos = max(1, min(20, int(self.config["dwrs"].get("min_position_rating", 15))))
 
@@ -3082,13 +3955,6 @@ class AnalyzerState:
                 specs.append((idx, mv))
             return specs
 
-        conn.create_function(
-            "pos_at",
-            2,
-            lambda blob, idx: blob[idx] if blob is not None and idx < len(blob) else 0,
-            deterministic=True,
-        )
-
         position_spec_groups: list[list[tuple[int, int]]] = []
         if pos_q:
             position_spec_groups.append(_parse_pos_specs([t for t in pos_q.split(",") if t.strip()]))
@@ -3096,13 +3962,6 @@ class AnalyzerState:
         selected = position_spec.get("codes") if isinstance(position_spec, dict) else None
         if isinstance(selected, list) and selected:
             position_spec_groups.append(_parse_pos_specs([str(x) for x in selected]))
-        for specs_grp in position_spec_groups:
-            if specs_grp:
-                checks = [f"pos_at(pos_tuple, {idx}) >= ?" for idx, _mv in specs_grp]
-                where_parts.append("(" + " OR ".join(checks) + ")")
-                bind.extend(mv for _idx, mv in specs_grp)
-            else:
-                where_parts.append("0")
 
         use_strict_role_cols = bool(params.get("role_col_strict", True))
         role_engine, role_cache_key = self._role_column_engine(use_strict_role_cols)
@@ -3126,8 +3985,9 @@ class AnalyzerState:
                     missing_plans[pidx] = plan_specs[pidx]
             if not missing_plans:
                 return
-            slab = self._ensure_slab(conn)
-            if slab is None or slab.count == 0:
+            # Build transient slab strictly for the duration of parallel role evaluation (zero persistent slab RAM!)
+            slab = store.build_transient_slab(self._loaded_source_key or "")
+            if slab.count == 0:
                 return
             computed_map: dict[int, array] = {}
             if self._parallel is not None and ParallelEvaluator.spawn_supported():
@@ -3151,6 +4011,7 @@ class AnalyzerState:
                         off += ATTR_VEC_LEN
                         poff += POS_STRIDE
                     computed_map[pidx] = arr
+            del slab
             for pidx, arr in computed_map.items():
                 ck = (role_cache_key, pidx)
                 self._role_score_cache[ck] = arr
@@ -3158,8 +4019,10 @@ class AnalyzerState:
                 while len(self._role_score_cache) > _ROLE_CACHE_MAX:
                     self._role_score_cache.popitem(last=False)
             for r in needed:
-                ck = (role_cache_key, role_to_plan[r])
-                arr = self._role_score_cache.get(ck)
+                pidx = role_to_plan[r]
+                arr = computed_map.get(pidx)
+                if arr is None:
+                    arr = self._role_score_cache.get((role_cache_key, pidx))
                 if arr is not None:
                     active_role_cache[r] = arr
 
@@ -3170,135 +4033,6 @@ class AnalyzerState:
                 return round(v, 2) if v >= 0.0 else None
             value = role_engine.evaluate_vec(vec, role, pos_tup)
             return round(value, 2) if value is not None else None
-
-        def filter_score(row_id: int, vec: bytes, pos_tup: bytes, role: str, is_gk: int, positions: str) -> float | None:
-            arr = active_role_cache.get(role)
-            if arr is not None and 0 <= row_id < len(arr):
-                v = arr[row_id]
-                value = v if v >= 0.0 else None
-            else:
-                value = role_engine.evaluate_vec(vec, role, pos_tup)
-            if value is None:
-                return None
-            # The full-role export rounds every role. Summary queries also allow raw
-            # scores for roles outside a player's natural/pure pool.
-            in_pool = (is_gk or "GK" in positions) if role in role_engine.gk_roles else not is_gk
-            return round(value, 2) if full_roles or in_pool else value
-
-        conn.create_function("role_score", 4, score, deterministic=True)
-        conn.create_function("filter_score", 6, filter_score, deterministic=True)
-        conn.create_function("display_score", 1, lambda v: round(v or 0.0, 1), deterministic=True)
-        conn.create_function("attribute", 2, lambda vec, idx: vec[idx], deterministic=True)
-
-        score_or_attribute_filter = False
-        for nkey, bounds in num_filters.items():
-            col = _DB_NUM_COL.get(nkey)
-            col_bind = ()
-            group = _COLUMN_GROUP.get(col)
-            if col in ("value_num", "pa"):
-                col = f"NULLIF({col}, -1)"
-            if nkey.startswith("attr:"):
-                idx = ATTR_INDEX.get(nkey[5:])
-                if idx is not None:
-                    col = f"attribute(attr_vec, {idx})"
-            elif nkey.startswith("role:") or (nkey == "target_score" and target_role):
-                group = "position"
-                col = "filter_score(row_id, attr_vec, pos_tuple, ?, is_gk, positions)"
-                col_bind = (target_role if nkey == "target_score" else nkey[5:],)
-            if col is None:
-                continue
-            if nkey.startswith(("attr:", "role:")) or nkey in ("target_score", "best_ip_score", "best_oop_score", "pure_ip_score", "pure_oop_score"):
-                score_or_attribute_filter = True
-            parts, args = where_parts, bind
-            if group:
-                filter_groups.add(group)
-                parts, args = derived_parts, derived_bind
-            low, high = bounds
-            if low is not None and high is not None:
-                parts.append(f"{col} BETWEEN ? AND ?")
-                args.extend((*col_bind, low, high))
-            elif low is not None:
-                parts.append(f"{col} >= ?")
-                args.extend((*col_bind, low))
-            else:
-                parts.append(f"{col} <= ?")
-                args.extend((*col_bind, high))
-
-        gender_mode = str(adv_filters.get("gender_mode") or "exclude_women")
-        if gender_mode == "exclude_women":
-            where_parts.append("COALESCE(gender, -1) != 1")
-        elif gender_mode == "men":
-            where_parts.append("gender = 0")
-        elif gender_mode == "women":
-            where_parts.append("gender = 1")
-
-        if adv_filters:
-            if adv_filters.get("free_transfer"):
-                where_parts.append("is_free = 1")
-            rc_mode = str(adv_filters.get("release_clause_mode") or "")
-            if rc_mode == "has":
-                where_parts.append("release_clause_num IS NOT NULL AND release_clause_num > 0")
-            elif rc_mode == "none":
-                where_parts.append("(release_clause_num IS NULL OR release_clause_num <= 0)")
-            loan_mode = str(adv_filters.get("loan_mode") or "")
-            if loan_mode == "exclude":
-                if managed_uid is not None:
-                    where_parts.append("(on_loan = 0 OR club_uid = ? OR loan_parent_club_uid = ?)")
-                    bind.extend([managed_uid, managed_uid])
-                else:
-                    where_parts.append("on_loan = 0")
-            elif loan_mode == "only":
-                where_parts.append("on_loan = 1")
-            foot_mode = str(adv_filters.get("foot_mode") or "")
-            if foot_mode == "left":
-                where_parts.append("left_foot >= 15")
-            elif foot_mode == "right":
-                where_parts.append("right_foot >= 15")
-            elif foot_mode == "both":
-                where_parts.append("left_foot >= 15 AND right_foot >= 15")
-            elif foot_mode == "left_dom":
-                where_parts.append("left_foot > right_foot")
-            elif foot_mode == "right_dom":
-                where_parts.append("right_foot > left_foot")
-
-            expiry = str(adv_filters.get("contract_expiry") or "")
-            if expiry:
-                months = int(expiry.rsplit("_", 1)[-1]) if "_" in expiry else 0
-                condition = "is_free = 0 AND contract_end_str != '' AND contract_end_str <= ?"
-                cutoff = ref_date + dt.timedelta(days=months * 31) if ref_date is not None else None
-                if expiry.startswith("free_or_"):
-                    condition = "is_free = 1 OR (" + condition + ")"
-                where_parts.append("(" + condition + ")")
-                bind.append(cutoff.isoformat() if cutoff is not None else None)
-
-            hg = {"nation": ("hg_nation_ids", managed_nat_id), "club": ("hg_club_uids", managed_uid),
-                  "domestic": ("nation_ids", managed_nat_id)}.get(adv_filters.get("hg_mode"))
-            if hg:
-                col, uid = hg
-                where_parts.append(f"instr(',' || {col} || ',', ?) > 0")
-                bind.append(f",{uid}," if uid is not None else None)
-            eu_mode = adv_filters.get("eu_mode")
-            if eu_mode in ("eu", "eea", "non_eu"):
-                region = core_analyze.EEA_CH_ISO2 if eu_mode == "eea" else core_analyze.EU_ISO2
-                conn.create_function("in_region", 1, lambda keys: any(k in region for k in keys.upper().split(",")), deterministic=True)
-                where_parts.append("NOT in_region(nation_keys)" if eu_mode == "non_eu" else "in_region(nation_keys)")
-            raw_skill_ids = adv_filters.get("skill_ids")
-            if isinstance(raw_skill_ids, list) and raw_skill_ids:
-                parsed_skill_ids: list[int] = []
-                for raw_id in raw_skill_ids:
-                    if isinstance(raw_id, bool):
-                        continue
-                    try:
-                        tid = int(raw_id)
-                    except (TypeError, ValueError):
-                        continue
-                    if 0 <= tid <= 255 and tid not in parsed_skill_ids:
-                        parsed_skill_ids.append(tid)
-                if parsed_skill_ids:
-                    joiner = " OR " if str(adv_filters.get("skill_mode") or "").lower() == "any" else " AND "
-                    checks = ["instr(skill_ids, ?) > 0"] * len(parsed_skill_ids)
-                    where_parts.append("(" + joiner.join(checks) + ")")
-                    bind.extend(bytes([tid]) for tid in parsed_skill_ids)
 
         req_roles: list[str] = []
         raw_roles = params.get("roles")
@@ -3313,31 +4047,16 @@ class AnalyzerState:
         if not isinstance(directions, dict):
             directions = {}
         terms = {key: _resolve_sort_term(key, target_role, engine) for key in sort_bys}
+        # Re-check resolved DB columns (e.g., unknown sort key defaulting to proj_ca when hidden)
+        terms = {k: t for k, t in terms.items() if not (t[2] and _is_blocked_col(t[2]))}
+        if not terms:
+            terms = {"name": _resolve_sort_term("name", target_role, engine)}
+            sort_desc = False
         if len(terms) > 1:
-            terms = {k: t for k, t in terms.items() if t[4]} or {sort_bys[0]: terms[sort_bys[0]]}
+            first_k = next(iter(terms))
+            terms = {k: t for k, t in terms.items() if t[4]} or {first_k: terms[first_k]}
         default_dir = "desc" if sort_desc else "asc"
         dirs = {k: "ASC" if directions.get(k, default_dir) == "asc" else "DESC" for k in terms}
-        direction = next(iter(dirs.values()))
-        if len(set(dirs.values())) > 1:
-            # Each column casts one equally weighted rank across the filtered pool.
-            # Prices in millions can then be combined with ratings on a 0–100 scale.
-            ranks = []
-            for key, (expr, _, db_col, _, _) in terms.items():
-                if db_col in ("value_num", "pa"):
-                    expr = f"NULLIF({expr}, -1)"
-                ranks.append(f"RANK() OVER (ORDER BY {expr} {dirs[key]} NULLS LAST)")
-            order = " + ".join(ranks)
-            direction = "ASC"
-        elif len(terms) > 1:
-            sum_terms = []
-            for expr, _, db_col, _, _ in terms.values():
-                clean_expr = f"NULLIF({expr}, -1)" if db_col in ("value_num", "pa") else expr
-                sum_terms.append(f"COALESCE({clean_expr}, 0.0)")
-            order = " + ".join(sum_terms)
-        else:
-            expr, _, db_col, _, _ = next(iter(terms.values()))
-            order = f"NULLIF({expr}, -1)" if db_col in ("value_num", "pa") else expr
-        order_bind = tuple(b for _, binds, *_ in terms.values() for b in binds)
         sort_db_cols = {col for _, _, col, _, _ in terms.values() if col}
         sort_role_ids = [rid for _, _, _, rid, _ in terms.values() if rid]
 
@@ -3359,54 +4078,81 @@ class AnalyzerState:
             extra_export_roles = req_roles if limit <= 0 else ()
             _ensure_cached_roles([*sort_role_ids, *role_filter_ids, *extra_export_roles])
 
-        meta = dict(conn.execute("SELECT key, value FROM meta"))
         if columns is None or _STAT_COLUMNS.intersection(columns) or _STAT_COLUMNS.intersection(sort_db_cols) or _STAT_COLUMNS.intersection(num_filters):
-            _ensure_season_stats(conn, meta, parser_mode=self.effective_save_parser_mode())
+            self._ensure_store_season_stats()
+
         sort_groups = {_COLUMN_GROUP[c] for c in sort_db_cols if c in _COLUMN_GROUP}
-        _prepare_groups(conn, filter_groups | sort_groups | display_groups, self.config, meta)
-        before_limit = sort_groups - filter_groups
-        if limit <= 0 and not full_roles:
-            before_limit |= display_groups - filter_groups
-        slab_loader = (lambda: self._ensure_slab(conn)) if self._player_count >= _PARALLEL_GROUP_THRESHOLD else None
-        _fill_candidate_groups(
-            conn, filter_groups, where_parts, bind, engine, self.config,
-            parallel=self._parallel, slab_loader=slab_loader, cancel=cancel_token,
+        store.prepare_and_fill_groups(
+            filter_groups | sort_groups | display_groups,
+            self.config,
+            engine,
+            parallel=self._parallel,
+            source_key=self._loaded_source_key or "",
+            cancel=cancel_token,
         )
-        where_parts.extend(derived_parts)
-        bind.extend(derived_bind)
-        _fill_candidate_groups(
-            conn, before_limit, where_parts, bind, engine, self.config,
-            parallel=self._parallel, slab_loader=slab_loader, cancel=cancel_token,
+
+        page_indices, total = store.filter_and_sort(
+            scope=scope,
+            club_q=club_q,
+            search_q=search_q,
+            managed_uid=managed_uid,
+            managed_nat_id=managed_nat_id,
+            export_uids=export_uids,
+            nation_codes_filter=nation_codes_filter,
+            text_filters=text_filters,
+            position_spec_groups=position_spec_groups,
+            num_filters=num_filters,
+            adv_filters=adv_filters,
+            ref_date=ref_date,
+            target_role=target_role,
+            role_engine=role_engine,
+            active_role_cache=active_role_cache,
+            sort_terms=terms,
+            sort_dirs=dirs,
+            limit=limit,
+            offset=offset,
+            full_roles=full_roles,
+            exact_club_uid=exact_club_uid,
+            cancel=cancel_token,
         )
-        where = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
-        # Include row_id so equal sort keys stay partitioned consistently across pages.
-        nulls_clause = " NULLS LAST" if order in (
-            "length(skill_ids)", "rep_current", "rep_home", "rep_world", "rep_bucket", "club_reputation", "release_clause_num",
-            "NULLIF(value_num, -1)", "NULLIF(pa, -1)",
-            "age", "dev_pct", "ga_dev_pct", "proj_ca", "avg_rating",
-        ) else ""
-        tie_break = ", row_id"
-        if limit > 0:
-            sql = f"SELECT * FROM players{where} ORDER BY {order} {direction}{nulls_clause}{tie_break} LIMIT ? OFFSET ?"
-            cursor = conn.execute(sql, (*bind, *order_bind, limit, offset))
-        else:
-            sql = f"SELECT * FROM players{where} ORDER BY {order} {direction}{nulls_clause}{tie_break}"
-            cursor = conn.execute(sql, (*bind, *order_bind))
+
+        if bool(params.get("uids_only")):
+            return {
+                "total_matched": total,
+                "returned": len(page_indices),
+                "offset": offset,
+                "uids": store.uids_for_indices(page_indices),
+                "rows": [],
+                "save_path": str(self.save_path) if self.save_path is not None else "",
+            }
+
+        _pers_cols_need_dag = {
+            "prof", "amb", "pres", "det", "work_rate", "nat_fit", "inj", "cons", "imp_m",
+            "loyalty", "adaptability", "sportsmanship", "temperament", "controversy", "versatility", "dirtiness",
+        }
+        need_full_dag = (
+            full_roles
+            or bool(req_roles)
+            or columns is None
+            or any(c.startswith("attr:") or c in _pers_cols_need_dag for c in columns)
+        )
+        need_skills = columns is None or "skill_count" in columns or "skills" in columns
+        hydrated_rows = store.hydrate_rows(
+            page_indices,
+            need_full_dag=need_full_dag,
+            need_skills=need_skills,
+        )
         rows = []
         attr_names = None if columns is None else tuple(c[5:] for c in columns if c.startswith("attr:") and c[5:] in ATTR_INDEX)
-        pending = {}
-        page_groups = display_groups - filter_groups - before_limit
-        for r in cursor:
+        for r in hydrated_rows:
             evaluated = None
             if full_roles:
-                evaluated = engine.evaluate_player_vec(r["attr_vec"], r["pos_tuple"],
-                    int(self.config["dwrs"].get("min_position_rating", 15)), include_all_roles=True)
-            if page_groups:
-                values = _missing_values(r, page_groups, engine, self.config, evaluated)
-                if values:
-                    _queue_values(pending, r, values)
-                    r = dict(r)
-                    r.update(values)
+                evaluated = engine.evaluate_player_vec(
+                    r["attr_vec"],
+                    r["pos_tuple"],
+                    int(self.config["dwrs"].get("min_position_rating", 15)),
+                    include_all_roles=True,
+                )
             if evaluated is not None:
                 if role_engine is engine:
                     scores = evaluated["all_scores"]
@@ -3424,14 +4170,25 @@ class AnalyzerState:
                     if value is not None:
                         scores[role] = value
             extra = export_rows.get(r["uid"]) if export_rows is not None else None
-            row = _result_row(r, scores, req_roles, target_role, extra, full_roles, attr_names,
-                              include_skills=columns is None or "skill_count" in columns)
+            row = _result_row(
+                r,
+                scores,
+                req_roles,
+                target_role,
+                extra,
+                full_roles,
+                attr_names,
+                include_skills=need_skills,
+            )
             if columns is not None:
                 for group in _GROUP_COLUMNS.keys() - display_groups:
                     for col in _GROUP_COLUMNS[group]:
                         row.pop(col, None)
                 for col in _STAT_COLUMNS - columns:
                     row.pop(col, None)
+                if not need_full_dag:
+                    for pcol in _pers_cols_need_dag - columns:
+                        row.pop(pcol, None)
             _apply_privacy_to_row(
                 row,
                 club_uid=r["club_uid"],
@@ -3441,19 +4198,7 @@ class AnalyzerState:
                 export_row=extra,
             )
             rows.append(row)
-        _write_values(conn, pending)
-        skip_count = bool(params.get("skip_count", False))
-        if limit > 0:
-            if skip_count:
-                total = offset + len(rows)
-            elif rows and len(rows) < limit:
-                total = offset + len(rows)
-            elif len(rows) == limit or offset > 0:
-                total = conn.execute(f"SELECT count(*) FROM players{where}", bind).fetchone()[0]
-            else:
-                total = 0
-        else:
-            total = len(rows)
+
         return {
             "total_matched": total,
             "returned": len(rows),
@@ -3503,25 +4248,57 @@ class AnalyzerState:
                 out[pos_label] = round(sc, 2)
         return out
 
+    def player_attributes_detail(self, uid: int, *, use_export: bool = True) -> dict[str, Any] | None:
+        """Fast (~0.2 ms) privacy-masked attributes & hidden personality fetch for PlayerStatsModal (skips 79-role eval)."""
+        with self._lock:
+            store = self._store
+            if store is None or self.save_path is None:
+                return None
+            r = store.get_row_by_uid(int(uid))
+            if r is None:
+                return None
+            vec = tuple(r["attr_vec"])
+            pos_tup = tuple(r["pos_tuple"])
+            min_pos_rating = int(self.config["dwrs"].get("min_position_rating", 15))
+            positions, gk, outfield = self.engine.position_info(pos_tup, min_pos_rating)
+            is_gk = gk and not outfield
+            privacy = _normalize_privacy_config(self.config.get("privacy"))
+            extra_map = (self.active_export.rows_by_uid.get(int(uid), {}) if (use_export and self.active_export) else {})
+            detail = {
+                **{
+                    key: r[key]
+                    for key in (
+                        "uid", "name", "age", "club", "left_foot", "right_foot",
+                        "prof", "amb", "inj", "pres", "cons", "imp_m",
+                        "loyalty", "adaptability", "sportsmanship", "temperament",
+                        "controversy", "versatility", "dirtiness",
+                    )
+                },
+                "attrs": dict(zip(ATTR_NAMES_ORDERED, vec)),
+                "is_gk": is_gk,
+                "positions": ", ".join(positions),
+                "extra": extra_map,
+            }
+            return _apply_privacy_to_row(
+                detail,
+                club_uid=r["club_uid"],
+                loan_parent_uid=r["loan_parent_club_uid"],
+                managed_uid=self.managed_club_uid,
+                privacy=privacy,
+                export_row=(extra_map if use_export and extra_map else None),
+            )
+
     def player_detail(self, uid: int, *, drawer: str = "", use_export: bool = True) -> dict[str, Any] | None:
         with self._lock:
             if self.save_path is None:
                 return None
             self._ensure_active_save_db(include_stats=not drawer)
-            if not SAVE_DB_PATH.exists():
+            store = self._store
+            if store is None:
                 return None
-            with closing(sqlite3.connect(SAVE_DB_PATH)) as conn, conn:
-                _configure_sqlite_conn(conn)
-                conn.row_factory = sqlite3.Row
-                conn.execute("BEGIN")
-                if not drawer:
-                    _ensure_season_stats(
-                        conn,
-                        dict(conn.execute("SELECT key, value FROM meta")),
-                        parser_mode=self.effective_save_parser_mode(),
-                    )
-                r = conn.execute("SELECT * FROM players WHERE uid = ? LIMIT 1", (uid,)).fetchone()
-            self._record_db_sig()
+            if not drawer:
+                self._ensure_store_season_stats()
+            r = store.get_row_by_uid(uid)
             if r is None:
                 return None
             vec = tuple(r["attr_vec"])
@@ -3585,12 +4362,18 @@ class AnalyzerState:
             result["strict_scores"] = strict_scores
             result["pos_ratings"] = pos_ratings
             if not privacy.get("hide_dev_pct"):
+                _masked_detail = _is_player_masked(
+                    r["club_uid"], r["loan_parent_club_uid"], self.managed_club_uid, privacy
+                )
+                _hid_attr_set = set(privacy.get("hide_hidden_attrs", ()))
+                _hide_att = _masked_detail or bool(_hid_attr_set & {"prof", "amb"})
+                _hide_dur = _masked_detail or ("inj" in _hid_attr_set)
                 result["dev_detail"] = {
-                    "attitude_score": dev.attitude_score,
+                    "attitude_score": None if _hide_att else dev.attitude_score,
                     "age_factor": dev.age_factor,
-                    "durability_factor": dev.durability_factor,
-                    "work_rate": dev.work_rate,
-                    "natural_fitness": dev.natural_fitness,
+                    "durability_factor": None if _hide_dur else dev.durability_factor,
+                    "work_rate": None if _masked_detail else dev.work_rate,
+                    "natural_fitness": None if _masked_detail else dev.natural_fitness,
                     "personality_known": dev.personality_known,
                 }
             return _apply_privacy_to_row(
@@ -3664,9 +4447,21 @@ def make_handler(
             self.wfile.write(body)
 
         def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid Content-Length header") from exc
+            if length < 0 or length > 64 * 1024 * 1024:
+                raise ValueError("Request body size out of allowed bounds")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("Invalid JSON request body") from exc
+            if not isinstance(obj, dict):
+                raise ValueError("JSON request body must be an object")
+            return obj
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -3727,7 +4522,7 @@ def make_handler(
                     self._send_json(state.setup_payload())
                 elif parsed.path.startswith("/api/guide_slide/"):
                     raw_idx = parsed.path[len("/api/guide_slide/"):].strip()
-                    if not raw_idx.isdigit() or not (1 <= int(raw_idx) <= 6):
+                    if not (raw_idx.isascii() and raw_idx.isdigit()) or not (1 <= int(raw_idx) <= 6):
                         self._send_json({"error": "Invalid guide slide index"}, 404)
                         return
                     slide_path = SLIDES_DIR / f"{int(raw_idx)}.png"
@@ -3743,7 +4538,7 @@ def make_handler(
                     self.wfile.write(data)
                 elif parsed.path.startswith("/api/face/"):
                     raw_uid = parsed.path[len("/api/face/"):].strip()
-                    if not raw_uid.isdigit():
+                    if not (raw_uid.isascii() and raw_uid.isdigit()):
                         self.send_error(404)
                         return
                     face_path = state.resolve_face(int(raw_uid))
@@ -3768,7 +4563,15 @@ def make_handler(
                     self._send_json(state.wait_exports_change(since_ver, timeout=25.0))
                 elif parsed.path == "/api/player":
                     qs = parse_qs(parsed.query)
-                    uid = int(qs["uid"][0])
+                    raw_uid_list = qs.get("uid")
+                    if not raw_uid_list:
+                        self._send_json({"error": "Missing uid parameter"}, 400)
+                        return
+                    try:
+                        uid = int(raw_uid_list[0])
+                    except ValueError:
+                        self._send_json({"error": "Invalid uid parameter"}, 400)
+                        return
                     view = qs.get("view", [""])[0]
                     detail = state.player_detail(uid, drawer=view if view in ("drawer", "raw") else "")
                     if detail is None:
@@ -3908,7 +4711,8 @@ def make_handler(
                         self._send_json(res)
                 elif parsed.path == "/api/setup/install_view":
                     try:
-                        cfg_for_view = dict(state.config)
+                        with state._meta_lock:
+                            cfg_for_view = dict(state.config)
                         if str(payload.get("games_dir") or "").strip():
                             cfg_for_view["games_dir"] = str(payload["games_dir"]).strip()
                         dst = install_uid_view(cfg_for_view)
@@ -3927,9 +4731,13 @@ def make_handler(
                         EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
                         folder = EXPORTED_WEIGHINGS_DIR
                     elif target == "games":
-                        folder = resolve_games_dir(state.config)
+                        with state._meta_lock:
+                            cfg_snap = dict(state.config)
+                        folder = resolve_games_dir(cfg_snap)
                     elif target == "fm_game":
-                        raw = str(payload.get("path") or state.config.get("fm_game_dir") or "").strip()
+                        with state._meta_lock:
+                            fm_dir_cfg = state.config.get("fm_game_dir")
+                        raw = str(payload.get("path") or fm_dir_cfg or "").strip()
                         if not raw:
                             self._send_json({"error": "No FM27 game folder configured yet."}, 400)
                             return
@@ -4037,6 +4845,8 @@ def make_handler(
                     self._send_json(state.set_default_profile(payload.get("name")))
                 else:
                     self._send_json({"error": "Not found"}, 404)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 500)
             finally:
@@ -4235,7 +5045,7 @@ def _run_desktop_window(
     try:
         webview.settings["ALLOW_DOWNLOADS"] = True
         win = webview.create_window(
-            "FMPYTHONSCOUT",
+            "FMPY27",
             url=url,
             width=1400,
             height=860,
@@ -4338,7 +5148,7 @@ def main(argv: list[str] | None = None) -> int:
             if _run_qt_desktop(state):
                 return 0
             print(
-                "[FMPYTHONSCOUT] Native PySide6 desktop UI is not installed in logic/.venv. "
+                "[FMPY27] Native PySide6 desktop UI is not installed in logic/.venv. "
                 "Run app.py to install required libraries (PySide6-Essentials, fmsave).",
                 file=sys.stderr,
             )

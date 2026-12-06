@@ -28,7 +28,7 @@ from qt_ui.drawer import PlayerDrawer
 from qt_ui.main_window import ScoutMainWindow
 from qt_ui.settings_dialog import SettingsDialog
 from qt_ui.table_model import ROLE_CELL_KIND, PlayerTableModel
-from qt_ui.theme import build_qss, resolve_palette
+from qt_ui.theme import build_qss, clear_pixmap_caches, resolve_palette
 
 
 def _qt_app() -> QApplication:
@@ -42,6 +42,10 @@ class QtUiParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = _qt_app()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        clear_pixmap_caches()
 
     def test_views_folder_and_readme_present(self) -> None:
         uid_view = LOGIC_DIR / "views" / setup_helper.UID_VIEW_FILENAME
@@ -233,7 +237,7 @@ class QtUiParityTests(unittest.TestCase):
                 try:
                     # 1. MainWindow instantiates cleanly + Target Roles insert right after Name
                     win = ScoutMainWindow(state, self.app)
-                    self.assertEqual(win.windowTitle(), "FMPYTHONSCOUT")
+                    self.assertEqual(win.windowTitle(), "FMPY27")
                     self.assertEqual(win.width_mode, "fit")
                     self.assertTrue(win.drawer_raw_mode)
                     self.assertGreaterEqual(win.cb_currency.count(), 44)
@@ -355,11 +359,14 @@ class QtUiParityTests(unittest.TestCase):
                         self.assertEqual(ppop.lbl_degree.text(), expected_deg)
                     ppop.pitch.click_position("ST (C)")
                     self.assertNotIn("ST (C)", ppop.selected_position_mins())
-                    # Vertical slider updates both focused jersey and saved min_position_rating
+                    # Vertical slider updates focused jersey without mutating global min until Global Min is focused
                     ppop.pitch.click_position("AM (L)")
                     ppop.sl_fam.setValue(16)
                     self.assertEqual(ppop.selected_position_mins().get("AM (L)"), 16)
                     self.assertEqual(ppop.lbl_degree.text(), "Accomplished")
+                    self.assertFalse(ppop.min_position_rating_changed())
+                    ppop._focus_global_min()
+                    ppop.sl_fam.setValue(16)
                     self.assertTrue(ppop.min_position_rating_changed())
                     self.assertEqual(ppop.min_position_rating(), 16)
                     self.assertEqual(parse_position_spec_str(format_position_spec_str(ppop.selected_position_mins())), {"AM (L)": 16})
@@ -450,8 +457,32 @@ class QtUiParityTests(unittest.TestCase):
                     self.assertTrue(Path(win._default_save_browse_dir()).exists())
                     drawer._on_close()
                     win.close()
+                    win.deleteLater()
+                    from PySide6.QtCore import QCoreApplication
+                    QCoreApplication.processEvents()
+                    # Verify shortlist export/import roundtrip (JSON & CSV) in temp dir (never touching logic/shortlist.json)
+                    state._shortlist_path = tmp_p / "shortlist.json"
+                    state._shortlist_by_save = {}
+                    sl_dir = tmp_p / "exports" / "shortlists"
+                    sl_json = sl_dir / "test_sl.json"
+                    added_n, tot_n = state.add_shortlist_uids([101, 202, 303, 202])
+                    self.assertEqual((added_n, tot_n), (3, 3))
+                    info_sl = state.export_shortlist_json(sl_json, [{"uid": 101, "name": "Alpha", "club": "FC Test"}])
+                    self.assertEqual(info_sl["count"], 3)
+                    self.assertTrue(sl_json.is_file())
+                    parsed_uids = state.parse_shortlist_file(sl_json)
+                    self.assertEqual(parsed_uids, [101, 202, 303])
+                    sl_csv = sl_dir / "test_sl.csv"
+                    sl_csv.write_text("uid,name\n404,Beta\nr-505,Gamma\n", encoding="utf-8")
+                    self.assertEqual(state.parse_shortlist_file(sl_csv), [404, 505])
                 finally:
                     state.close()
+        # Verify unpatched categorized exports folder lives directly under FMPY27/exports/
+        self.assertEqual(core_ui.EXPORTS_DIR.name, "exports")
+        self.assertEqual(core_ui.EXPORTS_DIR.parent, APP_ROOT)
+        self.assertEqual(core_ui.EXPORTED_SHORTLISTS_DIR.parent, core_ui.EXPORTS_DIR)
+        self.assertEqual(core_ui.EXPORTED_SAVES_DIR.parent, core_ui.EXPORTS_DIR)
+        self.assertEqual(core_ui.EXPORTED_WEIGHINGS_DIR.parent, core_ui.EXPORTS_DIR)
 
 
 if __name__ == "__main__":

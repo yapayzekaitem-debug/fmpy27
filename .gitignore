@@ -1,14 +1,16 @@
-# Python, Rust build artifacts & virtual environment
+﻿# Python, Rust build artifacts & virtual environment
 __pycache__/
 *.py[cod]
 *$py.class
 logic/.venv/
 rust_core/target/
+logic/rust_compact_store/target/
 *.o
 *.old_upd
 
 # User-specific runtime data, caches, exports & personal configs
 logic/config.json
+logic/shortlist.json
 logic/.update_meta.json
 logic/save.db
 logic/save.db-wal
@@ -21,6 +23,8 @@ logic/out/
 logic/profiles/*.json
 logic/quick_filters/*.json
 exported_weighings/*.json
+exports/*/*
+!exports/*/.gitkeep
 
 # Release archives & temporary / OS files
 *.rar
@@ -32,4 +36,3 @@ exported_weighings/*.json
 *.etl
 .DS_Store
 Thumbs.db
-

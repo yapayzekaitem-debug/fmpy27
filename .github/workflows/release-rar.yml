@@ -1,4 +1,4 @@
-name: Build Multi-OS Rust Core & Attach Release RAR
+﻿name: Build Multi-OS Rust Cores & Attach Release RAR
 
 on:
   release:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & attach RAR for (e.g. v1.0.2)"
+        description: "Release tag to build & attach RAR for (e.g. v1.0.9)"
         required: true
         type: string
 
@@ -22,28 +22,32 @@ jobs:
           - os: windows-latest
             artifact_name: native-win-x64
             build_cmd: |
-              cd rust_core
-              cargo build --release --target x86_64-pc-windows-msvc
-              mkdir -p ../stage_native
-              cp target/x86_64-pc-windows-msvc/release/fm_rust_core.dll ../stage_native/fm_rust_core.dll
+              mkdir -p stage_native
+              (cd rust_core && cargo build --release --target x86_64-pc-windows-msvc)
+              cp rust_core/target/x86_64-pc-windows-msvc/release/fm_rust_core.dll stage_native/fm_rust_core.dll
+              (cd logic/rust_compact_store && cargo build --release --target x86_64-pc-windows-msvc)
+              cp logic/rust_compact_store/target/x86_64-pc-windows-msvc/release/fm_compact_store.dll stage_native/fm_compact_store.dll
           - os: ubuntu-22.04
             artifact_name: native-linux-x64
             build_cmd: |
-              cd rust_core
-              cargo build --release --target x86_64-unknown-linux-gnu
-              mkdir -p ../stage_native
-              cp target/x86_64-unknown-linux-gnu/release/libfm_rust_core.so ../stage_native/libfm_rust_core.so
+              mkdir -p stage_native
+              (cd rust_core && cargo build --release --target x86_64-unknown-linux-gnu)
+              cp rust_core/target/x86_64-unknown-linux-gnu/release/libfm_rust_core.so stage_native/libfm_rust_core.so
+              (cd logic/rust_compact_store && cargo build --release --target x86_64-unknown-linux-gnu)
+              cp logic/rust_compact_store/target/x86_64-unknown-linux-gnu/release/libfm_compact_store.so stage_native/libfm_compact_store.so
           - os: macos-latest
             artifact_name: native-macos-universal2
             build_cmd: |
               rustup target add x86_64-apple-darwin aarch64-apple-darwin
-              cd rust_core
-              cargo build --release --target x86_64-apple-darwin
-              cargo build --release --target aarch64-apple-darwin
-              mkdir -p ../stage_native
-              lipo -create -output ../stage_native/libfm_rust_core.dylib \
-                target/x86_64-apple-darwin/release/libfm_rust_core.dylib \
-                target/aarch64-apple-darwin/release/libfm_rust_core.dylib
+              mkdir -p stage_native
+              (cd rust_core && cargo build --release --target x86_64-apple-darwin && cargo build --release --target aarch64-apple-darwin)
+              lipo -create -output stage_native/libfm_rust_core.dylib \
+                rust_core/target/x86_64-apple-darwin/release/libfm_rust_core.dylib \
+                rust_core/target/aarch64-apple-darwin/release/libfm_rust_core.dylib
+              (cd logic/rust_compact_store && cargo build --release --target x86_64-apple-darwin && cargo build --release --target aarch64-apple-darwin)
+              lipo -create -output stage_native/libfm_compact_store.dylib \
+                logic/rust_compact_store/target/x86_64-apple-darwin/release/libfm_compact_store.dylib \
+                logic/rust_compact_store/target/aarch64-apple-darwin/release/libfm_compact_store.dylib
     runs-on: ${{ matrix.os }}
     steps:
       - name: Determine release tag
@@ -68,7 +72,7 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Compile native Rust core
+      - name: Compile native Rust cores
         shell: bash
         run: ${{ matrix.build_cmd }}
 
@@ -90,7 +94,7 @@ jobs:
         run: |
           TAG="${RELEASE_TAG:-$INPUT_TAG}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "asset=FMPYTHONSCOUT-${TAG}.rar" >> "$GITHUB_OUTPUT"
+          echo "asset=FMPY27-${TAG}.rar" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -109,18 +113,18 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq rar
 
-      - name: Package clean universal FMPYTHONSCOUT folder into RAR
+      - name: Package clean universal FMPY27 folder into RAR
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           ASSET: ${{ steps.meta.outputs.asset }}
         run: |
           STAGE="$(mktemp -d)"
-          git archive --format=tar --prefix=FMPYTHONSCOUT/ "$TAG" | tar -x -C "$STAGE"
-          mkdir -p "$STAGE/FMPYTHONSCOUT/logic/data/native"
-          cp -f native_artifacts/* "$STAGE/FMPYTHONSCOUT/logic/data/native/"
-          rm -rf "$STAGE/FMPYTHONSCOUT/.git" "$STAGE/FMPYTHONSCOUT/.github" "$STAGE/FMPYTHONSCOUT/.gitattributes"
-          ls -lh "$STAGE/FMPYTHONSCOUT/logic/data/native/"
-          (cd "$STAGE" && rar a -r -m5 -idq "$GITHUB_WORKSPACE/$ASSET" FMPYTHONSCOUT)
+          git archive --format=tar --prefix=FMPY27/ "$TAG" | tar -x -C "$STAGE"
+          mkdir -p "$STAGE/FMPY27/logic/data/native"
+          cp -f native_artifacts/* "$STAGE/FMPY27/logic/data/native/"
+          rm -rf "$STAGE/FMPY27/.git" "$STAGE/FMPY27/.github" "$STAGE/FMPY27/.gitattributes"
+          ls -lh "$STAGE/FMPY27/logic/data/native/"
+          (cd "$STAGE" && rar a -r -m5 -idq "$GITHUB_WORKSPACE/$ASSET" FMPY27)
           ls -lh "$GITHUB_WORKSPACE/$ASSET"
           rm -rf "$STAGE"
 

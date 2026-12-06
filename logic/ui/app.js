@@ -3907,7 +3907,7 @@ function resetDevAgeCurve() {
   updateFormulaStatusSummary();
 }
 
-/* Export & Import Weighings Presets (FMPYTHONSCOUT/exported_weighings/) */
+/* Export & Import Weighings Presets (FMPY27/exports/weighings/) */
 function renderWeighingsDropdown(payload, selectedName = "") {
   const sel = document.getElementById("weighingPresetSelect");
   if (!sel) return;
@@ -3953,7 +3953,7 @@ async function exportWeighingPresetAction() {
     renderWeighingsDropdown(res.weighings, res.name);
     if (inp) inp.value = "";
     showFormulaSaveNotice(`✓ Exported ${res.name}.json`);
-    showSaveToast(`✓ Exported to exported_weighings/${res.name}.json`);
+    showSaveToast(`✓ Exported to exports/weighings/${res.name}.json`);
   } catch (err) {
     showSettingsError(err);
   }
@@ -3962,7 +3962,7 @@ async function exportWeighingPresetAction() {
 async function importSelectedWeighingAction() {
   const name = (document.getElementById("weighingPresetSelect")?.value || "").trim();
   if (!name) {
-    showSettingsError(new Error("Select a saved weighing preset from exported_weighings/ first."));
+    showSettingsError(new Error("Select a saved weighing preset from exports/weighings/ first."));
     return;
   }
   const previous = STATE.config;
@@ -4002,7 +4002,7 @@ async function importWeighingFileAction(fileList) {
     populateState(res.state, true);
     if (res.weighings) renderWeighingsDropdown(res.weighings, res.name);
     showFormulaSaveNotice(`✓ Imported ${res.name}`);
-    showSaveToast(`✓ Imported ${file.name} & saved to exported_weighings/`);
+    showSaveToast(`✓ Imported ${file.name} & saved to exports/weighings/`);
     refreshCalculatedView(previous);
   } catch (err) {
     showSettingsError(err);
@@ -5357,9 +5357,9 @@ let SETUP_STEP = 1;
 let SETUP_GUIDE_OS = "windows";
 
 const SETUP_PATHS_GUIDES = {
-  windows: `<strong>Windows default FM27 saves:</strong> <code>%USERPROFILE%\\Documents\\Sports Interactive\\Football Manager 27\\games</code> (or inside <code>OneDrive\\Documents\\...</code> if OneDrive backup is enabled).<br><strong>Self-contained CSV folder:</strong> kept inside <code>FMPYTHONSCOUT\\logic\\exports</code> so moving the folder keeps everything working.`,
-  macos: `<strong>macOS default FM27 saves:</strong> <code>~/Library/Application Support/Sports Interactive/Football Manager 27/games</code>.<br><strong>Tip:</strong> In Finder, press <code>Cmd+Shift+G</code> to jump straight into <code>~/Library/Application Support/</code>. CSV exports stay self-contained inside <code>FMPYTHONSCOUT/logic/exports</code>.`,
-  linux: `<strong>Linux (Steam / Proton) default FM27 saves:</strong> <code>~/.local/share/Steam/steamapps/compatdata/&lt;APPID&gt;/pfx/drive_c/users/steamuser/Documents/Sports Interactive/Football Manager 27/games</code> (also checked inside Flatpak Steam).<br><strong>Self-contained CSV folder:</strong> <code>FMPYTHONSCOUT/logic/exports</code> — mapped automatically as <code>Z:\\...</code> for Proton's BepInEx config.`,
+  windows: `<strong>Windows default FM27 saves:</strong> <code>%USERPROFILE%\\Documents\\Sports Interactive\\Football Manager 27\\games</code> (or inside <code>OneDrive\\Documents\\...</code> if OneDrive backup is enabled).<br><strong>Self-contained CSV folder:</strong> kept inside <code>FMPY27\\logic\\exports</code> so moving the folder keeps everything working.`,
+  macos: `<strong>macOS default FM27 saves:</strong> <code>~/Library/Application Support/Sports Interactive/Football Manager 27/games</code>.<br><strong>Tip:</strong> In Finder, press <code>Cmd+Shift+G</code> to jump straight into <code>~/Library/Application Support/</code>. CSV exports stay self-contained inside <code>FMPY27/logic/exports</code>.`,
+  linux: `<strong>Linux (Steam / Proton) default FM27 saves:</strong> <code>~/.local/share/Steam/steamapps/compatdata/&lt;APPID&gt;/pfx/drive_c/users/steamuser/Documents/Sports Interactive/Football Manager 27/games</code> (also checked inside Flatpak Steam).<br><strong>Self-contained CSV folder:</strong> <code>FMPY27/logic/exports</code> — mapped automatically as <code>Z:\\...</code> for Proton's BepInEx config.`,
 };
 
 const SETUP_BEPINEX_GUIDES = {
@@ -5466,7 +5466,7 @@ const GUIDE_SLIDES = [
     index: 1,
     pill: "1. The Problem",
     title: "Step 1 of 6 · Why You Must NOT Export the Default View (>10k & 13 Columns)",
-    caption: "<strong>Don't press F8 on the default Overview table!</strong> Two problems here: (1) <strong>39,146 Players Found (First 10000 Shown)</strong> — FM27 caps the visible table at 10,000 rows, so exporting now silently drops ~29,000 players; (2) <strong>13 bloated columns</strong> slow BepInEx down and waste space even though FMPYTHONSCOUT already reads every attribute, CA/PA, hidden stat, wage &amp; value directly from your <code>.fm</code> save. Start by clicking <strong>Overview ▾</strong>.",
+    caption: "<strong>Don't press F8 on the default Overview table!</strong> Two problems here: (1) <strong>39,146 Players Found (First 10000 Shown)</strong> — FM27 caps the visible table at 10,000 rows, so exporting now silently drops ~29,000 players; (2) <strong>13 bloated columns</strong> slow BepInEx down and waste space even though FMPY27 already reads every attribute, CA/PA, hidden stat, wage &amp; value directly from your <code>.fm</code> save. Start by clicking <strong>Overview ▾</strong>.",
     boxes: [
       { x: 32, y: 190, w: 382, h: 38, color: "red" },
       { x: 86, y: 229, w: 1790, h: 28, color: "amber" },
@@ -5483,7 +5483,7 @@ const GUIDE_SLIDES = [
         lines: ["Exporting while over 10,000 players", "are listed cuts off everyone past", "#10,000. We'll slice <10k in Steps 4–6."] },
       { num: 2, x: 625, y: 420, w: 645, h: 198, color: "amber",
         title: "Too many columns = slow & bloated",
-        lines: ["FMPYTHONSCOUT already reads every stat,", "hidden trait, CA/PA, wage & value from", "your .fm save. Exporting 13 columns is", "slow and risky — we only need 1 (UID)!"] },
+        lines: ["FMPY27 already reads every stat,", "hidden trait, CA/PA, wage & value from", "your .fm save. Exporting 13 columns is", "slow and risky — we only need 1 (UID)!"] },
       { num: 3, x: 1315, y: 345, w: 560, h: 156, color: "green",
         title: "Click Overview ▾ first",
         lines: ["Open the view menu to replace all 13", "columns with a single Unique ID column."] },
@@ -5566,7 +5566,7 @@ const GUIDE_SLIDES = [
     index: 5,
     pill: "5. Slice Search",
     title: "Step 5 of 6 · Slice by Position or Age (<10,000) & Click Apply",
-    caption: "Add a clean slice condition — like a <strong>Position</strong> (e.g. <code>D (C)</code>) or <strong>Age</strong> range (e.g. 15–21, 22–26, 27+) — so the result drops under <strong>10,000</strong>. Skip attribute filters here so FMPYTHONSCOUT can rank everyone from your <code>.fm</code> save, then click <strong>✓ Apply</strong>.",
+    caption: "Add a clean slice condition — like a <strong>Position</strong> (e.g. <code>D (C)</code>) or <strong>Age</strong> range (e.g. 15–21, 22–26, 27+) — so the result drops under <strong>10,000</strong>. Skip attribute filters here so FMPY27 can rank everyone from your <code>.fm</code> save, then click <strong>✓ Apply</strong>.",
     boxes: [
       { x: 66, y: 294, w: 296, h: 200, color: "green" },
       { x: 404, y: 456, w: 338, h: 108, color: "blue", dashed: true },
@@ -5580,17 +5580,17 @@ const GUIDE_SLIDES = [
     cards: [
       { num: 1, x: 825, y: 325, w: 715, h: 222, color: "green",
         title: "Slice by Position or Age to stay <10,000",
-        lines: ["Example: pick D (C) on the pitch, or split", "Age into brackets (15–21, 22–26, 27+).", "Don't add attribute filters here — let", "FMPYTHONSCOUT score everyone cleanly!"] },
+        lines: ["Example: pick D (C) on the pitch, or split", "Age into brackets (15–21, 22–26, 27+).", "Don't add attribute filters here — let", "FMPY27 score everyone cleanly!"] },
       { num: 2, x: 1135, y: 770, w: 655, h: 176, color: "green",
         title: "Click ✓ Apply",
-        lines: ["Runs this <10,000 slice. Export multiple", "slices and merge them all together inside", "FMPYTHONSCOUT's Import CSV dropdown!"] },
+        lines: ["Runs this <10,000 slice. Export multiple", "slices and merge them all together inside", "FMPY27's Import CSV dropdown!"] },
     ],
   },
   {
     index: 6,
     pill: "6. Press F8 & Merge",
     title: "Step 6 of 6 · Under 10,000 & 1 Column — Press F8 to Export!",
-    caption: "<strong>6,909 Players Found</strong> — <code>(First 10000 Shown)</code> is gone, meaning 100% of matching players are in the table! Press <strong>F8</strong> (or <strong>F9</strong>) and keep <strong>hands off mouse &amp; keyboard</strong> until scrolling stops. Your CSV lands directly inside <code>FMPYTHONSCOUT/logic/exports</code> and appears live in <strong>Import CSV</strong>. Need more slices? Click <strong>Edit Search (1)</strong>, export the next slice, then <strong>Ctrl+Click / checkboxes → Apply Selected</strong> in Import CSV to merge them!",
+    caption: "<strong>6,909 Players Found</strong> — <code>(First 10000 Shown)</code> is gone, meaning 100% of matching players are in the table! Press <strong>F8</strong> (or <strong>F9</strong>) and keep <strong>hands off mouse &amp; keyboard</strong> until scrolling stops. Your CSV lands directly inside <code>FMPY27/logic/exports</code> and appears live in <strong>Import CSV</strong>. Need more slices? Click <strong>Edit Search (1)</strong>, export the next slice, then <strong>Ctrl+Click / checkboxes → Apply Selected</strong> in Import CSV to merge them!",
     boxes: [
       { x: 32, y: 190, w: 412, h: 38, color: "green" },
       { x: 1756, y: 127, w: 134, h: 42, color: "blue" },
@@ -5605,7 +5605,7 @@ const GUIDE_SLIDES = [
         lines: ["'(First 10000 Shown)' is gone, so zero", "players will be missed when BepInEx", "exports this 1-column Unique ID list."] },
       { num: 2, x: 500, y: 565, w: 920, h: 202, color: "green",
         title: "Press F8 (or F9) now — hands off mouse & keyboard!",
-        lines: ["FM View Exporter auto-scrolls from top to bottom and saves a tiny CSV", "straight into FMPYTHONSCOUT/logic/exports/ (appears live in Import CSV).", "Wait until scrolling finishes (or 'Export fertig' in BepInEx/LogOutput.log)."] },
+        lines: ["FM View Exporter auto-scrolls from top to bottom and saves a tiny CSV", "straight into FMPY27/logic/exports/ (appears live in Import CSV).", "Wait until scrolling finishes (or 'Export fertig' in BepInEx/LogOutput.log)."] },
       { num: 3, x: 1245, y: 310, w: 630, h: 198, color: "blue",
         title: "Want more positions or age slices?",
         lines: ["Click Edit Search (1) for the next slice,", "press F8 again, then Ctrl+Click / check", "boxes in Import CSV → Apply Selected", "to merge all slices into one pool!"] },

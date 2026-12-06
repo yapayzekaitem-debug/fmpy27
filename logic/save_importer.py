@@ -1,8 +1,10 @@
 # language: Python 3.12+, file: logic/save_importer.py, target: Fast Rust-first save importer with seamless Python fmsave fallback and precomputed ratings/dev
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
+import math
 import sqlite3
 import struct
 import sys
@@ -227,28 +229,90 @@ def _trait_bytes(mask: int) -> bytes:
     return bytes(bits)
 
 
-def _season_stats_py(save: Any) -> dict[int, dict[str, Any]]:
-    stats_map: dict[int, dict[str, Any]] = {}
-    for st in save.player_season_stats():
+def clear_importer_caches() -> None:
+    """Clear bounded importer LRU caches on deep idle trim."""
+    _nat_meta.cache_clear()
+    _nations_tuple_meta.cache_clear()
+    _ymd_iso.cache_clear()
+    _trait_bytes.cache_clear()
+
+
+def _season_stats_py(save: Any, records: Iterable[Any] | None = None) -> dict[int, dict[str, Any]]:
+    raw_map: dict[int, dict[str, Any]] = {}
+    src = save.player_season_stats() if records is None else records
+    for st in src:
         uid = int(st.player_uid)
-        entry = stats_map.setdefault(
-            uid, {"caps": 0, "apps": 0, "goals": 0, "assists": 0, "avg_rating": None, "_overall": False}
+        entry = raw_map.setdefault(
+            uid,
+            {
+                "caps": 0,
+                "ov_apps": 0,
+                "ov_mins": 0,
+                "ov_goals": 0,
+                "ov_assists": 0,
+                "ov_r_sum": 0.0,
+                "ov_r_wt": 0,
+                "ov_r_last": None,
+                "cp_apps": 0,
+                "cp_mins": 0,
+                "cp_goals": 0,
+                "cp_assists": 0,
+                "cp_r_sum": 0.0,
+                "cp_r_wt": 0,
+                "cp_r_last": None,
+            },
         )
         apps_cnt = int(st.starts or 0) + int(st.substitute_appearances or 0)
+        mins_cnt = int(getattr(st, "minutes", 0) or 0)
+        rated_cnt = int(getattr(st, "rated_appearances", 0) or 0)
         kind_val = str(getattr(st.kind, "value", st.kind)).lower()
         if kind_val == "international":
             entry["caps"] += apps_cnt
         elif kind_val == "overall":
-            entry["apps"] += apps_cnt
-            entry["goals"] += int(st.goals or 0)
-            entry["assists"] += int(st.assists or 0)
+            entry["ov_apps"] += apps_cnt
+            entry["ov_mins"] += mins_cnt
+            entry["ov_goals"] += int(st.goals or 0)
+            entry["ov_assists"] += int(st.assists or 0)
             if st.average_rating is not None:
-                entry["avg_rating"] = float(st.average_rating)
-            entry["_overall"] = True
-        elif not entry["_overall"] and kind_val in ("league", "cup", "continental"):
-            entry["apps"] += apps_cnt
-            entry["goals"] += int(st.goals or 0)
-            entry["assists"] += int(st.assists or 0)
+                ar = float(st.average_rating)
+                if math.isfinite(ar):
+                    w = rated_cnt if rated_cnt > 0 else apps_cnt
+                    if w > 0:
+                        entry["ov_r_sum"] += ar * w
+                        entry["ov_r_wt"] += w
+                    else:
+                        entry["ov_r_last"] = ar
+        elif kind_val in ("league", "cup", "continental"):
+            entry["cp_apps"] += apps_cnt
+            entry["cp_mins"] += mins_cnt
+            entry["cp_goals"] += int(st.goals or 0)
+            entry["cp_assists"] += int(st.assists or 0)
+            if st.average_rating is not None:
+                ar = float(st.average_rating)
+                if math.isfinite(ar):
+                    w = rated_cnt if rated_cnt > 0 else apps_cnt
+                    if w > 0:
+                        entry["cp_r_sum"] += ar * w
+                        entry["cp_r_wt"] += w
+                    else:
+                        entry["cp_r_last"] = ar
+
+    stats_map: dict[int, dict[str, Any]] = {}
+    for uid, e in raw_map.items():
+        use_ov = e["ov_apps"] > 0 or e["ov_mins"] > 0
+        if use_ov:
+            apps, goals, assists = e["ov_apps"], e["ov_goals"], e["ov_assists"]
+            avg_r = (e["ov_r_sum"] / e["ov_r_wt"]) if e["ov_r_wt"] > 0 else e["ov_r_last"]
+        else:
+            apps, goals, assists = e["cp_apps"], e["cp_goals"], e["cp_assists"]
+            avg_r = (e["cp_r_sum"] / e["cp_r_wt"]) if e["cp_r_wt"] > 0 else e["cp_r_last"]
+        stats_map[uid] = {
+            "caps": e["caps"],
+            "apps": apps,
+            "goals": goals,
+            "assists": assists,
+            "avg_rating": avg_r,
+        }
     return stats_map
 
 
@@ -483,7 +547,10 @@ def _with_precomputed_groups(rows: Iterable[tuple], config: dict[str, Any]) -> I
             )
             dev, pos, summaries = eval_groups_rust(slab, None, engine, development, all_groups, minimum)
             for i, row in enumerate(batch):
-                dev_vals = (dev[3 * i], dev[3 * i + 1], dev[3 * i + 2]) if row[_IDX_AGE] is not None else (None, None, None)
+                if row[_IDX_AGE] is not None and dev[3 * i] >= 0.0:
+                    dev_vals = (dev[3 * i], dev[3 * i + 1], dev[3 * i + 2])
+                else:
+                    dev_vals = (None, None, None)
                 summary: list[Any] = []
                 j8 = 8 * i
                 for j in (j8, j8 + 2, j8 + 4, j8 + 6):
@@ -624,8 +691,8 @@ def _rust_import_rows_and_count(
                 loyalty_i, adapt_i, sport_i, temper_i, controv_i, vers_i, dirt_i,
             ) = rec
 
-            name = var_b[name_off:name_off + name_len].decode("utf-8") if name_len else ""
-            rc_info = var_b[rc_info_off:rc_info_off + rc_info_len].decode("utf-8") if rc_info_len else ""
+            name = var_b[name_off:name_off + name_len].decode("utf-8", errors="replace") if name_len else ""
+            rc_info = var_b[rc_info_off:rc_info_off + rc_info_len].decode("utf-8", errors="replace") if rc_info_len else ""
 
             if club_uid_raw == MISSING:
                 club_uid = None
@@ -677,7 +744,7 @@ def _rust_import_rows_and_count(
             squad_status = _sq_get(squad_status_raw, "") if squad_status_raw != 0xFFFF else ""
 
             age_out = None if age_i < 0 else age_i
-            if age_out is not None and dev_arr is not None:
+            if age_out is not None and dev_arr is not None and dev_arr[3 * i] >= 0.0:
                 d_off = 3 * i
                 dp, gdp, pca = dev_arr[d_off], dev_arr[d_off + 1], dev_arr[d_off + 2]
             else:
@@ -707,7 +774,11 @@ def _rust_import_rows_and_count(
                 ca_i, pa_val, max(0, pa_val - ca_i), dp, gdp, pca,
                 prof_i, amb_i, pres_i, det_i, wr_i, nf_i, inj_i, cons_i, imp_i,
                 loyalty_i, adapt_i, sport_i, temper_i, controv_i, vers_i, dirt_i,
-                rep_curr, rep_home, rep_world, rep_bucket, club_rep,
+                None if rep_curr == MISSING else rep_curr,
+                None if rep_home == MISSING else rep_home,
+                None if rep_world == MISSING else rep_world,
+                None if (rep_bucket == 0xFFFF or rep_bucket < 0) else rep_bucket,
+                club_rep,
                 roles[bip_ri] if bip_ri < n_roles else "", round(sum_arr[j8 + 1] * 0.1, 1) if bip_ri < n_roles else 0.0,
                 roles[boop_ri] if boop_ri < n_roles else "", round(sum_arr[j8 + 3] * 0.1, 1) if boop_ri < n_roles else 0.0,
                 roles[pip_ri] if pip_ri < n_roles else "", round(sum_arr[j8 + 5] * 0.1, 1) if pip_ri < n_roles else 0.0,
@@ -813,23 +884,12 @@ def _try_rust_direct_sqlite_import(
     ctx = save._context
     managed_db_id_hint: int | None = None
     managed_uid_override: int | None = None
-    try:
-        if info.game == "FM27":
-            with ctx.section(SAVE_SUMMARY_SECTION) as ss:
-                sum_lay = find_layout(
-                    SaveSummaryLayout,
-                    SAVE_SUMMARY_SECTION,
-                    info.section_schemas.get(SAVE_SUMMARY_SECTION),
-                    build,
-                ).layout
-                structured = read_structured_summary(ss, sum_lay, build)
-                if structured is not None and structured.profiles:
-                    managed_db_id_hint = int(structured.profiles[0][2])
-    except Exception:
-        managed_db_id_hint = None
+    hint = _fast_managed_db_id_hint(save)
+    if hint is not None:
+        managed_db_id_hint = hint[0]
 
     if managed_db_id_hint is None:
-        # Non-FM27 or empty structured summary: use fmsave managed_clubs() as safe fallback
+        # Non-FM27, unemployed, or multi-manager career: use fmsave managed_clubs() as safe fallback
         mc = save.managed_clubs()
         if mc:
             managed_uid_override = int(mc[0].club_uid)
@@ -980,6 +1040,532 @@ def import_save(
     return info, count, managed_uid, club_name, nation_id, used_parser
 
 
+def _extract_raw_stats_py(save: Any, records: Iterable[Any] | None = None) -> tuple[array, array, int]:
+    """Python fallback: extract 56-field raw u16 season stats matrix for store.attach_stats_raw()."""
+    from compact_store import RAW_STATS_FIELDS
+
+    by_uid: dict[int, dict[str, list[Any]]] = {}
+    src = save.player_season_stats() if records is None else records
+    for st in src:
+        uid = int(getattr(st, "player_uid", 0) or 0)
+        if uid <= 0:
+            continue
+        kind_val = str(getattr(st.kind, "value", st.kind)).lower()
+        if kind_val in ("overall", "league", "cup", "continental", "calendar_year_overall"):
+            bucket = by_uid.setdefault(uid, {})
+            bucket.setdefault(kind_val, []).append(st)
+
+    uids_arr = array("q")
+    fields_arr = array("H")
+    for uid, kinds in by_uid.items():
+        ov = kinds.get("overall") or []
+        chosen = ov if sum(int(getattr(r, "minutes", 0) or 0) for r in ov) > 0 else None
+        if not chosen:
+            chosen = (kinds.get("league") or []) + (kinds.get("cup") or []) + (kinds.get("continental") or [])
+        if not chosen:
+            chosen = kinds.get("calendar_year_overall") or []
+        if not chosen and ov:
+            chosen = ov
+        if not chosen:
+            continue
+        mins_tot = sum(int(getattr(r, "minutes", 0) or 0) for r in chosen)
+        apps_tot = sum(int(getattr(r, "starts", 0) or 0) + int(getattr(r, "substitute_appearances", 0) or 0) for r in chosen)
+        if mins_tot <= 0 and apps_tot <= 0:
+            continue
+        row = [0] * 56
+        r_sum_x10 = 0.0
+        r_cnt = 0
+        has_npxg = False
+        for rec in chosen:
+            for fi, fname in enumerate(RAW_STATS_FIELDS):
+                if fname == "_rating_sum":
+                    continue
+                val = getattr(rec, fname, None)
+                if val is None:
+                    continue
+                if fname == "non_penalty_expected_goals":
+                    has_npxg = True
+                if fi in (13, 14, 15, 49):
+                    try:
+                        fv = float(val)
+                        if math.isfinite(fv):
+                            row[fi] += int(round(fv * 100.0))
+                    except (TypeError, ValueError):
+                        pass
+                elif fi == 54:
+                    try:
+                        fv = float(val)
+                        if math.isfinite(fv):
+                            row[fi] += int(round(fv * 10.0))
+                    except (TypeError, ValueError):
+                        pass
+                else:
+                    try:
+                        row[fi] += int(val)
+                    except (TypeError, ValueError):
+                        pass
+            ar = getattr(rec, "average_rating", None)
+            ra = int(getattr(rec, "rated_appearances", 0) or 0)
+            rec_apps = int(getattr(rec, "starts", 0) or 0) + int(getattr(rec, "substitute_appearances", 0) or 0)
+            r_w = ra if ra > 0 else rec_apps
+            if ar is not None and r_w > 0:
+                try:
+                    ar_f = float(ar)
+                    if math.isfinite(ar_f):
+                        r_sum_x10 += ar_f * 10.0 * r_w
+                        r_cnt += r_w
+                except (TypeError, ValueError):
+                    pass
+        if not has_npxg:
+            row[14] = row[13]
+        row[3] = max(0, min(65535, r_cnt))
+        row[4] = max(0, min(65535, int(round(r_sum_x10))))
+        uids_arr.append(uid)
+        for fi, v in enumerate(row):
+            if fi == 49:
+                fields_arr.append(max(-32768, min(32767, int(v))) & 0xFFFF)
+            else:
+                fields_arr.append(max(0, min(65535, int(v))))
+    return uids_arr, fields_arr, 10
+
+
+def _fast_managed_db_id_hint(save: Any) -> tuple[int, str] | None:
+    """Instant (~0.1 ms) FM27 structured-summary managed club lookup avoiding full save.managed_clubs() scan.
+
+    Returns (db_id, club_short_name) only for unambiguous single-manager employed careers.
+    """
+    try:
+        if str(getattr(save.info, "game", "")) != "FM27" or not hasattr(save, "_context"):
+            return None
+        from fmsave._layouts import SaveSummaryLayout, find_layout
+        from fmsave._save import read_structured_summary
+        from fmsave.readers._common import SAVE_SUMMARY_SECTION
+
+        info = save.info
+        with save._context.section(SAVE_SUMMARY_SECTION) as ss:
+            sum_lay = find_layout(
+                SaveSummaryLayout,
+                SAVE_SUMMARY_SECTION,
+                info.section_schemas.get(SAVE_SUMMARY_SECTION),
+                info.build,
+            ).layout
+            structured = read_structured_summary(ss, sum_lay, info.build)
+            if structured is not None and len(structured.profiles) == 1:
+                _mgr, club_short, db_id = structured.profiles[0]
+                db_id_i = int(db_id)
+                short_s = str(club_short or "").strip()
+                if db_id_i > 0 and short_s:
+                    return (db_id_i, short_s)
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_managed_club_from_hint(clubs: Sequence[Any], hint: tuple[int, str] | None) -> Any | None:
+    """Safely match (db_id, short_name) hint against unique_id/uid + short_name/name; require unique match."""
+    if hint is None:
+        return None
+    db_id, short_s = hint
+    short_cf = short_s.casefold()
+    matches = [
+        c for c in clubs
+        if (getattr(c, "unique_id", None) == db_id or int(getattr(c, "uid", -1)) == db_id)
+        and (
+            str(getattr(c, "short_name", "") or "").strip().casefold() == short_cf
+            or str(getattr(c, "name", "") or "").strip().casefold() == short_cf
+        )
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def import_save_to_compact_store(
+    p: Path,
+    expected_key: str,
+    include_stats: bool,
+    config: dict[str, Any],
+    reader: Any = core_analyze.fmsave,
+    *,
+    parser_mode: str | None = None,
+) -> tuple[Any, Any, int, int | None, str, int | None, str]:
+    """Import an FM save strictly in RAM into a transposed compressed FMCS09 CompactPlayerStore (zero disk writes).
+
+    Fast path: single game_db Zstd loan, ~0.1 ms structured-summary managed club lookup,
+    zero-tuple-roundtrip Rust decoder -> C-strided CompactPlayerStore builder, and single-read
+    embedded 56-field rANS-compressed full season statistics block (~90-120 KB).
+    """
+    from compact_store import CompactPlayerStore, pack_season_full_layout_blob
+
+    req_mode = str(parser_mode or config.get("save_parser_mode") or "rust").strip().lower()
+    if req_mode not in ("rust", "python"):
+        req_mode = "rust"
+
+    used_parser = "python"
+    store: Any = None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with core_analyze.open_save_in_memory(p, reader) as save:
+            info = save.info
+            can_try_rust = (
+                req_mode == "rust"
+                and hasattr(save, "_context")
+                and hasattr(save, "_container_index")
+            )
+
+            # Instant (~0.1 ms) managed club hint from SAVE_SUMMARY_SECTION before touching game_db
+            managed_hint = _fast_managed_db_id_hint(save)
+            managed_uid: int | None = None
+            club_name = ""
+            nation_id: int | None = None
+
+            if can_try_rust:
+                try:
+                    from fmsave._layouts import (
+                        ContractLayout,
+                        PersonBlockLayout,
+                        PlayerRecordLayout,
+                        SeasonStatsLayout,
+                        find_layout,
+                    )
+                    from fmsave.models.contracts import SquadStatus
+                    from fmsave.readers._common import GAME_DB_SECTION, SPAN_REGION
+                    from rust_bridge import (
+                        HAS_RUST_CORE,
+                        check_save_parser_compatibility,
+                        decode_save_players_rust,
+                        decode_season_stats_rust_with_frame,
+                        pack_save_layout_blob,
+                    )
+
+                    if not HAS_RUST_CORE:
+                        raise RuntimeError("Rust core unavailable")
+                    compat = check_save_parser_compatibility(core_analyze.fmsave, info)
+                    if not compat.get("compatible"):
+                        raise RuntimeError(compat.get("detail") or "Rust save decoder incompatible")
+
+                    schema = info.section_schemas.get(GAME_DB_SECTION)
+                    build = info.build
+                    p_lay = find_layout(PlayerRecordLayout, GAME_DB_SECTION, schema, build).layout
+                    per_lay = find_layout(PersonBlockLayout, GAME_DB_SECTION, schema, build).layout
+                    c_lay = find_layout(ContractLayout, GAME_DB_SECTION, schema, build).layout
+                    s_lay = find_layout(SeasonStatsLayout, SPAN_REGION, None, build).layout
+                    layout_blob = pack_save_layout_blob(p_lay, per_lay, c_lay)
+
+                    # Read season stats frame ONCE (reused for both basic cols & full 56-field FMCS09 block!)
+                    stats_by_pindex: dict[int, tuple[int, int, int, int, float | None]] = {}
+                    season_body: bytes | None = None
+                    if include_stats:
+                        stats_by_pindex, season_body = decode_season_stats_rust_with_frame(save, s_lay)
+
+                    # Hold ONE game_db loan across clubs + club_index + name_pools + decode_save_players_rust + club colors!
+                    ctx = save._context
+                    club_colors_blob = b""
+                    with ctx.section(GAME_DB_SECTION) as game_db:
+                        clubs = list(save.clubs())
+                        club_genders = {
+                            int(c.uid): g for c in clubs if (g := _club_gender_value(c)) is not None
+                        }
+                        club = _resolve_managed_club_from_hint(clubs, managed_hint)
+                        if club is not None:
+                            managed_uid = int(club.uid)
+                            club_name = club.name or ""
+                            nation_id = getattr(club, "nation_id", None)
+                        if managed_uid is None:
+                            managed = save.managed_clubs()
+                            managed_uid = managed[0].club_uid if managed else None
+                            club = next((c for c in clubs if c.uid == managed_uid), None)
+                            club_name = club.name if club is not None else ""
+                            nation_id = getattr(club, "nation_id", None)
+
+                        club_idx = ctx.club_index()
+                        name_pools = ctx.name_pools()
+                        rows_b, var_b, attr_b, pos_b, _dev_b, _age_b, _dense_b, count = decode_save_players_rust(
+                            game_db, name_pools, layout_blob, info.game_date, club_idx
+                        )
+                        try:
+                            from compact_store import pack_club_colors_blob, scan_club_colors_rust
+
+                            n_ctbl = int(getattr(club_idx, "table_row_count", 0) or 0)
+                            if n_ctbl > 0:
+                                cc_arr = scan_club_colors_rust(game_db, n_ctbl)
+                                club_colors_blob = pack_club_colors_blob(cc_arr, club_idx.uid_by_club_index)
+                        except Exception:
+                            club_colors_blob = b""
+
+                    squad_labels = {
+                        int(m.value): m.name.replace("_", " ").title()
+                        for m in SquadStatus
+                        if int(m.value) >= 0
+                    }
+                    meta = {
+                        "source_key": expected_key,
+                        "save_path": str(p),
+                        "save_name": p.name,
+                        "game": str(info.game),
+                        "build": str(info.build),
+                        "game_date": str(info.game_date),
+                        "managed_club_uid": "" if managed_uid is None else str(managed_uid),
+                        "managed_club_name": club_name,
+                        "managed_club_nation_id": "" if nation_id is None else str(nation_id),
+                        "player_count": str(count),
+                        "stats_ready": "1" if include_stats else "0",
+                        "full_stats_ready": "0",
+                        "parser_used": "rust",
+                    }
+                    store, pidx_arr, uid_arr = CompactPlayerStore.from_rust_decode(
+                        rows_b, var_b, attr_b, pos_b, count,
+                        clubs, club_genders, stats_by_pindex, squad_labels, meta,
+                    )
+                    del rows_b, var_b, attr_b, pos_b, stats_by_pindex
+                    if club_colors_blob:
+                        try:
+                            store.set_club_colors_blob(club_colors_blob)
+                        except Exception:
+                            pass
+                        del club_colors_blob
+                    if include_stats:
+                        attached_full = False
+                        if season_body:
+                            try:
+                                full_lay_blob = pack_season_full_layout_blob(s_lay)
+                                attached_full = store.attach_stats_frame(season_body, full_lay_blob, pidx_arr, uid_arr) >= 0
+                            except Exception:
+                                attached_full = False
+                        else:
+                            attached_full = True
+                        store.meta["full_stats_ready"] = "1" if attached_full else "0"
+                    del season_body, pidx_arr, uid_arr
+                    used_parser = "rust"
+                except Exception:
+                    if store is not None:
+                        store.close()
+                    store = None
+                    can_try_rust = False
+
+            if store is None:
+                clubs = list(save.clubs())
+                club_genders = {
+                    int(c.uid): g for c in clubs if (g := _club_gender_value(c)) is not None
+                }
+                club = _resolve_managed_club_from_hint(clubs, managed_hint)
+                if club is not None:
+                    managed_uid = int(club.uid)
+                    club_name = club.name or ""
+                    nation_id = getattr(club, "nation_id", None)
+                if managed_uid is None:
+                    managed = save.managed_clubs()
+                    managed_uid = managed[0].club_uid if managed else None
+                    club = next((c for c in clubs if c.uid == managed_uid), None)
+                    club_name = club.name if club is not None else ""
+                    nation_id = getattr(club, "nation_id", None)
+
+                players = save.players()
+                count = len(players)
+                season_recs = list(save.player_season_stats()) if include_stats else None
+                stats_map = _season_stats_py(save, season_recs) if include_stats else {}
+                base_rows = _player_db_rows_py(players, stats_map, club_genders)
+                rows_iter = base_rows
+                used_parser = "python"
+
+                meta = {
+                    "source_key": expected_key,
+                    "save_path": str(p),
+                    "save_name": p.name,
+                    "game": str(info.game),
+                    "build": str(info.build),
+                    "game_date": str(info.game_date),
+                    "managed_club_uid": "" if managed_uid is None else str(managed_uid),
+                    "managed_club_name": club_name,
+                    "managed_club_nation_id": "" if nation_id is None else str(nation_id),
+                    "player_count": str(count),
+                    "stats_ready": "1" if include_stats else "0",
+                    "full_stats_ready": "0",
+                    "parser_used": used_parser,
+                }
+                store = CompactPlayerStore.from_rows(rows_iter, meta)
+                try:
+                    from compact_store import pack_club_colors_blob, scan_club_colors_rust
+
+                    ctx_py = getattr(save, "_context", None)
+                    if ctx_py is not None:
+                        game_db_py = ctx_py.game_db()
+                        club_idx_py = ctx_py.club_index()
+                        n_ctbl_py = int(getattr(club_idx_py, "table_row_count", 0) or 0)
+                        if n_ctbl_py > 0 and game_db_py:
+                            cc_arr_py = scan_club_colors_rust(game_db_py, n_ctbl_py)
+                            cc_blob_py = pack_club_colors_blob(cc_arr_py, club_idx_py.uid_by_club_index)
+                            if cc_blob_py:
+                                store.set_club_colors_blob(cc_blob_py)
+                except Exception:
+                    pass
+                if include_stats:
+                    attached_full = False
+                    try:
+                        u_arr, f_arr, r_sc = _extract_raw_stats_py(save, season_recs)
+                        if len(u_arr) > 0:
+                            attached_full = store.attach_stats_raw(u_arr, f_arr, r_sc) >= 0
+                        else:
+                            attached_full = True
+                    except Exception:
+                        attached_full = False
+                    store.meta["full_stats_ready"] = "1" if attached_full else "0"
+
+    if source_key(p, reader) != expected_key:
+        if store is not None:
+            store.close()
+        raise OSError(f"Save changed during import: {p}")
+    return store, info, count, managed_uid, club_name, nation_id, used_parser
+
+
+def fetch_season_stats_map(
+    path: Path,
+    expected_source_key: str,
+    *,
+    parser_mode: str = "rust",
+    reader: Any = core_analyze.fmsave,
+) -> dict[int, tuple[int, int, int, int, float | None]]:
+    """Read per-player season stats from a save strictly in memory (zero disk writes)."""
+    if not path.is_file() or source_key(path, reader) != expected_source_key:
+        raise ValueError("Reload the save to read season statistics for this version.")
+    out: dict[int, tuple[int, int, int, int, float | None]] = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with core_analyze.open_save_in_memory(path, reader) as save:
+            used_rust = False
+            if str(parser_mode).lower() == "rust" and hasattr(save, "_context") and hasattr(save, "_container_index"):
+                try:
+                    from fmsave._layouts import SeasonStatsLayout, find_layout
+                    from fmsave.readers._common import SPAN_REGION
+                    from rust_bridge import HAS_RUST_CORE, decode_season_stats_rust
+
+                    if HAS_RUST_CORE:
+                        s_lay = find_layout(SeasonStatsLayout, SPAN_REGION, None, save.info.build).layout
+                        p_stats = decode_season_stats_rust(save, s_lay)
+                        records = save._context.player_records()
+                        uids = records.uids
+                        pidxs = records.pindexes
+                        amb = records.ambiguous_positions
+                        for pos, pidx in enumerate(pidxs):
+                            if pos in amb:
+                                continue
+                            st = p_stats.get(int(pidx))
+                            if st is not None:
+                                caps, apps, goals, assists, avg_r = st
+                                out[int(uids[pos])] = (
+                                    int(caps),
+                                    int(apps),
+                                    int(goals),
+                                    int(assists),
+                                    round(float(avg_r), 2) if avg_r is not None else None,
+                                )
+                        used_rust = True
+                except Exception:
+                    used_rust = False
+            if not used_rust:
+                stats = _season_stats_py(save)
+                for uid, v in stats.items():
+                    out[int(uid)] = (
+                        int(v["caps"]),
+                        int(v["apps"]),
+                        int(v["goals"]),
+                        int(v["assists"]),
+                        round(float(v["avg_rating"]), 2) if v["avg_rating"] is not None else None,
+                    )
+    if source_key(path, reader) != expected_source_key:
+        raise ValueError("The save changed while reading season statistics. Reload the save.")
+    return out
+
+
+def attach_full_season_stats_to_store(
+    store: Any,
+    path: Path,
+    expected_source_key: str,
+    *,
+    parser_mode: str = "rust",
+    reader: Any = core_analyze.fmsave,
+) -> bool:
+    """Upgrade a lazy-loaded (stats_ready=='0') CompactPlayerStore with both basic + full 56-field stats in RAM."""
+    if not path.is_file() or source_key(path, reader) != expected_source_key:
+        raise ValueError("Reload the save to read season statistics for this version.")
+    from compact_store import pack_season_full_layout_blob
+
+    basic_out: dict[int, tuple[int, int, int, int, float | None]] = {}
+    rust_frame_payload: tuple[bytes, bytes, array, array] | None = None
+    py_raw_payload: tuple[array, array, int] | None = None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with core_analyze.open_save_in_memory(path, reader) as save:
+            used_rust = False
+            if str(parser_mode).lower() == "rust" and hasattr(save, "_context") and hasattr(save, "_container_index"):
+                try:
+                    from fmsave._layouts import SeasonStatsLayout, find_layout
+                    from fmsave.readers._common import SPAN_REGION
+                    from rust_bridge import HAS_RUST_CORE, decode_season_stats_rust_with_frame
+
+                    if HAS_RUST_CORE:
+                        s_lay = find_layout(SeasonStatsLayout, SPAN_REGION, None, save.info.build).layout
+                        p_stats, season_body = decode_season_stats_rust_with_frame(save, s_lay)
+                        records = save._context.player_records()
+                        uids = records.uids
+                        pidxs = records.pindexes
+                        amb = records.ambiguous_positions
+                        pidx_arr = array("I")
+                        suid_arr = array("q")
+                        for pos, pidx in enumerate(pidxs):
+                            if pos in amb:
+                                continue
+                            pi = int(pidx)
+                            su = int(uids[pos])
+                            pidx_arr.append(pi & 0xFFFFFFFF)
+                            suid_arr.append(su)
+                            st = p_stats.get(pi)
+                            if st is not None:
+                                caps, apps, goals, assists, avg_r = st
+                                basic_out[su] = (
+                                    int(caps),
+                                    int(apps),
+                                    int(goals),
+                                    int(assists),
+                                    round(float(avg_r), 2) if avg_r is not None else None,
+                                )
+                        if season_body and len(pidx_arr) > 0:
+                            full_lay_blob = pack_season_full_layout_blob(s_lay)
+                            rust_frame_payload = (season_body, full_lay_blob, pidx_arr, suid_arr)
+                        used_rust = True
+                except Exception:
+                    used_rust = False
+                    rust_frame_payload = None
+                    basic_out.clear()
+            if not used_rust or rust_frame_payload is None:
+                py_recs = list(save.player_season_stats())
+                if not basic_out:
+                    stats = _season_stats_py(save, py_recs)
+                    for uid, v in stats.items():
+                        basic_out[int(uid)] = (
+                            int(v["caps"]),
+                            int(v["apps"]),
+                            int(v["goals"]),
+                            int(v["assists"]),
+                            round(float(v["avg_rating"]), 2) if v["avg_rating"] is not None else None,
+                        )
+                if rust_frame_payload is None:
+                    u_arr, f_arr, r_sc = _extract_raw_stats_py(save, py_recs)
+                    if len(u_arr) > 0:
+                        py_raw_payload = (u_arr, f_arr, r_sc)
+    if source_key(path, reader) != expected_source_key:
+        raise ValueError("The save changed while reading season statistics. Reload the save.")
+    attached = False
+    if rust_frame_payload is not None:
+        sb_body, lay_blob, pidx_arr, suid_arr = rust_frame_payload
+        attached = store.attach_stats_frame(sb_body, lay_blob, pidx_arr, suid_arr) >= 0
+    if not attached and py_raw_payload is not None:
+        u_arr, f_arr, r_sc = py_raw_payload
+        attached = store.attach_stats_raw(u_arr, f_arr, r_sc) >= 0
+    store.update_season_stats(basic_out)
+    has_no_stats = (rust_frame_payload is None and py_raw_payload is None)
+    store.meta["full_stats_ready"] = "1" if (attached or has_no_stats) else "0"
+    return attached
+
+
 def ensure_season_stats_db(conn: sqlite3.Connection, meta: dict[str, str], parser_mode: str = "rust") -> None:
     if meta.get("stats_ready") != "0":
         return
@@ -1035,7 +1621,623 @@ def ensure_season_stats_db(conn: sqlite3.Connection, meta: dict[str, str], parse
     conn.execute("UPDATE meta SET value='1' WHERE key='stats_ready'")
 
 
+# Well-known FM editor database IDs -> official league names (for loaded domestic leagues)
+COMPETITION_DB_NAMES: dict[int, str] = {
+    1: "Belgian Pro League",
+    2: "Challenger Pro League",
+    7: "Austrian Bundesliga",
+    10: "Danish Superliga",
+    11: "Premier League",
+    12: "EFL Championship",
+    13: "EFL League One",
+    14: "EFL League Two",
+    15: "National League",
+    16: "Ligue 1",
+    17: "Ligue 2",
+    18: "Championnat National",
+    22: "Bundesliga",
+    23: "2. Bundesliga",
+    24: "3. Liga",
+    29: "Eredivisie",
+    30: "Eerste Divisie",
+    32: "Serie A",
+    33: "Serie B",
+    35: "Eliteserien",
+    40: "MLS",
+    45: "Scottish Premiership",
+    46: "Scottish Championship",
+    48: "Allsvenskan",
+    60: "Liga Portugal",
+    61: "Liga Portugal 2",
+    67: "La Liga",
+    68: "La Liga 2",
+    100: "Liga Profesional Argentina",
+    102423: "Brasileirão Série A",
+    102424: "Brasileirão Série B",
+    129550: "HNL (Croatia)",
+    129557: "Greek Super League",
+    129650: "Ekstraklasa",
+    130138: "Czech First League",
+    130286: "Süper Lig",
+    130287: "1. Lig (Turkey)",
+    1301417: "Swiss Super League",
+    130750: "Liga MX",
+    135992: "Saudi Pro League",
+    136407: "K League 1",
+    150000: "A-League Men",
+    230001: "J1 League",
+}
+
+_CONTINENTAL_COMP_DB_IDS: frozenset[int] = frozenset({
+    1301394,     # UEFA Champions League
+    1301396,     # UEFA Europa League
+    31051584,    # UEFA Conference League
+    104552,      # UEFA Super Cup
+    214404,      # UEFA Youth League
+    2000179924,  # UEFA Women's Champions League
+    102415,      # Copa Libertadores
+    102419,      # Copa Sudamericana
+    127286,      # AFC Champions League Elite
+    127299,      # CAF Champions League
+    100025,      # CONCACAF Champions Cup
+    104555,      # FIFA Club World Cup
+})
+
+_CLUB_META_REC_STRUCT = struct.Struct("<qiibhhhqqqBBhBiBBII")
+_CLUB_COLOR_NONE = 0xFF000000
+_LIVE_PTS_NONE = -32768  # i16::MIN sentinel so valid negative points deductions (-1, -5, -10) display cleanly!
+
+
+def _pack_mgr_scan_layout_blob(
+    staff_lay: Any,
+    contract_lay: Any,
+    person_lay: Any,
+    team_lay: Any,
+    clock_year: int,
+    target_job: int = 16,
+) -> bytes | None:
+    if staff_lay.job_offset is None:
+        return None
+    tag = bytes(contract_lay.tag)
+    offer_off = -1 if staff_lay.offer_marker_offset is None else int(staff_lay.offer_marker_offset)
+    pers_lo, pers_hi = person_lay.personality_range
+    return (
+        struct.pack("<B", len(tag))
+        + tag
+        + struct.pack(
+            "<iiiiiiiiBBIHHHHHHBIIIHBBBHBHHhHHIIIH",
+            int(contract_lay.selector_offset),
+            int(contract_lay.team_id_offset),
+            int(contract_lay.wage_offset),
+            int(staff_lay.job_offset),
+            offer_off,
+            int(staff_lay.uid_offset),
+            int(staff_lay.uid_copy_offset),
+            int(staff_lay.kind_offset),
+            int(staff_lay.staff_kind) & 0xFF,
+            int(target_job) & 0xFF,
+            int(staff_lay.allocated_uid_minimum),
+            int(staff_lay.entry_count_offset),
+            int(staff_lay.entry_bytes),
+            int(staff_lay.ability_base_offset),
+            int(staff_lay.current_ability_offset),
+            int(staff_lay.potential_ability_offset),
+            int(staff_lay.sentinel_offset),
+            int(staff_lay.sentinel_value) & 0xFF,
+            int(staff_lay.contract_header_search_bytes),
+            int(staff_lay.person_block_offset_after_tag),
+            int(staff_lay.person_block_search_bytes),
+            int(person_lay.personality_offset_from_birth),
+            int(person_lay.personality_count) & 0xFF,
+            int(pers_lo) & 0xFF,
+            int(pers_hi) & 0xFF,
+            int(person_lay.date_zero_bytes_offset_from_birth),
+            int(person_lay.date_zero_bytes_count) & 0xFF,
+            int(person_lay.nation_id_offset_from_birth),
+            int(person_lay.legal_name_offset_from_block_start),
+            int(person_lay.trait_bits_offset_from_block_start),
+            int(person_lay.legal_name_length_min),
+            int(person_lay.legal_name_length_max),
+            int(person_lay.name_id_limit),
+            int(staff_lay.discovery_selector_maximum),
+            int(team_lay.team_id_range[1]),
+            int(clock_year),
+        )
+    )
+
+
+def build_fallback_clubs_meta_blob(managed_club_uid: int | None) -> bytes:
+    """Minimal fallback ClubMetaBlock for exported .db saves (preserves ★ managed club badge without .fm file)."""
+    if managed_club_uid is None:
+        return struct.pack("<I", 0)
+    i64_min = -(1 << 63)
+    pack_rec = _CLUB_META_REC_STRUCT.pack
+    empty_s = b"\x00\x00"
+    return (
+        struct.pack("<I", 1)
+        + pack_rec(
+            int(managed_club_uid), -1, -1, -1, -1, -1, _LIVE_PTS_NONE,
+            i64_min, i64_min, i64_min, 0, 0, -1, 255, -1, 1, 0,
+            _CLUB_COLOR_NONE, _CLUB_COLOR_NONE,
+        )
+        + empty_s * 6
+    )
+
+
+def build_clubs_meta_blob(
+    path: Path | None,
+    expected_source_key: str,
+    *,
+    managed_club_uid: int | None = None,
+    reader: Any = core_analyze.fmsave,
+) -> bytes:
+    """Extract rich club metadata (clubs, Rust-scanned senior head managers, nations, senior leagues,
+    finances & facilities) in ONE game_db decompression pass and return packed ClubMetaBlock bytes."""
+    from compact_store import scan_club_colors_rust, scan_club_managers_rust
+
+    if path is None or not path.is_file() or path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+        return b""
+    if expected_source_key and source_key(path, reader) != expected_source_key:
+        return b""
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with core_analyze.open_save_in_memory(path, reader) as save:
+            info = save.info
+            game_date = getattr(info, "game_date", None)
+            clock_year = int(getattr(game_date, "year", 2026) or 2026)
+            game_month = int(getattr(game_date, "month", 12) or 12)
+            game_day = int(getattr(game_date, "day", 31) or 31)
+            ctx = getattr(save, "_context", None)
+
+            human_mgr_by_club: dict[int, str] = {}
+            managers_by_club: dict[int, tuple[str, int, int, int]] = {}  # club_uid -> (name, ca, age, nation_id)
+            clubs_list: list[Any] = []
+            comp_db_by_cid: dict[int, int] = {}
+            fin_by_club: dict[int, tuple[int, int, int]] = {}
+            fac_by_club: dict[int, tuple[int, int]] = {}
+            league_by_club: dict[int, tuple[str, int, int]] = {}
+            colors_by_club: dict[int, tuple[int, int]] = {}
+
+            try:
+                from qt_ui.columns import nation_display_name as _nat_disp_fn
+            except Exception:
+                _nat_disp_fn = None
+
+            def _resolve_nat_name(nid: int) -> tuple[str, str]:
+                nkey = core_analyze.nation_svg_key(nid)
+                nname = _nat_disp_fn(nkey) if (_nat_disp_fn is not None and nkey and nkey != "XX") else ""
+                if not nname or nname == nkey:
+                    nname = core_analyze.nation_label(nid) or nkey or ""
+                return nname, nkey
+
+            def _extract_all(game_db: bytes | None) -> None:
+                nonlocal clubs_list, comp_db_by_cid
+                # 1. Human managed clubs
+                try:
+                    for mc in save.managed_clubs():
+                        if mc.club_uid is not None:
+                            human_mgr_by_club[int(mc.club_uid)] = str(getattr(mc, "manager_name", "") or "").strip()
+                except Exception:
+                    pass
+
+                # 2. Club index, competition_index & Rust parallel senior head-manager scan
+                if ctx is not None and game_db is not None:
+                    from fmsave._layouts import (
+                        ContractLayout,
+                        PersonBlockLayout,
+                        StaffLayout,
+                        TeamListLayout,
+                        find_layout,
+                    )
+                    from fmsave.readers._common import GAME_DB_SECTION
+
+                    schema = info.section_schemas.get(GAME_DB_SECTION)
+                    build = info.build
+                    club_idx = ctx.club_index()
+                    clubs_list = list(club_idx.clubs)
+                    try:
+                        n_ctbl = int(getattr(club_idx, "table_row_count", 0) or 0)
+                        if n_ctbl > 0:
+                            cc_arr = scan_club_colors_rust(game_db, n_ctbl)
+                            n_pairs = len(cc_arr) // 2
+                            for cidx_k, cuid_v in club_idx.uid_by_club_index.items():
+                                idx_i = int(cidx_k)
+                                if 0 <= idx_i < n_pairs:
+                                    bg_c = int(cc_arr[idx_i * 2])
+                                    fg_c = int(cc_arr[idx_i * 2 + 1])
+                                    if bg_c != _CLUB_COLOR_NONE:
+                                        colors_by_club[int(cuid_v)] = (bg_c, fg_c)
+                    except Exception:
+                        pass
+                    try:
+                        cidx_comp = ctx.competition_index()
+                        comp_db_by_cid = {int(k): int(v) for k, v in cidx_comp.database_id_by_competition_id.items()}
+                    except Exception:
+                        comp_db_by_cid = {}
+                    try:
+                        staff_lay = find_layout(StaffLayout, GAME_DB_SECTION, schema, build).layout
+                        contract_lay = find_layout(ContractLayout, GAME_DB_SECTION, schema, build).layout
+                        person_lay = find_layout(PersonBlockLayout, GAME_DB_SECTION, schema, build).layout
+                        team_lay = find_layout(TeamListLayout, GAME_DB_SECTION, schema, build).layout
+                        lay_blob = _pack_mgr_scan_layout_blob(
+                            staff_lay, contract_lay, person_lay, team_lay, clock_year, target_job=16
+                        )
+                        if lay_blob is not None:
+                            name_pools = ctx.name_pools()
+                            prec = ctx.player_records()
+
+                            team_ids_arr = array("I")
+                            team_cuids_arr = array("I")
+                            team_slots_b = bytearray()
+                            for tid, (cuid, slot) in club_idx.team_to_club.items():
+                                if 0 <= int(tid) <= 0xFFFFFFFF and 0 <= int(cuid) <= 0xFFFFFFFF:
+                                    team_ids_arr.append(int(tid))
+                                    team_cuids_arr.append(int(cuid))
+                                    team_slots_b.append(max(0, min(255, int(slot))))
+
+                            spans_arr = array("I")
+                            for sp in club_idx.record_spans[:-1]:
+                                spans_arr.append(max(0, int(sp.record_start)) & 0xFFFFFFFF)
+                                spans_arr.append(max(0, int(sp.record_end)) & 0xFFFFFFFF)
+
+                            raw_pidxs = set(prec.pindexes)
+                            amb_pidxs = getattr(prec, "ambiguous_pindexes", None)
+                            if amb_pidxs:
+                                raw_pidxs.update(amb_pidxs)
+                            pidxs_sorted = sorted(int(px) for px in raw_pidxs if 0 <= int(px) <= 0xFFFFFFFF)
+                            pidxs_arr = array("I", pidxs_sorted)
+                            raw_mgrs = scan_club_managers_rust(
+                                game_db,
+                                team_ids_arr,
+                                team_cuids_arr,
+                                bytes(team_slots_b),
+                                spans_arr,
+                                pidxs_arr,
+                                lay_blob,
+                            )
+                            fn_pool = name_pools.first_names
+                            sn_pool = name_pools.surnames
+                            cn_pool = name_pools.common_names
+
+                            def _safe_pool_name(pool_obj: Any, idx_v: int) -> str | None:
+                                try:
+                                    return pool_obj.name_at(game_db, idx_v)
+                                except Exception:
+                                    return None
+
+                            for cuid, (tslot, ca, _pa, nid, byear, bdoy, _wage, fid, sid, cid, lname) in raw_mgrs.items():
+                                if tslot != 0:
+                                    continue
+                                cname = None
+                                if cid != 0xFFFFFFFF:
+                                    for pool in (cn_pool, fn_pool, sn_pool):
+                                        cname = _safe_pool_name(pool, cid)
+                                        if cname:
+                                            break
+                                if cname:
+                                    full_nm = cname
+                                else:
+                                    fn = _safe_pool_name(fn_pool, fid) if fid != 0xFFFFFFFF else None
+                                    sn = _safe_pool_name(sn_pool, sid) if sid != 0xFFFFFFFF else None
+                                    parts = [p for p in (fn, sn) if p]
+                                    full_nm = " ".join(parts) if parts else lname
+                                if not full_nm:
+                                    continue
+                                if 1920 <= byear <= clock_year:
+                                    if 1 <= bdoy <= 366:
+                                        try:
+                                            bdate = dt.date(byear, 1, 1) + dt.timedelta(days=bdoy - 1)
+                                            age = clock_year - byear - (1 if (game_month, game_day) < (bdate.month, bdate.day) else 0)
+                                        except ValueError:
+                                            age = clock_year - byear
+                                    else:
+                                        age = clock_year - byear
+                                    age_b = age if 18 <= age <= 95 else 255
+                                else:
+                                    age_b = 255
+                                managers_by_club[cuid] = (full_nm, ca, age_b, nid)
+                    except Exception:
+                        pass
+                else:
+                    clubs_list = list(save.clubs())
+
+                # 3. Finances & Facilities (loaded playable league clubs)
+                try:
+                    for fin in save.finances():
+                        if fin.club_uid is None:
+                            continue
+                        cu = int(fin.club_uid)
+                        bal = int(fin.balance) if fin.balance is not None else -(1 << 63)
+                        tbud = int(fin.transfer_budget_remaining) if fin.transfer_budget_remaining is not None else -(1 << 63)
+                        wbud = int(fin.wage_budget_weekly) if fin.wage_budget_weekly is not None else -(1 << 63)
+                        fin_by_club[cu] = (bal, tbud, wbud)
+                except Exception:
+                    pass
+
+                try:
+                    for fac in save.facilities():
+                        if fac.club_uid is None:
+                            continue
+                        ac = getattr(getattr(fac, "academy_coaching", None), "raw", 0) or 0
+                        yr = getattr(getattr(fac, "youth_recruitment", None), "raw", 0) or 0
+                        fac_by_club[int(fac.club_uid)] = (max(0, min(255, int(ac))), max(0, min(255, int(yr))))
+                except Exception:
+                    pass
+
+                # 4. Senior Active Leagues / League Tables & Fixtures (team_slot == 0 ONLY!)
+                club_nat_map: dict[int, int] = {
+                    int(c.uid): int(c.nation_id)
+                    for c in clubs_list
+                    if getattr(c, "nation_id", None) is not None
+                }
+                try:
+                    def _league_label(cid: int, member_clubs: Iterable[int]) -> str | None:
+                        db_id = comp_db_by_cid.get(cid)
+                        if db_id is not None:
+                            if db_id in _CONTINENTAL_COMP_DB_IDS:
+                                return None
+                            known = COMPETITION_DB_NAMES.get(db_id)
+                            if known:
+                                return known
+                        nat_counts: dict[int, int] = {}
+                        for mcu in member_clubs:
+                            nid = club_nat_map.get(mcu)
+                            if nid is not None:
+                                nat_counts[nid] = nat_counts.get(nid, 0) + 1
+                        if nat_counts:
+                            top_nid, top_cnt = max(nat_counts.items(), key=lambda kv: kv[1])
+                            tot_m = sum(nat_counts.values())
+                            if top_cnt * 2 >= tot_m:
+                                nat_lbl, _ = _resolve_nat_name(top_nid)
+                                if nat_lbl:
+                                    tag = f"#{db_id}" if db_id is not None else f"#{cid}"
+                                    return f"{nat_lbl} League ({tag})"
+                        return None
+
+                    # Track senior-team fixtures per (competition_id, season_start_year)
+                    comp_by_season: dict[tuple[int, int], dict[int, int]] = {}
+                    try:
+                        for fx in save.fixtures():
+                            cid = getattr(fx, "competition_id", None)
+                            if cid is None:
+                                continue
+                            ci_i = int(cid)
+                            sy = int(getattr(fx, "season_start_year", 0) or 0)
+                            hs = getattr(fx, "home_team_slot", 0)
+                            aws = getattr(fx, "away_team_slot", 0)
+                            # Skip youth/reserve matches (team_slot != 0)
+                            if (hs is not None and int(hs) != 0) or (aws is not None and int(aws) != 0):
+                                continue
+                            m = comp_by_season.setdefault((ci_i, sy), {})
+                            for cu in (getattr(fx, "home_club_uid", None), getattr(fx, "away_club_uid", None)):
+                                if cu is not None:
+                                    cu_i = int(cu)
+                                    m[cu_i] = m.get(cu_i, 0) + 1
+                    except Exception:
+                        pass
+
+                    # Pick one active senior domestic season per competition (>= 8 clubs and avg >= 10 games/club),
+                    # preferring latest active season sy <= clock_year so a single future-season fixture never drops current season!
+                    best_season_per_comp: dict[int, tuple[tuple[int, int, int], dict[int, int]]] = {}
+                    for (ci_i, sy), cmap in comp_by_season.items():
+                        n_c = len(cmap)
+                        if n_c < 8:
+                            continue
+                        tot_g = sum(cmap.values())
+                        if (tot_g / max(1, n_c)) < 10.0:
+                            continue
+                        rank_k = (1 if sy <= clock_year else 0, sy, tot_g)
+                        prev_s = best_season_per_comp.get(ci_i)
+                        if prev_s is None or rank_k > prev_s[0]:
+                            best_season_per_comp[ci_i] = (rank_k, cmap)
+
+                    club_best_league: dict[int, tuple[int, int, str]] = {}  # club_uid -> (games, cid, label)
+                    for ci_i, (_rk, cmap) in best_season_per_comp.items():
+                        lbl = _league_label(ci_i, cmap.keys())
+                        if not lbl:
+                            continue
+                        db_id = comp_db_by_cid.get(ci_i)
+                        is_known = 1 if (db_id is not None and db_id in COMPETITION_DB_NAMES) else 0
+                        for cu_i, gcnt in cmap.items():
+                            prev = club_best_league.get(cu_i)
+                            if prev is None or (gcnt, is_known) > (prev[0], 1 if (comp_db_by_cid.get(prev[1]) in COMPETITION_DB_NAMES) else 0):
+                                club_best_league[cu_i] = (gcnt, ci_i, lbl)
+
+                    club_best_cid: dict[int, int] = {}
+                    for cu_i, (_gc, ci_i, lbl) in club_best_league.items():
+                        league_by_club[cu_i] = (lbl, -1, _LIVE_PTS_NONE)
+                        club_best_cid[cu_i] = ci_i
+
+                    # Enrich with live league_tables positions & points (prefer most progressed/complete senior table!)
+                    live_table_rank: dict[int, tuple[int, int]] = {}
+                    try:
+                        for lt in save.league_tables():
+                            rows = getattr(lt, "rows", ()) or ()
+                            if len(rows) < 6:
+                                continue
+                            # Filter strictly to senior rows (team_slot == 0)
+                            sr_rows = [
+                                r for r in rows
+                                if getattr(r, "club_uid", None) is not None
+                                and (getattr(r, "team_slot", 0) is None or int(getattr(r, "team_slot", 0)) == 0)
+                            ]
+                            if len(sr_rows) < 6 or len(sr_rows) * 2 < len(rows):
+                                continue
+                            cid_raw = getattr(lt, "competition_id", None)
+                            cid_i = int(cid_raw) if cid_raw is not None else -1
+                            # Always reject continental/international competitions even when competition_name is populated
+                            if cid_i >= 0 and comp_db_by_cid.get(cid_i) in _CONTINENTAL_COMP_DB_IDS:
+                                continue
+                            member_cuids = [int(r.club_uid) for r in sr_rows]
+                            lbl = getattr(lt, "competition_name", None) or (
+                                _league_label(cid_i, member_cuids) if cid_i >= 0 else None
+                            )
+                            if not lbl:
+                                continue
+                            max_played = max((int(getattr(r, "played", 0) or 0) for r in sr_rows), default=0)
+                            t_rank = (max_played, len(sr_rows))
+                            for r in sr_rows:
+                                cu_i = int(r.club_uid)
+                                pos_raw = getattr(r, "position", None)
+                                pos_v = int(pos_raw) if (pos_raw is not None and 1 <= int(pos_raw) <= 200) else -1
+                                pts_raw = getattr(r, "points", None)
+                                pts_v = max(-32767, min(32767, int(pts_raw))) if (pos_v > 0 and pts_raw is not None) else _LIVE_PTS_NONE
+                                existing = league_by_club.get(cu_i)
+                                if existing is not None:
+                                    # Stamp/upgrade live pos/pts only when table matches the club's senior domestic league
+                                    if cid_i >= 0 and club_best_cid.get(cu_i) == cid_i and pos_v > 0:
+                                        prev_rk = live_table_rank.get(cu_i)
+                                        if prev_rk is None or t_rank >= prev_rk:
+                                            league_by_club[cu_i] = (existing[0], pos_v, pts_v)
+                                            live_table_rank[cu_i] = t_rank
+                                elif len(sr_rows) >= 8:
+                                    league_by_club[cu_i] = (lbl, pos_v, pts_v)
+                                    if cid_i >= 0:
+                                        club_best_cid[cu_i] = cid_i
+                                    if pos_v > 0:
+                                        live_table_rank[cu_i] = t_rank
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+            if ctx is not None:
+                from fmsave.readers._common import GAME_DB_SECTION
+
+                if getattr(ctx, "_competition_names", None) is None:
+                    try:
+                        ctx._competition_names = {}
+                    except Exception:
+                        pass
+                # Hold ONE single game_db section loan across ALL steps (no 4x re-decompression!)
+                with ctx.section(GAME_DB_SECTION) as game_db:
+                    _extract_all(game_db)
+            else:
+                _extract_all(None)
+
+            # 5. Pack flat binary ClubMetaBlock for Rust
+            i64_min = -(1 << 63)
+            parts: list[bytes] = [struct.pack("<I", len(clubs_list))]
+            pack_rec = _CLUB_META_REC_STRUCT.pack
+            pack_u16 = struct.Struct("<H").pack
+
+            def _pstr(s: str) -> bytes:
+                b = (s or "").encode("utf-8", errors="replace")[:65535]
+                return pack_u16(len(b)) + b
+
+            nat_cache: dict[int, tuple[str, str]] = {}
+            for c in clubs_list:
+                cuid = int(c.uid)
+                rep = int(c.reputation) if getattr(c, "reputation", None) is not None else -1
+                nid_raw = getattr(c, "nation_id", None)
+                nid = int(nid_raw) if nid_raw is not None else -1
+                if nid >= 0:
+                    nm_pair = nat_cache.get(nid)
+                    if nm_pair is None:
+                        nm_pair = _resolve_nat_name(nid)
+                        nat_cache[nid] = nm_pair
+                    nat_name, nat_key = nm_pair
+                else:
+                    nat_name, nat_key = "", ""
+
+                g_val = _club_gender_value(c)
+                gender = -1 if g_val is None else int(g_val)
+                last_pos_raw = getattr(c, "last_league_position", None)
+                last_pos = int(last_pos_raw) if (last_pos_raw is not None and 1 <= int(last_pos_raw) <= 200) else -1
+
+                lg_info = league_by_club.get(cuid)
+                if lg_info is not None:
+                    lg_name, live_pos, live_pts = lg_info
+                else:
+                    lg_name, live_pos, live_pts = "", -1, _LIVE_PTS_NONE
+
+                bal, tbud, wbud = fin_by_club.get(cuid, (i64_min, i64_min, i64_min))
+                ac, yr = fac_by_club.get(cuid, (0, 0))
+
+                is_human = cuid in human_mgr_by_club
+                if managed_club_uid is not None:
+                    is_managed = cuid == int(managed_club_uid)
+                else:
+                    is_managed = is_human and len(human_mgr_by_club) == 1
+                if is_human or is_managed:
+                    is_human = True
+                    mgr_name = human_mgr_by_club.get(cuid) or "Human Manager"
+                    mgr_ca, mgr_age, mgr_nid = -1, 255, -1
+                elif cuid in managers_by_club:
+                    mgr_name, mgr_ca, mgr_age, mgr_nid = managers_by_club[cuid]
+                else:
+                    mgr_name, mgr_ca, mgr_age, mgr_nid = "", -1, 255, -1
+
+                flags_b = (
+                    (1 if is_managed else 0)
+                    | (2 if (lg_name or bal != i64_min) else 0)
+                    | (4 if is_human else 0)
+                )
+                bg_rgb, fg_rgb = colors_by_club.get(cuid, (_CLUB_COLOR_NONE, _CLUB_COLOR_NONE))
+                parts.append(pack_rec(
+                    cuid, rep, nid, gender, last_pos, live_pos, live_pts,
+                    bal, tbud, wbud, ac, yr, mgr_ca, mgr_age, mgr_nid, flags_b, 0,
+                    bg_rgb, fg_rgb,
+                ))
+                parts.append(_pstr(str(getattr(c, "name", "") or "")))
+                parts.append(_pstr(str(getattr(c, "short_name", "") or "")))
+                parts.append(_pstr(nat_name))
+                parts.append(_pstr(nat_key))
+                parts.append(_pstr(lg_name))
+                parts.append(_pstr(mgr_name))
+
+            return b"".join(parts)
+
+
+def attach_clubs_meta_to_store(
+    store: Any,
+    path: Path | None,
+    expected_source_key: str,
+    *,
+    managed_club_uid: int | None = None,
+    reader: Any = core_analyze.fmsave,
+) -> int:
+    """Attach rich club metadata blob to Rust FmStore (minimal fallback ONLY for .db saves)."""
+    if path is None or path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+        fb = build_fallback_clubs_meta_blob(managed_club_uid)
+        return store.attach_clubs_meta(fb)
+    blob = build_clubs_meta_blob(
+        path,
+        expected_source_key,
+        managed_club_uid=managed_club_uid,
+        reader=reader,
+    )
+    if not blob:
+        return -1
+    return store.attach_clubs_meta(blob)
+
+
 def main(args: list[str]) -> int:
+    if args and args[0] == "--clubs-meta-pipe" and len(args) >= 2:
+        sys.dont_write_bytecode = bool(sys.flags.dont_write_bytecode)
+        raw_out = sys.stdout.buffer
+        sys.stdout = sys.stderr
+        save_p = Path(args[1]).expanduser()
+        exp_key = args[2] if len(args) >= 3 else ""
+        mc_raw = args[3] if len(args) >= 4 else "-1"
+        mc_uid = int(mc_raw) if (mc_raw.lstrip("-").isdigit() and int(mc_raw) >= 0) else None
+        if save_p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+            blob = build_fallback_clubs_meta_blob(mc_uid)
+        else:
+            if not save_p.is_file():
+                print("Save file not found on disk. Reload the save to inspect Clubs.", file=sys.stderr)
+                return 2
+            if exp_key and source_key(save_p, core_analyze.fmsave) != exp_key:
+                print("The save file changed on disk. Reload the save to inspect Clubs.", file=sys.stderr)
+                return 2
+            blob = build_clubs_meta_blob(save_p, exp_key, managed_club_uid=mc_uid, reader=core_analyze.fmsave)
+            if not blob:
+                print("Could not extract Clubs metadata from the save file.", file=sys.stderr)
+                return 2
+        raw_out.write(blob)
+        raw_out.flush()
+        return 0
     if args and args[0] == "--check-compat":
         import rust_bridge
 
@@ -1043,13 +2245,63 @@ def main(args: list[str]) -> int:
         res = rust_bridge.check_save_parser_compatibility()
         print(json.dumps(res))
         return 0
+    if args and args[0] == "--db-pipe" and len(args) >= 2:
+        from compact_store import CompactPlayerStore
+
+        sys.dont_write_bytecode = bool(sys.flags.dont_write_bytecode)
+        raw_out = sys.stdout.buffer
+        sys.stdout = sys.stderr
+        store = CompactPlayerStore.from_sqlite(Path(args[1]).expanduser())
+        wire = store.to_wire_bytes()
+        raw_out.write(wire)
+        raw_out.flush()
+        return 0
+    if args and args[0] == "--export-pipe" and len(args) >= 2:
+        from compact_store import CompactPlayerStore, _WIRE_MAGIC
+
+        sys.dont_write_bytecode = bool(sys.flags.dont_write_bytecode)
+        payload = sys.stdin.buffer.read()
+        export_cfg: dict[str, Any] | None = None
+        if len(payload) < 4:
+            raise ValueError("Empty --export-pipe payload")
+        if payload[: len(_WIRE_MAGIC)] == _WIRE_MAGIC:
+            wire = payload
+        else:
+            cfg_len = struct.unpack_from("<I", payload, 0)[0]
+            if 4 + cfg_len > len(payload):
+                raise ValueError("Truncated --export-pipe payload")
+            cfg_b = payload[4 : 4 + cfg_len]
+            wire = payload[4 + cfg_len :]
+            if cfg_b:
+                export_cfg = json.loads(cfg_b.decode("utf-8", errors="replace"))
+        store = CompactPlayerStore.from_wire_bytes(wire)
+        saved = store.export_sqlite(Path(args[1]).expanduser(), config=export_cfg)
+        size_bytes = saved.stat().st_size if saved.is_file() else 0
+        print(json.dumps({"ok": True, "path": str(saved), "name": saved.name, "player_count": store.count, "size_bytes": size_bytes}))
+        return 0
     path_s, inc_flag, db_s = args[:3]
     parser_mode = args[3] if len(args) > 3 else None
-    stdin_txt = sys.stdin.read()
+    stdin_raw = sys.stdin.buffer.read()
+    stdin_txt = stdin_raw.decode("utf-8", errors="replace") if stdin_raw else ""
     config = json.loads(stdin_txt) if stdin_txt.strip() else core_analyze.load_config(LOGIC_DIR / "config.json")
     save_path = Path(path_s).expanduser()
     reader = core_analyze.fmsave
     sys.dont_write_bytecode = bool(sys.flags.dont_write_bytecode)
+    if db_s in ("--mem-pipe", "-"):
+        raw_out = sys.stdout.buffer
+        sys.stdout = sys.stderr
+        store, *_ = import_save_to_compact_store(
+            save_path,
+            source_key(save_path, reader),
+            inc_flag == "1",
+            config,
+            reader,
+            parser_mode=parser_mode,
+        )
+        wire = store.to_wire_bytes()
+        raw_out.write(wire)
+        raw_out.flush()
+        return 0
     import_save(
         save_path,
         source_key(save_path, reader),

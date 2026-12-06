@@ -30,16 +30,16 @@ class TestSetupWizard(unittest.TestCase):
         self.assertTrue(any("sports interactive" in p and "football manager 27" in p for p in win_cands))
         self.assertTrue(any("library" in p and "application support" in p for p in mac_cands))
 
-        # Relative exports_dir stays strictly inside FMPYTHONSCOUT/logic/exports.
+        # Relative exports_dir stays strictly inside FMPY27/logic/exports.
         resolved = setup_helper.resolve_exports_dir({"exports_dir": "logic/exports"})
         self.assertEqual(resolved, (setup_helper.APP_ROOT / "logic" / "exports").resolve())
         self.assertTrue(setup_helper.is_inside_app(resolved))
 
         # Linux Proton maps POSIX paths cleanly to Wine Z:\ paths.
-        fake_linux_path = Path("/home/player/FMPYTHONSCOUT/logic/exports")
+        fake_linux_path = Path("/home/player/FMPY27/logic/exports")
         with patch.object(Path, "resolve", return_value=fake_linux_path):
             mapped = setup_helper.format_bepinex_output_folder(fake_linux_path, os_key="linux")
-        self.assertEqual(mapped, r"Z:\home\player\FMPYTHONSCOUT\logic\exports")
+        self.assertEqual(mapped, r"Z:\home\player\FMPY27\logic\exports")
 
         # Sibling views/ directory resolves cleanly beside games/.
         games_dir = self.tmp / "Football Manager 27" / "games"
@@ -353,11 +353,11 @@ class TestSetupWizard(unittest.TestCase):
         # 2) Configured GitHub repo detects newer release cleanly without forcing anything.
         with patch.object(updater, "_fetch_json", return_value={
             "tag_name": "v1.2.0",
-            "name": "FMPYTHONSCOUT v1.2.0",
-            "html_url": "https://github.com/example/FMPYTHONSCOUT/releases/tag/v1.2.0",
+            "name": "FMPY27 v1.2.0",
+            "html_url": "https://github.com/example/FMPY27/releases/tag/v1.2.0",
             "body": "Faster scouting!",
         }):
-            gh = updater.check_github_release("example/FMPYTHONSCOUT", "1.0.0")
+            gh = updater.check_github_release("example/FMPY27", "1.0.0")
         self.assertTrue(gh["configured"])
         self.assertTrue(gh["update_available"])
         self.assertEqual(gh["latest_version"], "1.2.0")
@@ -457,9 +457,10 @@ class TestSetupWizard(unittest.TestCase):
         cfd_meta = next(r for r in rmeta["roles"] if r["id"] == "CFD-IP")
         self.assertAlmostEqual(cfd_meta["effective"]["Passing"], 1.8, places=4)
 
-        # 2) Verify EXPORTED_WEIGHINGS_DIR sits right next to app.py and HTTP round-trip works.
-        self.assertEqual(ui.EXPORTED_WEIGHINGS_DIR.name, "exported_weighings")
-        self.assertEqual(ui.EXPORTED_WEIGHINGS_DIR.parent, Path(ui.__file__).resolve().parent.parent)
+        # 2) Verify EXPORTED_WEIGHINGS_DIR sits under FMPY27/exports/weighings and HTTP round-trip works.
+        self.assertEqual(ui.EXPORTED_WEIGHINGS_DIR.name, "weighings")
+        self.assertEqual(ui.EXPORTED_WEIGHINGS_DIR.parent.name, "exports")
+        self.assertEqual(ui.EXPORTED_WEIGHINGS_DIR.parent.parent, Path(ui.__file__).resolve().parent.parent)
 
         cfg_copy = self.tmp / "config_weigh.json"
         orig_cfg = json.loads(ui.CONFIG_PATH.read_text(encoding="utf-8"))

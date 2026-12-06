@@ -1,4 +1,4 @@
-# language: Python 3.11+, file: logic/qt_ui/__init__.py, target: Native PySide6 application launcher for FMPYTHONSCOUT
+# language: Python 3.11+, file: logic/qt_ui/__init__.py, target: Native PySide6 application launcher for FMPY27
 from __future__ import annotations
 
 import sys
@@ -9,18 +9,20 @@ from PySide6.QtGui import QPixmapCache
 from PySide6.QtWidgets import QApplication
 
 from qt_ui.main_window import ScoutMainWindow
+from qt_ui.theme import clear_pixmap_caches
 
 
 def run_qt_app(state: Any) -> int:
     """Launch the standalone native PySide6 desktop window directly against AnalyzerState."""
-    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication.instance()
     created = app is None
     if app is None:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
         app = QApplication(sys.argv[:1])
+    app.aboutToQuit.connect(clear_pixmap_caches)
     app.setStyle("Fusion")  # Eliminates Windows 11 native QStyleAnimation 60fps timers & matches dark QSS cleanly
-    app.setApplicationName("FMPYTHONSCOUT")
-    app.setOrganizationName("FMPYTHONSCOUT")
+    app.setApplicationName("FMPY27")
+    app.setOrganizationName("FMPY27")
     app.setCursorFlashTime(0)  # Solid caret — eliminates 500ms idle repaint timers (0.0% idle CPU)
     for eff in (
         Qt.UIEffect.UI_AnimateMenu,

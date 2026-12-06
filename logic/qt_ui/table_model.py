@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import math
 from typing import Any
 
 from PySide6.QtCore import (
@@ -58,11 +59,21 @@ from qt_ui.columns import (
     parse_height_bound,
     parse_money_bound,
 )
-from qt_ui.theme import ability_color, flag_strip_pixmap, masked_stat_color, score_color, stat_color
+from qt_ui.theme import (
+    ability_color,
+    club_badge_pixmap,
+    club_cell_fg_color,
+    club_row_bg_color,
+    flag_strip_pixmap,
+    masked_stat_color,
+    score_color,
+    stat_color,
+)
 
 ROLE_CELL_KIND = int(Qt.ItemDataRole.UserRole) + 1
 ROLE_TAG_TEXT = int(Qt.ItemDataRole.UserRole) + 2
 ROLE_SCORE_TEXT = int(Qt.ItemDataRole.UserRole) + 3
+ROLE_SHORTLISTED = int(Qt.ItemDataRole.UserRole) + 15
 ROLE_FLAG_KEYS = int(Qt.ItemDataRole.UserRole) + 4
 ROLE_ROW_DICT = int(Qt.ItemDataRole.UserRole) + 5
 ROLE_COL_KEY = int(Qt.ItemDataRole.UserRole) + 6
@@ -121,6 +132,44 @@ class PlayerTableModel(QAbstractTableModel):
         self.col_filters: dict[str, Any] = {}
         self.selected_positions: list[str] = []
         self.active_uid: int | None = None
+        self.shortlist_uids: set[int] = set()
+        self.club_colors_by_uid: dict[int, tuple[int, int]] = {}
+        self.club_colors_by_name: dict[str, tuple[int, int]] = {}
+
+    def set_club_colors(
+        self,
+        by_uid: dict[int, tuple[int, int]] | None,
+        by_name: dict[str, tuple[int, int]] | None = None,
+    ) -> None:
+        self.club_colors_by_uid = dict(by_uid or {})
+        self.club_colors_by_name = dict(by_name or {})
+        if self._total_count > 0 and self.columns:
+            last_c = len(self.columns) - 1
+            for c_idx, chunk in list(self._chunks.items()):
+                if not chunk:
+                    continue
+                r0 = c_idx * self._chunk_size
+                r1 = min(self._total_count - 1, r0 + len(chunk) - 1)
+                if r0 <= r1:
+                    self.dataChanged.emit(self.index(r0, 0), self.index(r1, last_c))
+
+    def _club_rgb_for_row(self, row: dict[str, Any]) -> tuple[int | None, int | None, int, str] | None:
+        cname = str(row.get("club") or "").strip()
+        if not cname or cname.lower() == "free agent":
+            return None
+        raw_cuid = row.get("club_uid")
+        cuid = -1
+        if raw_cuid is not None and not isinstance(raw_cuid, bool):
+            try:
+                cuid = int(raw_cuid)
+            except (TypeError, ValueError):
+                cuid = -1
+        pair = self.club_colors_by_uid.get(cuid) if cuid >= 0 else None
+        if pair is None:
+            pair = self.club_colors_by_name.get(cname)
+        if pair is not None:
+            return pair[0], pair[1], cuid, cname
+        return None, None, cuid, cname
 
     @property
     def chunk_size(self) -> int:
@@ -267,6 +316,25 @@ class PlayerTableModel(QAbstractTableModel):
                             [Qt.ItemDataRole.BackgroundRole],
                         )
 
+    def set_shortlist_uids(self, uids: set[int] | list[int]) -> None:
+        new_set = {int(u) for u in uids}
+        diff = new_set ^ self.shortlist_uids
+        self.shortlist_uids = new_set
+        if not diff or self._total_count == 0 or not self.columns:
+            return
+        last_c = len(self.columns) - 1
+        for c_idx, chunk in list(self._chunks.items()):
+            base = c_idx * self._chunk_size
+            for local_i, row in enumerate(chunk):
+                if row.get("uid") in diff:
+                    r_idx = base + local_i
+                    if r_idx < self._total_count:
+                        self.dataChanged.emit(
+                            self.index(r_idx, 0),
+                            self.index(r_idx, last_c),
+                            [ROLE_SHORTLISTED, Qt.ItemDataRole.DisplayRole],
+                        )
+
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else self._total_count
 
@@ -381,7 +449,8 @@ class PlayerTableModel(QAbstractTableModel):
         if k == "height_cm":
             return row.get("height_num")
         if k == "contract_end":
-            return row.get("contract_end_str")
+            v = row.get("contract_end")
+            return v if v not in (None, "") else row.get("contract_end_str")
         return row.get(k)
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
@@ -414,10 +483,23 @@ class PlayerTableModel(QAbstractTableModel):
             return row
         if role == ROLE_COL_KEY:
             return k
+        if role == ROLE_SHORTLISTED:
+            uid = row.get("uid")
+            if isinstance(uid, int) and not isinstance(uid, bool):
+                return uid in self.shortlist_uids
+            try:
+                return uid is not None and not isinstance(uid, bool) and int(uid) in self.shortlist_uids
+            except (TypeError, ValueError):
+                return False
 
         if role == Qt.ItemDataRole.BackgroundRole:
             if self.active_uid is not None and row.get("uid") == self.active_uid:
                 return QBrush(QColor(pal.get("active_row", "#152740")))
+            if k == "club":
+                cinfo = self._club_rgb_for_row(row)
+                if cinfo is not None:
+                    bg_c, fg_c, cuid, cname = cinfo
+                    return QBrush(club_row_bg_color(bg_c, fg_c, pal, club_uid=cuid, club_name=cname, emphasis=True))
             return None
 
         if role == Qt.ItemDataRole.TextAlignmentRole:
@@ -542,7 +624,13 @@ class PlayerTableModel(QAbstractTableModel):
             if role == ROLE_CELL_KIND:
                 return "score"
             if role == Qt.ItemDataRole.DisplayRole:
-                return f"{float(val):.1f}" if val is not None else "—"
+                if val is None or isinstance(val, bool):
+                    return "—"
+                try:
+                    fv = float(val)
+                    return f"{fv:.1f}" if math.isfinite(fv) else "—"
+                except (TypeError, ValueError):
+                    return str(val) or "—"
             if role == Qt.ItemDataRole.ForegroundRole:
                 return QBrush(score_color(val, pal) if val is not None else QColor(pal.get("muted", "#96a4b8")))
             return None
@@ -573,6 +661,26 @@ class PlayerTableModel(QAbstractTableModel):
                 return str(val or "")
             if role == Qt.ItemDataRole.ForegroundRole:
                 return QBrush(QColor(pal.get("text_strong", "#ffffff")))
+            return None
+
+        # Club column — auto-contrast FM27 club color background + dual-color badge
+        if k == "club":
+            cinfo = self._club_rgb_for_row(row)
+            if role == ROLE_CELL_KIND:
+                return "club" if cinfo is not None else "plain"
+            if role == Qt.ItemDataRole.DisplayRole:
+                return str(val or "—")
+            if role == Qt.ItemDataRole.DecorationRole:
+                if cinfo is not None:
+                    bg_c, fg_c, cuid, cname = cinfo
+                    return club_badge_pixmap(bg_c, fg_c, pal, club_uid=cuid, club_name=cname, width=15, height=13)
+                return None
+            if role == Qt.ItemDataRole.ForegroundRole:
+                if cinfo is not None:
+                    bg_c, fg_c, cuid, cname = cinfo
+                    bg_col = club_row_bg_color(bg_c, fg_c, pal, club_uid=cuid, club_name=cname, emphasis=True)
+                    return QBrush(club_cell_fg_color(bg_col, pal))
+                return QBrush(QColor(pal.get("muted", "#96a4b8")))
             return None
 
         # Special Skills (SS) column — bold purple when > 0, muted when 0
@@ -606,16 +714,31 @@ class PlayerTableModel(QAbstractTableModel):
             if k == "height_cm":
                 return format_height(val, self.height_unit)
             if k in ("dev_pct", "ga_dev_pct"):
-                return f"{float(val):.1f}%"
+                try:
+                    fv = float(val)
+                    return f"{fv:.1f}%" if math.isfinite(fv) else "—"
+                except (TypeError, ValueError):
+                    return str(val)
             if k == "proj_ca":
-                return f"{float(val):.1f}"
+                try:
+                    fv = float(val)
+                    return f"{fv:.1f}" if math.isfinite(fv) else "—"
+                except (TypeError, ValueError):
+                    return str(val)
             if k == "avg_rating":
-                return f"{float(val):.2f}" if float(val) > 0 else "—"
+                try:
+                    fv = float(val)
+                    return f"{fv:.2f}" if (math.isfinite(fv) and fv > 0) else "—"
+                except (TypeError, ValueError):
+                    return str(val)
             if k == "on_loan":
                 return "Loan" if val else "—"
             if k == "gap":
-                iv = int(val)
-                return f"+{iv}" if iv > 0 else str(iv)
+                try:
+                    iv = int(val)
+                    return f"+{iv}" if iv > 0 else str(iv)
+                except (TypeError, ValueError):
+                    return str(val)
             return str(val)
 
         if role == Qt.ItemDataRole.ForegroundRole:
@@ -646,8 +769,6 @@ class PlayerTableModel(QAbstractTableModel):
                     pass
             elif k == "positions":
                 return QBrush(QColor(pal.get("accent", "#60a5fa")))
-            elif k == "club" and not str(val).strip():
-                return QBrush(QColor(pal.get("muted", "#96a4b8")))
             return QBrush(QColor(pal.get("text", "#eef3fa")))
 
         return None
@@ -840,6 +961,32 @@ class PlayerCellDelegate(QStyledItemDelegate):
             painter.restore()
             return
 
+        if kind == "club":
+            text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+            fg_brush = index.data(Qt.ItemDataRole.ForegroundRole)
+            color = fg_brush.color() if isinstance(fg_brush, QBrush) else self._c_text
+            pm = index.data(Qt.ItemDataRole.DecorationRole)
+            painter.setClipRect(option.rect)
+            tx_rect = QRect(r)
+            if isinstance(pm, QPixmap) and not pm.isNull() and tx_rect.width() >= 22:
+                dpr = pm.devicePixelRatio() or 1.0
+                scale_z = max(0.85, min(1.5, self.zoom_pct / 100.0))
+                lw = max(12, int(round((pm.width() / dpr) * scale_z)))
+                lh = max(10, int(round((pm.height() / dpr) * scale_z)))
+                py_pos = option.rect.y() + (option.rect.height() - lh) // 2
+                painter.drawPixmap(QRect(tx_rect.left(), py_pos, lw, lh), pm)
+                tx_rect.setLeft(tx_rect.left() + lw + 6)
+            if tx_rect.width() > 6:
+                f = QFont(option.font)
+                f.setWeight(QFont.Weight.Bold if pal.get("high_contrast") else QFont.Weight.DemiBold)
+                painter.setFont(f)
+                fm = QFontMetrics(f)
+                painter.setPen(color)
+                elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, tx_rect.width())
+                painter.drawText(tx_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), elided)
+            painter.restore()
+            return
+
         # Standard text / stat / score / money / name
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         fg_brush = index.data(Qt.ItemDataRole.ForegroundRole)
@@ -848,6 +995,16 @@ class PlayerCellDelegate(QStyledItemDelegate):
             align = int(Qt.AlignmentFlag.AlignCenter)
         else:
             align = index.data(Qt.ItemDataRole.TextAlignmentRole) or int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if kind == "name" and index.data(ROLE_SHORTLISTED):
+            f_star = QFont(option.font)
+            f_star.setBold(True)
+            painter.setFont(f_star)
+            is_light = pal.get("key") == "daylight"
+            painter.setPen(QColor("#d97706" if is_light else "#f59e0b"))
+            sw = QFontMetrics(f_star).horizontalAdvance("★ ")
+            painter.drawText(r, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), "★")
+            r = r.adjusted(sw, 0, 0, 0)
+
         if kind in ("name", "stat", "score", "skill") or pal.get("high_contrast"):
             f = QFont(option.font)
             f.setBold(True)
@@ -1381,7 +1538,9 @@ class InlineFilterStrip(QFrame):
                             entry["min"] = v
                     else:
                         try:
-                            entry["min"] = float(raw_min)
+                            fv = float(raw_min)
+                            if math.isfinite(fv):
+                                entry["min"] = fv
                         except ValueError:
                             pass
                 if raw_max:
@@ -1396,7 +1555,9 @@ class InlineFilterStrip(QFrame):
                             entry["max"] = v
                     else:
                         try:
-                            entry["max"] = float(raw_max)
+                            fv = float(raw_max)
+                            if math.isfinite(fv):
+                                entry["max"] = fv
                         except ValueError:
                             pass
                 if "min" in entry or "max" in entry:
@@ -1431,6 +1592,7 @@ class InlineFilterStrip(QFrame):
 
 class _ScoutTableView(QTableView):
     rowLeftClicked = Signal(int)
+    rowCtrlClicked = Signal(int)
     rowRightClicked = Signal(int)
     rowHovered = Signal(int)  # hovered row index, or -1 on leave
 
@@ -1511,9 +1673,17 @@ class _ScoutTableView(QTableView):
             self._on_geometries_updated()
 
     def viewportEvent(self, event: QEvent) -> bool:
+        et = event.type()
         # Never trigger delegate repaints on cursor hover over the virtualized table
-        if event.type() in (QEvent.Type.HoverMove, QEvent.Type.HoverEnter, QEvent.Type.HoverLeave):
+        if et in (QEvent.Type.HoverMove, QEvent.Type.HoverEnter, QEvent.Type.HoverLeave):
             return False
+        if et == QEvent.Type.Leave:
+            if self._last_hover_row != -1:
+                self._last_hover_row = -1
+                self.rowHovered.emit(-1)
+            if self._last_tip_cell != (-1, -1):
+                self._last_tip_cell = (-1, -1)
+                QToolTip.hideText()
         return super().viewportEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
@@ -1557,6 +1727,10 @@ class _ScoutTableView(QTableView):
                 event.accept()
                 return
             if event.button() == Qt.MouseButton.LeftButton:
+                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                    self.rowCtrlClicked.emit(idx.row())
+                    event.accept()
+                    return
                 super().mousePressEvent(event)
                 self.rowLeftClicked.emit(idx.row())
                 return
@@ -1574,6 +1748,7 @@ class PlayerTableWidget(QWidget):
     """Complete virtualized FM27 player table with header multi-sort, inline column filters, and frozen Name column."""
 
     playerClicked = Signal(int)
+    playerCtrlClicked = Signal(int, str)
     playerRightClicked = Signal(str, int)
     sortRequested = Signal(str, bool)
     sortDeselectRequested = Signal(str)
@@ -1665,8 +1840,10 @@ class PlayerTableWidget(QWidget):
 
         # Signal wiring
         self.table.rowLeftClicked.connect(self._on_row_left_click)
+        self.table.rowCtrlClicked.connect(self._on_row_ctrl_click)
         self.table.rowRightClicked.connect(self._on_row_right_click)
         self.frozen.rowLeftClicked.connect(self._on_row_left_click)
+        self.frozen.rowCtrlClicked.connect(self._on_row_ctrl_click)
         self.frozen.rowRightClicked.connect(self._on_row_right_click)
         self.table.rowHovered.connect(self._on_row_hovered)
         self.frozen.rowHovered.connect(self._on_row_hovered)
@@ -1686,6 +1863,7 @@ class PlayerTableWidget(QWidget):
         self.frozen.verticalScrollBar().valueChanged.connect(self.table.verticalScrollBar().setValue)
         self.table.verticalScrollBar().valueChanged.connect(self._on_vscroll_changed)
         self.model.chunkRequested.connect(self.chunkRequested.emit)
+        self.model.modelReset.connect(self._clear_hover_state)
 
         self.filter_strip.filtersChanged.connect(self.filtersChanged.emit)
         self.filter_strip.nationPickerRequested.connect(self.nationPickerRequested.emit)
@@ -1737,6 +1915,14 @@ class PlayerTableWidget(QWidget):
         self.table.set_scroll_speed(clamped)
         self.frozen.set_scroll_speed(clamped)
 
+    def _clear_hover_state(self) -> None:
+        self.delegate.hover_row = -1
+        self.table._last_hover_row = -1
+        self.table._last_tip_cell = (-1, -1)
+        self.frozen._last_hover_row = -1
+        self.frozen._last_tip_cell = (-1, -1)
+        QToolTip.hideText()
+
     def _on_row_hovered(self, row: int) -> None:
         if row == -1:
             src = self.sender()
@@ -1764,6 +1950,11 @@ class PlayerTableWidget(QWidget):
         row = self.model.row_at(row_idx)
         if row and row.get("uid") is not None:
             self.playerClicked.emit(int(row["uid"]))
+
+    def _on_row_ctrl_click(self, row_idx: int) -> None:
+        row = self.model.row_at(row_idx)
+        if row and row.get("uid") is not None:
+            self.playerCtrlClicked.emit(int(row["uid"]), str(row.get("name") or ""))
 
     def _on_row_right_click(self, row_idx: int) -> None:
         row = self.model.row_at(row_idx)
@@ -1913,6 +2104,53 @@ class PlayerTableWidget(QWidget):
             self._suppress_section_signals = False
         self._sync_overlays()
 
+    def _ideal_club_width(self, c: ColDef) -> int:
+        """Compute a tight content-fitted width for the Club column from loaded rows (avoids empty gaps)."""
+        f = QFont(self.table.font())
+        f.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(f)
+        hdr_w = fm.horizontalAdvance(c.label) + 28
+        widths: list[int] = []
+        # Badge (~15px * zoom) + gap (6px) + left/right padding (16px)
+        badge_pad = int(round(15 * max(0.85, min(1.5, self.delegate.zoom_pct / 100.0)))) + 24
+        for chunk in self.model._chunks.values():
+            for row in chunk:
+                cn = str(row.get("club") or "").strip()
+                if cn:
+                    widths.append(fm.horizontalAdvance(cn) + badge_pad)
+                if len(widths) >= 120:
+                    break
+            if len(widths) >= 120:
+                break
+        if not widths:
+            return max(c.min_w, c.def_w)
+        widths.sort()
+        p92 = widths[min(len(widths) - 1, int(len(widths) * 0.92))]
+        return max(c.min_w, min(176, max(hdr_w, p92)))
+
+    def refit_club_column(self) -> None:
+        """Auto-fit the Club column to loaded rows when not manually resized by the user."""
+        if "club" in self._col_widths:
+            return
+        cols = self.model.columns
+        if not cols or not any(c.key == "club" for c in cols):
+            return
+        if self._width_mode == "fit":
+            self.apply_column_widths("fit")
+        else:
+            self._suppress_section_signals = True
+            try:
+                for i, c in enumerate(cols):
+                    if c.key == "club":
+                        w = self._ideal_club_width(c)
+                        if self._width_mode == "compact":
+                            w = max(c.min_w, int(round(w * 0.92)))
+                        self.table.setColumnWidth(i, w)
+                        break
+            finally:
+                self._suppress_section_signals = False
+            self._sync_overlays()
+
     def apply_column_widths(self, width_mode: str, col_widths: dict[str, int] | None = None) -> None:
         self._width_mode = str(width_mode or "fit")
         if col_widths is not None:
@@ -1933,7 +2171,10 @@ class PlayerTableWidget(QWidget):
 
             if self._width_mode == "fit":
                 n = len(cols)
-                bases = [float(max(c.min_w, c.def_w)) for c in cols]
+                bases = [
+                    float(self._ideal_club_width(c)) if (c.key == "club" and "club" not in self._col_widths) else float(max(c.min_w, c.def_w))
+                    for c in cols
+                ]
                 mins = [float(max(34, c.min_w)) for c in cols]
                 min_sum = sum(mins)
                 if min_sum > avail:
@@ -1944,22 +2185,37 @@ class PlayerTableWidget(QWidget):
                     widths = [0] * n
                     unlocked = set(range(n))
                     rem = float(avail)
+                    # Cap club column width in fit mode so wide windows don't inflate empty space in club cells
+                    club_caps = {
+                        i: int(round(bases[i] * 1.12))
+                        for i, c in enumerate(cols)
+                        if c.key == "club" and "club" not in self._col_widths
+                    }
                     while unlocked:
                         total_u = sum(bases[i] for i in unlocked) or 1.0
-                        clamped = [i for i in unlocked if (bases[i] * rem / total_u) <= mins[i]]
-                        if not clamped:
+                        clamped_lo = [i for i in unlocked if (bases[i] * rem / total_u) <= mins[i]]
+                        clamped_hi = [
+                            i for i in unlocked
+                            if i in club_caps and len(unlocked) > 1 and (bases[i] * rem / total_u) > club_caps[i]
+                        ]
+                        if not clamped_lo and not clamped_hi:
                             for i in unlocked:
                                 widths[i] = int(round(bases[i] * rem / total_u))
                             break
-                        for i in clamped:
+                        for i in clamped_lo:
                             widths[i] = int(round(mins[i]))
                             rem -= widths[i]
-                            unlocked.remove(i)
+                            unlocked.discard(i)
+                        for i in clamped_hi:
+                            if i in unlocked:
+                                widths[i] = club_caps[i]
+                                rem -= widths[i]
+                                unlocked.discard(i)
 
                 # Absorb any ±1..N rounding drift so sum(widths) <= avail to the exact pixel
                 diff = int(avail) - sum(widths)
                 if diff != 0:
-                    order = sorted(range(n), key=lambda i: widths[i], reverse=True)
+                    order = sorted(range(n), key=lambda i: (cols[i].key != "club", widths[i]), reverse=True)
                     step = 1 if diff > 0 else -1
                     idx_k = 0
                     while diff != 0 and idx_k < abs(diff) + n * 4:
@@ -1975,11 +2231,17 @@ class PlayerTableWidget(QWidget):
                     self.table.horizontalScrollBar().setValue(0)
             elif self._width_mode == "compact":
                 for i, c in enumerate(cols):
-                    w = max(c.min_w, int(round(c.def_w * 0.88)))
+                    if c.key == "club" and "club" not in self._col_widths:
+                        w = max(c.min_w, int(round(self._ideal_club_width(c) * 0.92)))
+                    else:
+                        w = max(c.min_w, int(round(c.def_w * 0.88)))
                     self.table.setColumnWidth(i, w)
             else:  # "auto"
                 for i, c in enumerate(cols):
-                    w = max(c.min_w, int(self._col_widths.get(c.key, c.def_w)))
+                    if c.key == "club" and "club" not in self._col_widths:
+                        w = self._ideal_club_width(c)
+                    else:
+                        w = max(c.min_w, int(self._col_widths.get(c.key, c.def_w)))
                     self.table.setColumnWidth(i, w)
             if self.header.count() > 0:
                 self.frozen.setColumnWidth(0, self.table.columnWidth(0))

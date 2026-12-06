@@ -1,4 +1,4 @@
-# language: Python 3.11+, file: app.py, target: Cross-platform single-entry launcher for FMPYTHONSCOUT with preflight Python/venv/pip/version/VC++ checks
+# language: Python 3.11+, file: app.py, target: Cross-platform single-entry launcher for FMPY27 with preflight Python/venv/pip/version/VC++ checks
 from __future__ import annotations
 
 import importlib.util
@@ -55,12 +55,12 @@ def _required_min_versions() -> dict[str, tuple[int, ...]]:
 
 def _show_error(title: str, message: str) -> None:
     """Print clear error to stderr and show a native dialog if running without an attached console."""
-    full = f"\n[FMPYTHONSCOUT] {title}\n{'-' * 60}\n{message}\n"
+    full = f"\n[FMPY27] {title}\n{'-' * 60}\n{message}\n"
     print(full, file=sys.stderr, flush=True)
     if os.name == "nt":
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(0, message, f"FMPYTHONSCOUT — {title}", 0x10)
+            ctypes.windll.user32.MessageBoxW(0, message, f"FMPY27 — {title}", 0x10)
             return
         except Exception:
             pass
@@ -69,7 +69,7 @@ def _show_error(title: str, message: str) -> None:
         from tkinter import messagebox
         root = tk.Tk()
         root.withdraw()
-        messagebox.showerror(f"FMPYTHONSCOUT — {title}", message)
+        messagebox.showerror(f"FMPY27 — {title}", message)
         root.destroy()
     except Exception:
         pass
@@ -127,7 +127,7 @@ def _preflight_host_python() -> bool:
         found = f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"
         _show_error(
             "Python 3.11+ Required",
-            f"FMPYTHONSCOUT requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer, "
+            f"FMPY27 requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer, "
             f"but you are running Python {found}.\n\n"
             f"Download the latest Python from:\n{PYTHON_DOWNLOAD_URL}\n\n"
             "IMPORTANT: On the Windows installer, make sure to check 'Add python.exe to PATH'!",
@@ -142,7 +142,7 @@ def _preflight_host_python() -> bool:
         )
         _show_error(
             "Missing Python 'venv' Module",
-            f"Your Python installation is missing the built-in 'venv' module needed to set up FMPYTHONSCOUT.\n\n{hint}",
+            f"Your Python installation is missing the built-in 'venv' module needed to set up FMPY27.\n\n{hint}",
         )
         return False
 
@@ -179,7 +179,7 @@ def _ensure_venv_pip(venv_py: Path) -> bool:
     except Exception:
         pass
 
-    print("[FMPYTHONSCOUT] Bootstrapping pip inside virtual environment...", flush=True)
+    print("[FMPY27] Bootstrapping pip inside virtual environment...", flush=True)
     try:
         boot = subprocess.run([str(venv_py), "-B", "-m", "ensurepip", "--upgrade"])
         if boot.returncode == 0:
@@ -195,7 +195,7 @@ def _ensure_venv_pip(venv_py: Path) -> bool:
 
     _show_error(
         "pip Is Not Available in Virtual Environment",
-        "FMPYTHONSCOUT created logic/.venv, but 'pip' could not be initialized.\n\n"
+        "FMPY27 created logic/.venv, but 'pip' could not be initialized.\n\n"
         f"Please reinstall Python from {PYTHON_DOWNLOAD_URL} with 'pip' enabled and 'Add python.exe to PATH' checked "
         "(or on Linux run: sudo apt install python3-venv python3-pip), then delete logic/.venv and run app.py again.",
     )
@@ -464,7 +464,9 @@ def slim_venv_bloat(venv_dir: Path = VENV_DIR, *, drop_pip: bool = True) -> int:
         freed += _remove_path_bytes(app_pyc)
 
     # Trim dead entries from PySide6 RECORD so metadata stays compact AND accurate for future pip upgrades
-    for dist_dir in sp.glob("pyside6_essentials-*.dist-info"):
+    for dist_dir in sp.glob("*.dist-info"):
+        if not dist_dir.name.lower().startswith("pyside6_essentials-"):
+            continue
         rec = dist_dir / "RECORD"
         if rec.is_file():
             try:
@@ -494,8 +496,9 @@ def _install_requirements(venv_py: Path) -> bool:
         if REQ_FILE.is_file()
         else [str(venv_py), "-B", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "fmsave>=0.17.1", "PySide6-Essentials>=6.7.0"]
     )
-    print("[FMPYTHONSCOUT] Installing/updating required packages (fmsave, PySide6-Essentials)...", flush=True)
+    print("[FMPY27] Installing/updating required packages (fmsave, PySide6-Essentials)...", flush=True)
     tail_lines: list[str] = []
+    proc = None
     try:
         proc = subprocess.Popen(
             cmd,
@@ -505,17 +508,29 @@ def _install_requirements(venv_py: Path) -> bool:
             errors="replace",
         )
         assert proc.stdout is not None
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            stripped = line.strip()
-            if stripped:
-                tail_lines.append(stripped)
-                if len(tail_lines) > 10:
-                    tail_lines.pop(0)
+        try:
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                stripped = line.strip()
+                if stripped:
+                    tail_lines.append(stripped)
+                    if len(tail_lines) > 10:
+                        tail_lines.pop(0)
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         rc = proc.wait()
     except Exception as exc:
         rc = 1
         tail_lines.append(f"{type(exc).__name__}: {exc}")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
 
     if rc != 0:
         detail = "\n".join(tail_lines[-5:])
@@ -554,14 +569,14 @@ def _install_requirements(venv_py: Path) -> bool:
         return False
     freed = slim_venv_bloat(VENV_DIR)
     if freed >= 1_048_576:
-        print(f"[FMPYTHONSCOUT] Reclaimed {freed / 1_048_576:.1f} MB of unused Qt6 runtime bloat.", flush=True)
+        print(f"[FMPY27] Reclaimed {freed / 1_048_576:.1f} MB of unused Qt6 runtime bloat.", flush=True)
     return True
 
 
 def _create_fresh_venv() -> tuple[Path, Path] | None:
     if not _preflight_host_python():
         return None
-    print(f"[FMPYTHONSCOUT] Initializing Python environment in {VENV_DIR} ...", flush=True)
+    print(f"[FMPY27] Initializing Python environment in {VENV_DIR} ...", flush=True)
     try:
         subprocess.check_call([sys.executable, "-m", "venv", str(VENV_DIR)])
     except Exception as exc:
@@ -594,19 +609,19 @@ def _ensure_environment() -> tuple[Path, Path] | None:
             _show_error(
                 "Virtual Environment Needs Rebuild",
                 f"The virtual environment at {VENV_DIR} is broken or was moved.\n\n"
-                "Close FMPYTHONSCOUT, delete the logic/.venv folder, and launch app.py with your system Python.",
+                "Close FMPY27, delete the logic/.venv folder, and launch app.py with your system Python.",
             )
             return None
         if not _preflight_host_python():
             return None
-        print("[FMPYTHONSCOUT] Existing logic/.venv is broken or moved; rebuilding cleanly...", flush=True)
+        print("[FMPY27] Existing logic/.venv is broken or moved; rebuilding cleanly...", flush=True)
         try:
             shutil.rmtree(VENV_DIR)
         except Exception as exc:
             _show_error(
                 "Could Not Rebuild Virtual Environment",
                 f"Detected a broken/moved virtual environment at {VENV_DIR}, but could not remove it:\n{exc}\n\n"
-                "Close any running FMPYTHONSCOUT instances, manually delete logic/.venv, and run app.py again.",
+                "Close any running FMPY27 instances, manually delete logic/.venv, and run app.py again.",
             )
             return None
         return _create_fresh_venv()
@@ -627,13 +642,13 @@ def _ensure_environment() -> tuple[Path, Path] | None:
                 "Then run app.py again.",
             )
             return None
-        print(f"[FMPYTHONSCOUT] Missing/outdated required packages detected: {', '.join(missing)}. Installing...", flush=True)
+        print(f"[FMPY27] Missing/outdated required packages detected: {', '.join(missing)}. Installing...", flush=True)
         if not _install_requirements(venv_py):
             return None
     elif venv_needs_slim(VENV_DIR):
         freed = slim_venv_bloat(VENV_DIR)
         if freed >= 1_048_576:
-            print(f"[FMPYTHONSCOUT] Reclaimed {freed / 1_048_576:.1f} MB of unused Qt6 runtime bloat.", flush=True)
+            print(f"[FMPY27] Reclaimed {freed / 1_048_576:.1f} MB of unused Qt6 runtime bloat.", flush=True)
 
     return venv_py, venv_pyw
 

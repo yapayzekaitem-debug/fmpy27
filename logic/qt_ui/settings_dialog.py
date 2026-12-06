@@ -1019,7 +1019,10 @@ class SettingsDialog(QDialog):
         self.curve_meta = copy.deepcopy(self.status.get("attribute_curves", {}))
         self.role_meta = copy.deepcopy(self.status.get("role_mods", {}))
 
-        self._preserved_min_pos: int = max(1, min(20, int(self.dwrs_cfg.get("min_position_rating", 15))))
+        try:
+            self._preserved_min_pos: int = max(1, min(20, int(self.dwrs_cfg.get("min_position_rating", 15))))
+        except (TypeError, ValueError):
+            self._preserved_min_pos = 15
         self.custom_weights: dict[str, dict[str, float]] = copy.deepcopy(self.dwrs_cfg.get("custom_weights") or {})
         self.custom_curves: dict[str, dict[str, list[float]]] = copy.deepcopy(self.dwrs_cfg.get("custom_curves") or {})
         self.custom_role_mods: dict[str, dict[str, float]] = copy.deepcopy(self.dwrs_cfg.get("custom_role_mods") or {})
@@ -2651,8 +2654,11 @@ class SettingsDialog(QDialog):
 
     def _get_curve_pair(self, pool: str, attr: str) -> tuple[list[float], list[float]]:
         pmeta = self.curve_meta.get(pool, {})
-        defs = list(pmeta.get("defaults", {}).get(attr, [i / 19.0 for i in range(20)]))
-        cur = list(self.custom_curves.get(pool, {}).get(attr, defs))
+        linear = [i / 19.0 for i in range(20)]
+        raw_defs = pmeta.get("defaults", {}).get(attr)
+        defs = [float(x) for x in raw_defs[:20]] if (isinstance(raw_defs, list) and len(raw_defs) >= 20) else list(linear)
+        raw_cur = self.custom_curves.get(pool, {}).get(attr)
+        cur = [float(x) for x in raw_cur[:20]] if (isinstance(raw_cur, list) and len(raw_cur) >= 20) else list(defs)
         return cur, defs
 
     def _on_curve_attr_selected(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
@@ -3000,6 +3006,8 @@ class SettingsDialog(QDialog):
         if preset == "full":
             for cb in (self.chk_hide_ca, self.chk_hide_pa, self.chk_hide_gap, self.chk_hide_dev, self.chk_hide_proj, self.chk_hide_rep, self.chk_excl_hidden, self.chk_mask_ratings):
                 cb.setChecked(False)
+            if hasattr(self, "chk_hidden_hg"):
+                self.chk_hidden_hg.setChecked(True)
             self.chk_mask_own.setChecked(True)
             self.cb_mask_mode.setCurrentIndex(0)
             for cb in self._priv_hidden_checks.values():
@@ -3012,6 +3020,9 @@ class SettingsDialog(QDialog):
             self.chk_hide_proj.setChecked(True)
             self.chk_hide_rep.setChecked(False)
             self.chk_excl_hidden.setChecked(False)
+            self.chk_mask_ratings.setChecked(False)
+            if hasattr(self, "chk_hidden_hg"):
+                self.chk_hidden_hg.setChecked(True)
             self.cb_mask_mode.setCurrentIndex(0)
             for cb in self._priv_hidden_checks.values():
                 cb.setChecked(False)
@@ -3125,7 +3136,7 @@ class SettingsDialog(QDialog):
         l3.addWidget(t3)
         pdesc = QLabel(
             "Rust Multi-Core Native decodes .fm saves across all CPU cores (default). "
-            "If an fmsave update changes game layouts before our native binary updates, FMPYTHONSCOUT automatically "
+            "If an fmsave update changes game layouts before our native binary updates, FMPY27 automatically "
             "switches to Python fmsave compatibility mode at startup — and restores Rust once compatible again.",
             c3,
         )
@@ -3150,6 +3161,8 @@ class SettingsDialog(QDialog):
 
     def _pick_accent_color(self) -> None:
         cur = QColor(self.le_accent.text().strip() or self.palette.get("accent", "#60a5fa"))
+        if not cur.isValid():
+            cur = QColor(self.palette.get("accent", "#60a5fa"))
         col = QColorDialog.getColor(cur, self, "Choose Custom Accent Color")
         if col.isValid():
             self.le_accent.setText(col.name())
@@ -3297,7 +3310,10 @@ class SettingsDialog(QDialog):
         d = self.dwrs_cfg
         p = self.priv_cfg
         dev = self.dev_cfg
-        self._preserved_min_pos = max(1, min(20, int(d.get("min_position_rating", 15))))
+        try:
+            self._preserved_min_pos = max(1, min(20, int(d.get("min_position_rating", 15))))
+        except (TypeError, ValueError):
+            self._preserved_min_pos = 15
 
         # Block signals while populating widgets to avoid side effects and redundant rebuilds
         excl_hidden = bool(p.get("exclude_hidden_from_ratings", False))
@@ -3373,7 +3389,11 @@ class SettingsDialog(QDialog):
             self.chk_excl_hidden.setChecked(excl_hidden)
             self._set_combo_data(self.cb_mask_mode, str(p.get("attribute_masking_mode", "off")))
             self._set_combo_data(self.cb_mask_style, str(p.get("mask_style", "range_tight")))
-            self.sp_mask_band_span.setValue(max(1, min(19, int(p.get("mask_band_span", 4)))))
+            try:
+                mbs = int(p.get("mask_band_span", 4))
+            except (TypeError, ValueError):
+                mbs = 4
+            self.sp_mask_band_span.setValue(max(1, min(19, mbs)))
             self.chk_mask_own.setChecked(bool(p.get("mask_allow_own_club", True)))
             self.chk_mask_ratings.setChecked(bool(p.get("mask_hide_unscouted_ratings", False)))
             hset = set(p.get("hide_hidden_attrs") or ())
@@ -3907,7 +3927,7 @@ class SettingsDialog(QDialog):
             self.cb_weighing.addItem(f"{p['name']} ({rm})", p["name"])
 
     def _export_weighing(self) -> None:
-        name, ok = QInputDialog.getText(self, "Export Weighing Preset", "Preset name (saved in exported_weighings/):")
+        name, ok = QInputDialog.getText(self, "Export Weighing Preset", "Preset name (saved in exports/weighings/):")
         if not ok or not name.strip():
             return
         payload = self._collect_payload()
@@ -3920,7 +3940,7 @@ class SettingsDialog(QDialog):
             self._weighing_presets = list(res.get("weighings", {}).get("presets", []))
             self._refresh_weighing_combo()
             self.weighingsChanged.emit()
-            QMessageBox.information(self, "Exported", f"Saved weighing preset '{res['name']}' to exported_weighings/.")
+            QMessageBox.information(self, "Exported", f"Saved weighing preset '{res['name']}' to exports/weighings/.")
         except Exception as exc:
             QMessageBox.warning(self, "Export Failed", str(exc))
 
@@ -3936,7 +3956,8 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Import Failed", str(exc))
 
     def _import_weighing_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Import Weighing JSON", "", "JSON Files (*.json)")
+        start_dir = str(core_ui.ensure_export_subdir("weighings"))
+        path, _ = QFileDialog.getOpenFileName(self, "Import Weighing JSON", start_dir, "JSON Files (*.json)")
         if not path:
             return
         try:
@@ -3964,7 +3985,10 @@ class SettingsDialog(QDialog):
         self.pos_meta = copy.deepcopy(self.status.get("position_weights", {}))
         self.curve_meta = copy.deepcopy(self.status.get("attribute_curves", {}))
         self.role_meta = copy.deepcopy(self.status.get("role_mods", {}))
-        self._preserved_min_pos = max(1, min(20, int(self.dwrs_cfg.get("min_position_rating", 15))))
+        try:
+            self._preserved_min_pos = max(1, min(20, int(self.dwrs_cfg.get("min_position_rating", 15))))
+        except (TypeError, ValueError):
+            self._preserved_min_pos = 15
         self.custom_weights = copy.deepcopy(self.dwrs_cfg.get("custom_weights") or {})
         self.custom_curves = copy.deepcopy(self.dwrs_cfg.get("custom_curves") or {})
         self.custom_role_mods = copy.deepcopy(self.dwrs_cfg.get("custom_role_mods") or {})
@@ -3974,6 +3998,7 @@ class SettingsDialog(QDialog):
         self._weighing_presets = list(res.get("weighings", {}).get("presets", []))
         self._load_all_controls()
         self._update_status_pill()
+        self.weighingsChanged.emit()
         self.settingsApplied.emit(self.status)
 
     def _delete_weighing(self) -> None:
@@ -3986,19 +4011,27 @@ class SettingsDialog(QDialog):
             res = self.state.delete_weighing_preset(name)
             self._weighing_presets = list(res.get("weighings", {}).get("presets", []))
             self._refresh_weighing_combo()
+            self.weighingsChanged.emit()
         except Exception as exc:
             QMessageBox.warning(self, "Delete Failed", str(exc))
 
     def _open_weighings_folder(self) -> None:
         from setup_helper import open_folder_in_os
         import ui as core_ui
-        core_ui.EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
-        open_folder_in_os(core_ui.EXPORTED_WEIGHINGS_DIR)
+        try:
+            core_ui.EXPORTED_WEIGHINGS_DIR.mkdir(parents=True, exist_ok=True)
+            open_folder_in_os(core_ui.EXPORTED_WEIGHINGS_DIR)
+        except Exception as exc:
+            QMessageBox.warning(self, "Open Folder Failed", str(exc))
 
     # ── Bottom actions ───────────────────────────────────────────────
     def _run_verify_math(self) -> None:
         import ui as core_ui
-        res = core_ui.run_parity_tests()
+        try:
+            res = core_ui.run_parity_tests()
+        except Exception as exc:
+            QMessageBox.warning(self, "Verification Failed", str(exc))
+            return
         if res.get("ok"):
             QMessageBox.information(self, "Math Verification Passed", f"All {res['run']} formula & database verification checks passed.")
         else:
