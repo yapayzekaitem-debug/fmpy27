@@ -1288,6 +1288,57 @@ def loan_badge_colors(pal: dict[str, Any] | None, *, selected: bool = False) -> 
     return QColor("#93b3d1"), QColor(102, 146, 188, 24), QColor(0, 0, 0, 0)
 
 
+def compute_loan_badge_layout(
+    rect: QRect,
+    text: str,
+    name_font: QFont,
+    *,
+    is_on_loan: bool,
+) -> tuple[QRectF, str, QFont, int, str] | None:
+    """Compute exact (pill_rect, badge_txt, badge_font, max_name_w, elided_name) for a loaned player's Name cell.
+
+    Shared by both painting (`paint_name_with_loan_badge`) and instant hover hit-testing so they never drift.
+    """
+    if not is_on_loan or rect.width() < 30 or rect.height() <= 0:
+        return None
+
+    f_badge = QFont(name_font)
+    f_badge.setWeight(QFont.Weight.DemiBold)
+    px = f_badge.pixelSize()
+    if px > 0:
+        f_badge.setPixelSize(max(8, int(round(px * 0.72))))
+    else:
+        pt = f_badge.pointSize()
+        f_badge.setPointSize(max(7, int(round((pt if pt > 0 else 10) * 0.72))))
+    fm_b = QFontMetrics(f_badge)
+
+    badge_txt = "Loan"
+    gap = 6
+    bw = fm_b.horizontalAdvance(badge_txt) + 8
+    if rect.width() < bw + gap + 28:
+        badge_txt = "L"
+        gap = 4
+        bw = fm_b.horizontalAdvance(badge_txt) + 6
+        if rect.width() < bw + gap + 12:
+            return None
+
+    max_name_w = max(1, rect.width() - bw - gap)
+    fm_n = QFontMetrics(name_font)
+    elided = fm_n.elidedText(text, Qt.TextElideMode.ElideRight, max_name_w)
+    drawn_w = min(max_name_w, fm_n.horizontalAdvance(elided)) if elided else 0
+    bh = min(rect.height(), max(10, min(max(12, rect.height() - 3), fm_b.height() + 2)))
+    max_bx = rect.x() + rect.width() - bw
+    bx = rect.x() if drawn_w <= 0 else min(max_bx, rect.x() + drawn_w + gap)
+    by = rect.y() + (rect.height() - bh) * 0.5
+    pill = QRectF(float(bx), float(by), float(bw), float(bh))
+    return pill, badge_txt, f_badge, max_name_w, elided
+
+
+def loan_badge_hit_rect(pill: QRectF, cell_rect: QRect) -> QRect:
+    """Return a crisp, cell-clamped hover hit rect around the Loan badge pill."""
+    return pill.toAlignedRect().adjusted(-1, -3, 2, 3).intersected(cell_rect)
+
+
 def paint_name_with_loan_badge(
     painter: QPainter,
     rect: QRect,
@@ -1306,7 +1357,8 @@ def paint_name_with_loan_badge(
     painter.save()
     try:
         painter.setClipRect(rect)
-        if not is_on_loan or rect.width() < 30:
+        layout = compute_loan_badge_layout(rect, text, name_font, is_on_loan=is_on_loan)
+        if layout is None:
             painter.setFont(name_font)
             fm = QFontMetrics(name_font)
             painter.setPen(name_color)
@@ -1314,47 +1366,13 @@ def paint_name_with_loan_badge(
             painter.drawText(rect, int(align), elided)
             return
 
-        f_badge = QFont(name_font)
-        f_badge.setWeight(QFont.Weight.DemiBold)
-        px = f_badge.pixelSize()
-        if px > 0:
-            f_badge.setPixelSize(max(8, int(round(px * 0.72))))
-        else:
-            pt = f_badge.pointSize()
-            f_badge.setPointSize(max(7, int(round((pt if pt > 0 else 10) * 0.72))))
-        fm_b = QFontMetrics(f_badge)
-
-        badge_txt = "Loan"
-        gap = 6
-        bw = fm_b.horizontalAdvance(badge_txt) + 8
-        if rect.width() < bw + gap + 28:
-            badge_txt = "L"
-            gap = 4
-            bw = fm_b.horizontalAdvance(badge_txt) + 6
-            if rect.width() < bw + gap + 12:
-                painter.setFont(name_font)
-                fm = QFontMetrics(name_font)
-                painter.setPen(name_color)
-                elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
-                painter.drawText(rect, int(align), elided)
-                return
-
-        max_name_w = max(1, rect.width() - bw - gap)
+        pill, badge_txt, f_badge, max_name_w, elided = layout
         painter.setFont(name_font)
-        fm_n = QFontMetrics(name_font)
         painter.setPen(name_color)
-        elided = fm_n.elidedText(text, Qt.TextElideMode.ElideRight, max_name_w)
         name_rect = QRect(rect.x(), rect.y(), max_name_w, rect.height())
         # Force left-alignment when placing the badge immediately to the right of the name so badge never overlaps centered text
         name_align = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         painter.drawText(name_rect, name_align, elided)
-
-        drawn_w = min(max_name_w, fm_n.horizontalAdvance(elided)) if elided else 0
-        bh = min(rect.height(), max(10, min(max(12, rect.height() - 3), fm_b.height() + 2)))
-        max_bx = rect.x() + rect.width() - bw
-        bx = rect.x() if drawn_w <= 0 else min(max_bx, rect.x() + drawn_w + gap)
-        by = rect.y() + (rect.height() - bh) * 0.5
-        pill = QRectF(float(bx), float(by), float(bw), float(bh))
 
         fg_c, bg_c, bd_c = loan_badge_colors(pal, selected=selected)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)

@@ -320,6 +320,21 @@ def format_tooltip_html(
     return "<qt style='white-space:nowrap;'>" + "<br>".join(parts) + "</qt>"
 
 
+def format_loan_tooltip_html(player_name: str, parent_club: str, pal: dict[str, Any] | None = None) -> str:
+    """Format the instant hover overlay card shown when hovering a player's Loan indicator."""
+    is_light = (
+        str(pal.get("key") or "").lower() == "daylight"
+        if isinstance(pal, dict) and pal.get("key")
+        else _TOOLTIP_LIGHT_MODE
+    )
+    tip_col = "#0369a1" if is_light else "#38bdf8"
+    pname = str(player_name or "").strip()
+    lp = str(parent_club or "").strip()
+    ttl = f"{pname} — On Loan" if pname else "On Loan"
+    body = f"On loan from {lp}" if lp else "Currently playing on loan"
+    return format_tooltip_html(ttl, body, title_color=tip_col)
+
+
 def is_col_hidden_by_privacy(key: str, privacy: dict[str, Any] | None) -> bool:
     p = privacy if isinstance(privacy, dict) else {}
     if key == "ca":

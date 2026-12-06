@@ -1944,6 +1944,30 @@ class AnalyzerState:
                 return ""
             return str(store.club_names_by_uid().get(cuid_i, ""))
 
+    def loan_parent_club_for_uid(self, uid: int) -> str:
+        """Fast O(log N) lookup of a loaned player's parent club name (empty if unavailable or self-loan)."""
+        with self._lock:
+            store = self._store
+            if store is None:
+                return ""
+            row = store.get_row_by_uid(int(uid), light=True)
+            if not row or not row.get("on_loan"):
+                return ""
+            lp_uid = row.get("loan_parent_club_uid")
+            if lp_uid is None or isinstance(lp_uid, bool) or lp_uid == row.get("club_uid"):
+                return ""
+            try:
+                lp_i = int(lp_uid)
+            except (TypeError, ValueError):
+                return ""
+            if lp_i < 0:
+                return ""
+            cname = str(store.club_names_by_uid().get(lp_i, "")).strip()
+            cur_club = str(row.get("club") or "").strip()
+            if cname and cur_club and cname.lower() == cur_club.lower():
+                return ""
+            return cname
+
     def stop_watches(self) -> None:
         with self._exp_cond:
             self._exp_closing = True

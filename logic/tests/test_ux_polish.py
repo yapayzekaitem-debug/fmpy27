@@ -467,6 +467,126 @@ class TestLoanIndicatorRendering(unittest.TestCase):
                 )
                 p.end()
 
+    def test_loan_badge_instant_hover_overlay(self) -> None:
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QTableWidgetItem
+        from qt_ui.clubs_view import ROLE_SQUAD_ON_LOAN, _SquadNameDelegate, _SquadTableWidget
+        from qt_ui.columns import format_loan_tooltip_html
+        from qt_ui.table_model import PlayerTableWidget
+
+        pal = resolve_palette({"theme": "oled"})
+        all_cols, _ = build_col_catalog([])
+        cols = [c for c in all_cols if c.key in ("name", "club", "age", "on_loan")]
+        ptw = PlayerTableWidget()
+        ptw.resize(640, 260)
+        ptw.apply_theme(pal, 100, currency="EUR", eur_rate=1.18, simplify_roles=True)
+        ptw.set_columns_and_rows(
+            cols,
+            [
+                {"uid": 1, "name": "Pedro Loan", "club": "Levante", "age": 20, "on_loan": "Yes", "loan_parent_club": "Barcelona"},
+                {"uid": 2, "name": "Carlos Owned", "club": "Levante", "age": 24, "on_loan": "", "loan_parent_club": ""},
+            ],
+            col_widths={"name": 210, "club": 150, "age": 60, "on_loan": 70},
+            width_mode="auto",
+            privacy={},
+            currency="EUR",
+            eur_rate=1.18,
+            existing_filters={},
+            selected_pos=[],
+        )
+        ptw.show()
+        self.app.processEvents()
+        try:
+            # Test on frozen Name column (col 0 when freeze_first=True)
+            view = ptw.frozen if ptw.frozen.isVisible() else ptw.table
+            idx0 = ptw.model.index(0, 0)
+            hit = view._loan_badge_hit_rect(idx0)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertFalse(hit.isEmpty())
+
+            # Moving onto the player's name text (left of the Loan badge) must NOT auto-open tooltip
+            hide_tooltip_now()
+            name_pt = QPoint(max(2, hit.left() - 25), hit.center().y())
+            ev_name = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(name_pt),
+                QPointF(view.viewport().mapToGlobal(name_pt)),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            view.mouseMoveEvent(ev_name)
+            self.app.processEvents()
+            self.assertIsNone(view._loan_badge_hover)
+            self.assertFalse(QToolTip.isVisible())
+
+            # Moving onto the Loan badge MUST immediately (0 ms) open the parent-club overlay
+            badge_pt = hit.center()
+            ev_badge = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(badge_pt),
+                QPointF(view.viewport().mapToGlobal(badge_pt)),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            view.mouseMoveEvent(ev_badge)
+            self.app.processEvents()
+            self.assertEqual(view._loan_badge_hover, (0, 0))
+            self.assertTrue(QToolTip.isVisible())
+            self.assertIn("Barcelona", QToolTip.text())
+
+            # Moving back off the Loan badge onto the player's name MUST dismiss in 0 ms
+            view.mouseMoveEvent(ev_name)
+            self.app.processEvents()
+            self.assertIsNone(view._loan_badge_hover)
+            self.assertFalse(QToolTip.isVisible())
+
+            # Verify Club Squad table instant Loan-badge hover too
+            sq = _SquadTableWidget()
+            sq.setItemDelegate(_SquadNameDelegate(pal, sq))
+            sq.setRowCount(1)
+            sq.setColumnCount(1)
+            sq.setColumnWidth(0, 210)
+            it = QTableWidgetItem("Endrick")
+            f = it.font()
+            f.setBold(True)
+            it.setFont(f)
+            it.setData(ROLE_SQUAD_ON_LOAN, True)
+            it.setToolTip(format_loan_tooltip_html("Endrick", "Real Madrid", pal))
+            sq.setItem(0, 0, it)
+            sq.resize(260, 120)
+            sq.show()
+            self.app.processEvents()
+            try:
+                sq_idx = sq.model().index(0, 0)
+                sq_hit = sq._loan_badge_hit_rect(sq_idx)
+                self.assertIsNotNone(sq_hit)
+                assert sq_hit is not None
+                sq_ev = QMouseEvent(
+                    QEvent.Type.MouseMove,
+                    QPointF(sq_hit.center()),
+                    QPointF(sq.viewport().mapToGlobal(sq_hit.center())),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                sq.mouseMoveEvent(sq_ev)
+                self.app.processEvents()
+                self.assertTrue(QToolTip.isVisible())
+                self.assertIn("Real Madrid", QToolTip.text())
+                hide_tooltip_now()
+            finally:
+                sq.close()
+                sq.deleteLater()
+        finally:
+            hide_tooltip_now()
+            ptw.close()
+            ptw.deleteLater()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,7 @@ from qt_ui.columns import (
     ATTR_GROUPS_GK,
     ATTR_GROUPS_OUTFIELD,
     HIDDEN_NAME_TO_KEY,
+    format_loan_tooltip_html,
     is_col_hidden_by_privacy,
     is_col_masked_by_privacy,
     parse_money_bound,
@@ -81,10 +82,12 @@ from qt_ui.theme import (
     club_badge_pixmap,
     club_cell_fg_color,
     club_row_bg_color,
+    compute_loan_badge_layout,
     hide_tooltip_if_left,
     hide_tooltip_now,
     install_scrollable_combo,
     loan_badge_colors,
+    loan_badge_hit_rect,
     loan_cell_tint_color,
     masked_stat_color,
     paint_name_with_loan_badge,
@@ -2708,12 +2711,15 @@ class ScatterPlotWidget(QWidget):
         self._hover_idx: int = -1
         self._hover_brief: tuple[int, dict[str, Any] | None] = (-1, None)
         self._loan_uids: set[int] = set()
+        self._loan_parent_cache: dict[int, str] = {}
 
     def set_state(self, state: Any) -> None:
         self._state = state
+        self._loan_parent_cache.clear()
 
     def set_loan_uids(self, loan_uids: set[int]) -> None:
         self._loan_uids = set(loan_uids)
+        self._loan_parent_cache.clear()
 
     def clear(self) -> None:
         self._buf = b""
@@ -2896,7 +2902,19 @@ class ScatterPlotWidget(QWidget):
             gold_hex = _gold_color(self._palette).name()
             sl_badge = f" <span style='color:{gold_hex}'>★ Shortlisted</span>" if uid in self._sl_uids else ""
             loan_fg_hex = loan_badge_colors(self._palette)[0].name()
-            loan_badge = f" <span style='color:{loan_fg_hex}; font-weight:700;'>[LOAN]</span>" if uid in self._loan_uids else ""
+            loan_badge = ""
+            if uid in self._loan_uids:
+                lp = self._loan_parent_cache.get(uid)
+                if lp is None:
+                    lp = ""
+                    if self._state is not None and hasattr(self._state, "loan_parent_club_for_uid"):
+                        try:
+                            lp = str(self._state.loan_parent_club_for_uid(uid) or "").strip()
+                        except Exception:
+                            lp = ""
+                    self._loan_parent_cache[uid] = lp
+                loan_lbl = f"On loan from {html.escape(lp)}" if lp else "On Loan"
+                loan_badge = f" <span style='color:{loan_fg_hex}; font-weight:700;'>[{loan_lbl}]</span>"
             age_s = r.get("age") if r.get("age") is not None else "—"
             tip = (
                 f"<b>{html.escape(str(r.get('name', '')))}</b>{loan_badge}{sl_badge}<br>"
@@ -3249,6 +3267,8 @@ class _StatsTableModel(QAbstractTableModel):
         self._percentiles: bool = False
         self._sl_uids: set[int] = set()
         self._loan_uids: set[int] = set()
+        self._loan_parent_lookup: Any = None
+        self._loan_parent_cache: dict[int, str] = {}
         self._palette: dict[str, Any] = {}
         self._currency: str = "EUR"
         self._eur_rate: float = 1.18
@@ -3263,8 +3283,37 @@ class _StatsTableModel(QAbstractTableModel):
 
     def set_loan_uids(self, loan_uids: set[int]) -> None:
         self._loan_uids = set(loan_uids)
+        self._loan_parent_cache.clear()
         if self._n_rows > 0:
             self.dataChanged.emit(self.index(0, 0), self.index(self._n_rows - 1, 0))
+
+    def set_loan_parent_lookup(self, lookup_fn: Any) -> None:
+        self._loan_parent_lookup = lookup_fn
+        self._loan_parent_cache.clear()
+
+    def loan_parent_club_for_uid(self, uid: int) -> str:
+        if uid not in self._loan_uids:
+            return ""
+        cached = self._loan_parent_cache.get(uid)
+        if cached is not None:
+            return cached
+        lp = ""
+        if callable(self._loan_parent_lookup):
+            try:
+                lp = str(self._loan_parent_lookup(uid) or "").strip()
+            except Exception:
+                lp = ""
+        self._loan_parent_cache[uid] = lp
+        return lp
+
+    def loan_tooltip_html(self, row: int) -> str:
+        if not (0 <= row < self._n_rows) or self._uids is None:
+            return ""
+        uid = int(self._uids[row])
+        if uid not in self._loan_uids:
+            return ""
+        lp = self.loan_parent_club_for_uid(uid)
+        return format_loan_tooltip_html(self.row_name(row), lp, self._palette)
 
     def clear(self) -> None:
         self.beginResetModel()
@@ -3281,6 +3330,7 @@ class _StatsTableModel(QAbstractTableModel):
         self._club_offs = None
         self._clubs_buf = None
         self._club_colors_by_name = {}
+        self._loan_parent_cache.clear()
         self.endResetModel()
 
     def set_rust_buffer(
@@ -3533,7 +3583,11 @@ class _StatsTableModel(QAbstractTableModel):
                     pct_s = f" ({_format_percentile_ordinal(float(pb))} pct)" if pb != 255 else ""
                     return f"{self.row_name(r)} — {sd.label if sd else k}: {raw_s}{pct_s}"
             if c == 0:
-                loan_pfx = "On Loan · " if uid in self._loan_uids else ""
+                if uid in self._loan_uids:
+                    lp = self.loan_parent_club_for_uid(uid)
+                    loan_pfx = f"On loan from {lp} · " if lp else "On Loan · "
+                else:
+                    loan_pfx = ""
                 return f"{loan_pfx}Left-click: Player Stats Modal · Ctrl+click: Add/remove Shortlist · Right-click: Actions"
         return None
 
@@ -3547,6 +3601,24 @@ class _StatsNameDelegate(QStyledItemDelegate):
 
     def set_palette(self, palette: dict[str, Any]) -> None:
         self._palette = palette
+
+    def loan_badge_rect(self, option: QStyleOptionViewItem, index: QModelIndex) -> QRect | None:
+        """Return viewport-coordinate hit rect for a loaned player's Name-cell Loan badge, or None."""
+        if not index.isValid() or not index.data(ROLE_STATS_ON_LOAN):
+            return None
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        tr = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, opt.widget)
+        hm = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, opt, opt.widget) + 1
+        if tr.isValid() and tr.width() > hm * 2:
+            tr = tr.adjusted(hm, 0, -hm, 0)
+        else:
+            tr = option.rect.adjusted(6, 0, -6, 0)
+        layout = compute_loan_badge_layout(tr, opt.text, opt.font, is_on_loan=True)
+        if layout is None:
+            return None
+        return loan_badge_hit_rect(layout[0], option.rect)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         if not index.data(ROLE_STATS_ON_LOAN):
@@ -3597,6 +3669,7 @@ class _StatsTableView(QTableView):
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self._last_tip_cell: tuple[int, int] = (-1, -1)
+        self._loan_badge_hover: tuple[int, int] | None = None
         self.setAlternatingRowColors(True)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -3609,24 +3682,73 @@ class _StatsTableView(QTableView):
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        idx = self.indexAt(event.position().toPoint())
-        cell = (idx.row(), idx.column()) if idx.isValid() else (-1, -1)
-        if cell != self._last_tip_cell:
-            self._last_tip_cell = cell
+    def _loan_badge_hit_rect(self, idx: QModelIndex) -> QRect | None:
+        if not idx.isValid():
+            return None
+        dlg = self.itemDelegateForIndex(idx)
+        if dlg is None or not hasattr(dlg, "loan_badge_rect"):
+            return None
+        vrect = self.visualRect(idx)
+        if not vrect.isValid() or vrect.isEmpty():
+            return None
+        opt = QStyleOptionViewItem()
+        self.initViewItemOption(opt)
+        opt.rect = vrect
+        opt.widget = self
+        return dlg.loan_badge_rect(opt, idx)
+
+    def viewportEvent(self, event: QEvent) -> bool:
+        et = event.type()
+        if et == QEvent.Type.ToolTip and self._loan_badge_hover is not None and QToolTip.isVisible():
+            return True
+        if et == QEvent.Type.Leave:
+            self._last_tip_cell = (-1, -1)
+            self._loan_badge_hover = None
+            hide_tooltip_if_left(self.viewport())
+        elif et == QEvent.Type.Wheel:
+            self._loan_badge_hover = None
             hide_tooltip_now()
+        return super().viewportEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pt = event.position().toPoint()
+        idx = self.indexAt(pt)
+        cell = (idx.row(), idx.column()) if idx.isValid() else (-1, -1)
+        cell_changed = cell != self._last_tip_cell
+        self._last_tip_cell = cell
+
+        loan_hit: QRect | None = None
+        if idx.isValid() and idx.column() == 0 and QApplication.activePopupWidget() is None and idx.data(ROLE_STATS_ON_LOAN):
+            loan_hit = self._loan_badge_hit_rect(idx)
+
+        if loan_hit is not None and loan_hit.contains(pt):
+            if self._loan_badge_hover != cell or not QToolTip.isVisible():
+                self._loan_badge_hover = cell
+                mdl = self.model()
+                tip = mdl.loan_tooltip_html(idx.row()) if (mdl is not None and hasattr(mdl, "loan_tooltip_html")) else ""
+                if tip:
+                    anchor = self.viewport().mapToGlobal(QPoint(loan_hit.left(), loan_hit.center().y()))
+                    QToolTip.showText(anchor, tip, self.viewport(), loan_hit)
+        else:
+            was_loan_hover = self._loan_badge_hover is not None
+            self._loan_badge_hover = None
+            if cell_changed or was_loan_hover:
+                hide_tooltip_now()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         self._last_tip_cell = (-1, -1)
+        self._loan_badge_hover = None
         hide_tooltip_if_left(self)
         super().leaveEvent(event)
 
     def wheelEvent(self, event: Any) -> None:
+        self._loan_badge_hover = None
         hide_tooltip_now()
         super().wheelEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._loan_badge_hover = None
         hide_tooltip_now()
         idx = self.indexAt(event.position().toPoint())
         if idx.isValid():
@@ -4049,6 +4171,8 @@ class StatisticsWorkspace(QWidget):
 
         # Page 1: Virtualized Stats Table
         self.table_model = _StatsTableModel(self)
+        if self._state is not None and hasattr(self._state, "loan_parent_club_for_uid"):
+            self.table_model.set_loan_parent_lookup(self._state.loan_parent_club_for_uid)
         self.table_view = _StatsTableView(self.stack)
         self._name_delegate = _StatsNameDelegate(self.table_view)
         self.table_view.setItemDelegateForColumn(0, self._name_delegate)
@@ -4376,6 +4500,9 @@ class StatisticsWorkspace(QWidget):
                 self._loan_uids = set()
         else:
             self._loan_uids = set()
+        self.table_model.set_loan_parent_lookup(
+            self._state.loan_parent_club_for_uid if (self._state is not None and hasattr(self._state, "loan_parent_club_for_uid")) else None
+        )
         self.table_model.set_loan_uids(self._loan_uids)
         self.scatter_widget.set_loan_uids(self._loan_uids)
         if self._state is not None and hasattr(self._state, "club_colors"):

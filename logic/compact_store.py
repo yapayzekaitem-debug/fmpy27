@@ -2461,14 +2461,17 @@ class CompactPlayerStore:
             buf = _take_rust_bytes(p, int(ln.value))
         return self._unpack_hydrated_buf(buf)
 
-    def get_row_by_uid(self, uid: int) -> dict[str, Any] | None:
+    def get_row_by_uid(self, uid: int, *, light: bool = False) -> dict[str, Any] | None:
         with self._handle_lock:
             if not self._handle:
                 return None
             idx = int(_rlib().fm_cs_find_uid(ctypes.c_void_p(self._handle), int(uid)))
             if idx < 0:
                 return None
-            rows = self.hydrate_rows([idx])
+            if light:
+                rows = self.hydrate_rows([idx], need_full_dag=False, need_skills=False)
+            else:
+                rows = self.hydrate_rows([idx])
             return rows[0] if rows else None
 
     def _unpack_hydrated_tuples(self, buf: bytes) -> list[tuple[Any, ...]]:

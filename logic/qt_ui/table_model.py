@@ -53,6 +53,7 @@ from qt_ui.columns import (
     col_header_label,
     col_tooltip_parts,
     format_height,
+    format_loan_tooltip_html,
     format_tooltip_html,
     is_col_hidden_by_privacy,
     is_col_masked_by_privacy,
@@ -64,9 +65,11 @@ from qt_ui.theme import (
     club_badge_pixmap,
     club_cell_fg_color,
     club_row_bg_color,
+    compute_loan_badge_layout,
     flag_strip_pixmap,
     hide_tooltip_if_left,
     hide_tooltip_now,
+    loan_badge_hit_rect,
     loan_cell_tint_color,
     masked_stat_color,
     paint_name_with_loan_badge,
@@ -560,14 +563,10 @@ class PlayerTableModel(QAbstractTableModel):
 
         # Tooltips
         if role == Qt.ItemDataRole.ToolTipRole:
-            if k == "name" and row.get("on_loan"):
+            if k in ("name", "on_loan") and row.get("on_loan"):
                 pname = str(row.get("name") or "")
                 lp_club = str(row.get("loan_parent_club") or "").strip()
-                is_light = str(pal.get("key") or "").lower() == "daylight"
-                tip_col = "#0369a1" if is_light else "#38bdf8"
-                body = f"On loan from {lp_club}" if lp_club else "Currently playing on loan"
-                ttl = f"{pname} — On Loan" if pname else "On Loan"
-                return format_tooltip_html(ttl, body, title_color=tip_col)
+                return format_loan_tooltip_html(pname, lp_club, pal)
             if k == "skill_count":
                 skills = row.get("skills") or []
                 pname = str(row.get("name") or "")
@@ -833,6 +832,26 @@ class PlayerCellDelegate(QStyledItemDelegate):
         self._pen_line = QPen(self._c_line, 1.0)
         self._pen_stat20 = QPen(self._c_stat20_fg, 1.2)
         self._pen_cell_hover = QPen(QColor(100, 116, 139, 130) if is_light else QColor(148, 163, 184, 135), 1.0)
+
+    def loan_badge_rect(self, option: QStyleOptionViewItem, index: QModelIndex) -> QRect | None:
+        """Return viewport-coordinate hit rect for a loaned player's Name-cell Loan badge, or None."""
+        if not index.isValid() or index.data(ROLE_CELL_KIND) != "name" or not index.data(ROLE_ON_LOAN):
+            return None
+        r = option.rect.adjusted(6, 2, -6, -2)
+        if index.data(ROLE_SHORTLISTED):
+            f_star = QFont(option.font)
+            f_star.setBold(True)
+            sw = QFontMetrics(f_star).horizontalAdvance("★ ")
+            r = r.adjusted(sw, 0, 0, 0)
+        if r.width() <= 0 or r.height() <= 0:
+            return None
+        f = QFont(option.font)
+        f.setBold(True)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        layout = compute_loan_badge_layout(r, text, f, is_on_loan=True)
+        if layout is None:
+            return None
+        return loan_badge_hit_rect(layout[0], option.rect)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         kind = index.data(ROLE_CELL_KIND)
@@ -1639,6 +1658,7 @@ class _ScoutTableView(QTableView):
         self._on_geometries_updated = None
         self._last_hover_row: int = -1
         self._last_tip_cell: tuple[int, int] = (-1, -1)
+        self._loan_badge_hover: tuple[int, int] | None = None
         self._scroll_speed_pct: int = 100
         self._wheel_rem_x: float = 0.0
         self._wheel_rem_y: float = 0.0
@@ -1709,43 +1729,86 @@ class _ScoutTableView(QTableView):
         if callable(self._on_geometries_updated):
             self._on_geometries_updated()
 
+    def _loan_badge_hit_rect(self, idx: QModelIndex) -> QRect | None:
+        if not idx.isValid():
+            return None
+        dlg = self.itemDelegateForIndex(idx)
+        if dlg is None or not hasattr(dlg, "loan_badge_rect"):
+            return None
+        vrect = self.visualRect(idx)
+        if not vrect.isValid() or vrect.isEmpty():
+            return None
+        opt = QStyleOptionViewItem()
+        self.initViewItemOption(opt)
+        opt.rect = vrect
+        opt.widget = self
+        return dlg.loan_badge_rect(opt, idx)
+
     def viewportEvent(self, event: QEvent) -> bool:
         et = event.type()
         # Never trigger delegate repaints on cursor hover over the virtualized table
         if et in (QEvent.Type.HoverMove, QEvent.Type.HoverEnter, QEvent.Type.HoverLeave):
             return False
+        if et == QEvent.Type.ToolTip and self._loan_badge_hover is not None and QToolTip.isVisible():
+            return True
         if et == QEvent.Type.Leave:
             if self._last_hover_row != -1:
                 self._last_hover_row = -1
                 self.rowHovered.emit(-1)
             if self._last_tip_cell != (-1, -1):
                 self._last_tip_cell = (-1, -1)
+            self._loan_badge_hover = None
             hide_tooltip_if_left(self.viewport())
         elif et == QEvent.Type.Wheel:
+            self._loan_badge_hover = None
             hide_tooltip_now()
         return super().viewportEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        idx = self.indexAt(event.position().toPoint())
+        pt = event.position().toPoint()
+        idx = self.indexAt(pt)
         row = idx.row() if idx.isValid() else -1
         if row != self._last_hover_row:
             self._last_hover_row = row
             self.rowHovered.emit(row)
         cell = (idx.row(), idx.column()) if idx.isValid() else (-1, -1)
-        if cell != self._last_tip_cell:
-            self._last_tip_cell = cell
-            if idx.isValid() and idx.data(ROLE_COL_KEY) == "skill_count":
+        cell_changed = cell != self._last_tip_cell
+        self._last_tip_cell = cell
+
+        # Instant 0 ms loan parent-club overlay when hovering directly over the Loan badge (or Loan column)
+        loan_hit: QRect | None = None
+        if idx.isValid() and QApplication.activePopupWidget() is None and idx.data(ROLE_ON_LOAN):
+            ck = idx.data(ROLE_COL_KEY)
+            if ck == "name":
+                loan_hit = self._loan_badge_hit_rect(idx)
+            elif ck == "on_loan":
+                loan_hit = self.visualRect(idx)
+
+        if loan_hit is not None and loan_hit.contains(pt):
+            if self._loan_badge_hover != cell or not QToolTip.isVisible():
+                self._loan_badge_hover = cell
                 tip = idx.data(Qt.ItemDataRole.ToolTipRole)
                 if tip:
-                    QToolTip.showText(
-                        event.globalPosition().toPoint() + QPoint(14, 14),
-                        str(tip),
-                        self.viewport(),
-                        self.visualRect(idx),
-                    )
+                    anchor = self.viewport().mapToGlobal(QPoint(loan_hit.left(), loan_hit.center().y()))
+                    QToolTip.showText(anchor, str(tip), self.viewport(), loan_hit)
+        else:
+            was_loan_hover = self._loan_badge_hover is not None
+            self._loan_badge_hover = None
+            if cell_changed:
+                if idx.isValid() and QApplication.activePopupWidget() is None and idx.data(ROLE_COL_KEY) == "skill_count":
+                    tip = idx.data(Qt.ItemDataRole.ToolTipRole)
+                    if tip:
+                        QToolTip.showText(
+                            event.globalPosition().toPoint() + QPoint(14, 14),
+                            str(tip),
+                            self.viewport(),
+                            self.visualRect(idx),
+                        )
+                    else:
+                        hide_tooltip_now()
                 else:
                     hide_tooltip_now()
-            else:
+            elif was_loan_hover:
                 hide_tooltip_now()
         super().mouseMoveEvent(event)
 
@@ -1755,10 +1818,12 @@ class _ScoutTableView(QTableView):
             self.rowHovered.emit(-1)
         if self._last_tip_cell != (-1, -1):
             self._last_tip_cell = (-1, -1)
+        self._loan_badge_hover = None
         hide_tooltip_if_left(self)
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._loan_badge_hover = None
         hide_tooltip_now()
         idx = self.indexAt(event.position().toPoint())
         if idx.isValid():
@@ -1960,8 +2025,10 @@ class PlayerTableWidget(QWidget):
         self.delegate.hover_row = -1
         self.table._last_hover_row = -1
         self.table._last_tip_cell = (-1, -1)
+        self.table._loan_badge_hover = None
         self.frozen._last_hover_row = -1
         self.frozen._last_tip_cell = (-1, -1)
+        self.frozen._loan_badge_hover = None
         hide_tooltip_now()
 
     def _on_row_hovered(self, row: int) -> None:
@@ -2131,7 +2198,9 @@ class PlayerTableWidget(QWidget):
         self.table._last_hover_row = -1
         self.frozen._last_hover_row = -1
         self.table._last_tip_cell = (-1, -1)
+        self.table._loan_badge_hover = None
         self.frozen._last_tip_cell = (-1, -1)
+        self.frozen._loan_badge_hover = None
         self._suppress_section_signals = True
         try:
             if rows is None:
