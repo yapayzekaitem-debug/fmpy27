@@ -862,8 +862,8 @@ class ScoutMainWindow(QMainWindow):
             QPixmapCache.clear()
             if drop_role_cache:
                 try:
-                    from qt_ui.theme import flag_pixmap
-                    flag_pixmap.cache_clear()
+                    from qt_ui.theme import clear_pixmap_caches
+                    clear_pixmap_caches()
                 except Exception:
                     pass
                 if (self.isMinimized() or not self.isVisible()) and hasattr(self, "stats_workspace"):
@@ -1354,6 +1354,7 @@ class ScoutMainWindow(QMainWindow):
                 currency=self.currency,
                 eur_rate=self._eur_rate(),
                 privacy=self._privacy(),
+                zoom_pct=self.zoom_pct,
                 height_unit=self._height_unit(),
                 skills_catalog=self.status.get("skills", []),
             )
@@ -2178,8 +2179,11 @@ class ScoutMainWindow(QMainWindow):
                 by_uid, by_name = {}, {}
         if hasattr(self, "table_widget") and hasattr(self.table_widget, "model"):
             self.table_widget.model.set_club_colors(by_uid, by_name)
-        if hasattr(self, "stats_workspace") and hasattr(self.stats_workspace, "table_model"):
-            self.stats_workspace.table_model.set_club_colors(by_name)
+        if hasattr(self, "stats_workspace"):
+            if hasattr(self.stats_workspace, "set_club_colors"):
+                self.stats_workspace.set_club_colors(by_name)
+            elif hasattr(self.stats_workspace, "table_model"):
+                self.stats_workspace.table_model.set_club_colors(by_name)
 
     def _on_save_failed(self, msg: str) -> None:
         if self._closing:
@@ -2315,6 +2319,7 @@ class ScoutMainWindow(QMainWindow):
     def _on_column_resized(self, col_key: str, width: int) -> None:
         self.col_widths[col_key] = int(width)
         self.width_mode = "auto"
+        self.table_widget._width_mode = "auto"
         self.btn_fit.setChecked(False)
         self.btn_compact.setChecked(False)
         self.btn_auto.setChecked(True)
@@ -2511,7 +2516,9 @@ class ScoutMainWindow(QMainWindow):
                 self._ensure_clubs_loaded_async()
             self._update_match_status()
         else:
-            if (prev == "shortlist" or tab == "shortlist") and str(self._privacy().get("attribute_masking_mode") or "off").strip().lower() != "off":
+            target_scope = "shortlist" if tab == "shortlist" else self.scope
+            cur_strip_scope = getattr(self.table_widget.filter_strip, "_scope", self.scope)
+            if (prev == "shortlist" or tab == "shortlist" or cur_strip_scope != target_scope) and str(self._privacy().get("attribute_masking_mode") or "off").strip().lower() != "off":
                 self._refresh_table_structure()
             self._run_query(reset_page=True)
 
@@ -2662,18 +2669,23 @@ class ScoutMainWindow(QMainWindow):
                 "sort_bys": list(self.sort_bys),
                 "sort_dirs": dict(self.sort_dirs),
                 "col_filters": {},
-                "adv_filters": {},
+                "adv_filters": {"gender_mode": "all"},
                 "qf_fields": {},
                 "currency": self.currency,
                 "limit": 200000,
                 "offset": 0,
                 "use_export": False,
+                "role_col_strict": bool(self.simplify_roles),
             }
             res = self.state.query(params, full_roles=False, cancel_existing=False)
             rows = res.get("rows") or []
+            try:
+                dest_disp = str(dest.relative_to(core_ui.APP_ROOT)).replace("\\", "/")
+            except ValueError:
+                dest_disp = str(dest)
             if want_json:
                 info = self.state.export_shortlist_json(dest, rows)
-                self._show_toast(f"Exported {info['count']:,} shortlisted players to exports/shortlists/{dest.name}")
+                self._show_toast(f"Exported {info['count']:,} shortlisted players to {dest_disp}")
             else:
                 extra_roles = [str(r) for r in (self.target_roles or [])]
                 core_analyze.write_csv(
@@ -2685,7 +2697,7 @@ class ScoutMainWindow(QMainWindow):
                     self._eur_rate(),
                     extra_roles,
                 )
-                self._show_toast(f"Exported {len(rows):,} shortlisted players to exports/shortlists/{dest.name}")
+                self._show_toast(f"Exported {len(rows):,} shortlisted players to {dest_disp}")
         except Exception as exc:
             QMessageBox.warning(self, "Shortlist Export Failed", str(exc))
 
@@ -2901,7 +2913,8 @@ class ScoutMainWindow(QMainWindow):
         dlg.hide()
         dlg.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        self._schedule_mem_trim()
+        if not self._closing:
+            self._schedule_mem_trim()
 
     # ── Dialog Launchers ─────────────────────────────────────────────
     def _open_positions_picker(self) -> None:
@@ -3070,7 +3083,7 @@ class ScoutMainWindow(QMainWindow):
                     self.adv_filters = res["adv_filters"]
                     self.qf_fields = res["fields"]
                     prev_scope = self.scope
-                    if res.get("scope") in ("my_club", "all"):
+                    if self._active_tab != "shortlist" and res.get("scope") in ("my_club", "all"):
                         self.scope = res["scope"]
                     if "pos" in res:
                         raw_pos = str(res.get("pos") or "").strip()

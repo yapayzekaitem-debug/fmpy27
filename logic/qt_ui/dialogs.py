@@ -1025,6 +1025,12 @@ class MiniPitchWidget(QWidget):
                 return
         super().mousePressEvent(event)
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) and self._hit_test(event.position()) is not None:
+            self.mousePressEvent(event)
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         hit = self._hit_test(event.position())
         if hit != self._hover_pos:
@@ -3504,8 +3510,13 @@ class UpdatesDialog(QDialog):
         self.lbl_status.setText(msg)
 
     def _run_bg(self, task: str, busy_msg: str, fn: Any) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            return
+        if self._worker is not None:
+            try:
+                if self._worker.isRunning():
+                    return
+            except RuntimeError:
+                pass
+            self._worker = None
         self._set_busy(True, busy_msg)
         w = _UpdateTaskWorker(task, fn)
         w.finishedOk.connect(self._on_task_done)
@@ -3528,6 +3539,7 @@ class UpdatesDialog(QDialog):
                 pass
 
     def _on_task_done(self, task: str, res: Any) -> None:
+        self._detach_worker()
         self._set_busy(False, "")
         if task == "check" and isinstance(res, dict):
             self._render(res)
@@ -3563,6 +3575,7 @@ class UpdatesDialog(QDialog):
                 self._trigger_restart()
 
     def _on_task_failed(self, task: str, err: str) -> None:
+        self._detach_worker()
         self._set_busy(False, f"Error: {err}")
         title = "Update Failed" if task == "install_app" else ("Upgrade Failed" if task == "upgrade_libs" else "Check Failed")
         QMessageBox.warning(self, title, err)

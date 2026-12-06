@@ -1770,6 +1770,7 @@ class PlayerTableWidget(QWidget):
         self._pending_reorder: list[str] | None = None
         self._width_mode: str = "fit"
         self._col_widths: dict[str, int] = {}
+        self._last_zoom_pct: int = 100
         self._last_vis_range: tuple[int, int] = (-1, -1)
 
         self._prefetch_timer = QTimer(self)
@@ -1984,6 +1985,12 @@ class PlayerTableWidget(QWidget):
         if self.table.columnWidth(0) != clamped:
             self.table.setColumnWidth(0, clamped)
         else:
+            if self.frozen.columnWidth(0) != clamped:
+                self.frozen_header.blockSignals(True)
+                try:
+                    self.frozen.setColumnWidth(0, clamped)
+                finally:
+                    self.frozen_header.blockSignals(False)
             self._update_frozen_geometry()
             self.filter_strip.sync_geometry(self.header, self.freeze_first)
 
@@ -2021,6 +2028,8 @@ class PlayerTableWidget(QWidget):
         self._sync_overlays()
 
     def apply_theme(self, palette: dict[str, Any], zoom_pct: int, *, currency: str, eur_rate: float, simplify_roles: bool, height_unit: str = "cm") -> None:
+        zoom_changed = int(zoom_pct) != self._last_zoom_pct
+        self._last_zoom_pct = int(zoom_pct)
         self.delegate.set_palette(palette, zoom_pct)
         self.header.palette_dict = palette
         self.frozen_header.palette_dict = palette
@@ -2057,6 +2066,8 @@ class PlayerTableWidget(QWidget):
             view.viewport().setMouseTracking(True)
             view.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, False)
         self.model.set_theme_context(palette, currency=currency, eur_rate=eur_rate, simplify_roles=simplify_roles, height_unit=height_unit)
+        if zoom_changed and self.model.columns:
+            self.apply_column_widths(self._width_mode)
         self._sync_overlays()
 
     def set_columns_and_rows(
@@ -2106,13 +2117,15 @@ class PlayerTableWidget(QWidget):
 
     def _ideal_club_width(self, c: ColDef) -> int:
         """Compute a tight content-fitted width for the Club column from loaded rows (avoids empty gaps)."""
+        zoom_scale = max(0.85, min(1.8, self.delegate.zoom_pct / 100.0))
         f = QFont(self.table.font())
+        f.setPixelSize(max(12, round(13.5 * zoom_scale)))
         f.setWeight(QFont.Weight.DemiBold)
         fm = QFontMetrics(f)
         hdr_w = fm.horizontalAdvance(c.label) + 28
         widths: list[int] = []
         # Badge (~15px * zoom) + gap (6px) + left/right padding (16px)
-        badge_pad = int(round(15 * max(0.85, min(1.5, self.delegate.zoom_pct / 100.0)))) + 24
+        badge_pad = int(round(15 * min(1.5, zoom_scale))) + 24
         for chunk in self.model._chunks.values():
             for row in chunk:
                 cn = str(row.get("club") or "").strip()
@@ -2123,10 +2136,10 @@ class PlayerTableWidget(QWidget):
             if len(widths) >= 120:
                 break
         if not widths:
-            return max(c.min_w, c.def_w)
+            return max(c.min_w, round(c.def_w * zoom_scale))
         widths.sort()
         p92 = widths[min(len(widths) - 1, int(len(widths) * 0.92))]
-        return max(c.min_w, min(176, max(hdr_w, p92)))
+        return max(c.min_w, min(round(176 * zoom_scale), max(hdr_w, p92)))
 
     def refit_club_column(self) -> None:
         """Auto-fit the Club column to loaded rows when not manually resized by the user."""

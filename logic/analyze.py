@@ -349,8 +349,13 @@ def _build_mem_save(path: Path) -> tuple[Any, Any]:
     with _MEM_SAVE_LOCK:
         _MEM_SAVE_BUFFERS[id(idx)] = raw
     try:
-        info = _fs.read_save_info(idx)
-        save = _fs.Save(idx, info, strict=False)
+        read_meta = getattr(_fs, "read_save_metadata", None)
+        if callable(read_meta):
+            info, simulation_date = read_meta(idx)
+            save = _fs.Save(idx, info, strict=False, _simulation_date=simulation_date)
+        else:
+            info = _fs.read_save_info(idx)
+            save = _fs.Save(idx, info, strict=False)
     except BaseException:
         with _MEM_SAVE_LOCK:
             _MEM_SAVE_BUFFERS.pop(id(idx), None)

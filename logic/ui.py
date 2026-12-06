@@ -2086,10 +2086,13 @@ class AnalyzerState:
                 return
 
             source_key = _source_key(p)
+            effective_mode = self.effective_save_parser_mode()
+            loaded_parser = str(self._store.meta.get("parser_used") or "").strip().lower() if self._store is not None else ""
             if (
                 self._store is not None
                 and self._loaded_source_key == source_key
                 and self.save_path == p
+                and (not loaded_parser or loaded_parser == effective_mode)
                 and (
                     not include_stats
                     or (
@@ -2105,7 +2108,6 @@ class AnalyzerState:
                 and fmsave.open is _LazyFmsaveProxy.open
                 and "fmsave" not in sys.modules
             )
-            effective_mode = self.effective_save_parser_mode()
             if use_isolated_worker:
                 self._invalidate_db_sig()
                 self._slab = None

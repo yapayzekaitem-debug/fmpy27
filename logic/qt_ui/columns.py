@@ -455,13 +455,21 @@ def parse_money_bound(raw: str, currency: str, eur_rate: float) -> float | None:
     cur_code = str(currency or "").strip()
     for _ in range(3):
         prev = s
-        if cur_sym and s.lower().startswith(cur_sym.lower()):
+        if cur_sym and s.lower().startswith(cur_sym.lower()) and (
+            not all(ch.isalpha() or ch.isspace() for ch in cur_sym)
+            or len(s) == len(cur_sym)
+            or not s[len(cur_sym)].isalpha()
+        ):
             s = s[len(cur_sym):].strip()
         elif cur_code and len(cur_code) >= 2 and s.lower().startswith(cur_code.lower()) and (len(s) == len(cur_code) or not s[len(cur_code)].isalpha()):
             s = s[len(cur_code):].strip()
         else:
             s = _CURRENCY_PREFIX_RE.sub("", s).strip()
-        if cur_sym and s.lower().endswith(cur_sym.lower()):
+        if cur_sym and s.lower().endswith(cur_sym.lower()) and (
+            not all(ch.isalpha() or ch.isspace() for ch in cur_sym)
+            or len(s) == len(cur_sym)
+            or not s[len(s) - len(cur_sym) - 1].isalpha()
+        ):
             s = s[: len(s) - len(cur_sym)].strip()
         elif cur_code and len(cur_code) >= 2 and s.lower().endswith(cur_code.lower()) and (len(s) == len(cur_code) or not s[len(s) - len(cur_code) - 1].isalpha()):
             s = s[: len(s) - len(cur_code)].strip()

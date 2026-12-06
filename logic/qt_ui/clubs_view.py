@@ -101,7 +101,7 @@ def _is_light(pal: dict[str, Any]) -> bool:
     return str(pal.get("key") or "").lower() == "daylight"
 
 
-def _col_allowed_by_privacy(gate: str, privacy: dict[str, Any]) -> bool:
+def _col_allowed_by_privacy(gate: str, privacy: dict[str, Any], *, is_own_club: bool = False) -> bool:
     if not gate or not privacy:
         return True
     if gate == "ca":
@@ -118,7 +118,7 @@ def _col_allowed_by_privacy(gate: str, privacy: dict[str, Any]) -> bool:
         return not bool(privacy.get("hide_gap") or privacy.get("hide_ca") or privacy.get("hide_pa"))
     if gate == "dwrs":
         if privacy.get("attribute_masking_mode", "off") != "off" and privacy.get("mask_hide_unscouted_ratings"):
-            return False
+            return bool(is_own_club and privacy.get("mask_allow_own_club", True))
     return True
 
 
@@ -847,7 +847,8 @@ class ClubDetailDialog(QDialog):
             left_kv.append(("Avg PA / U21 Wonderkids", f"{pa_s}  /  {wk_s}", strong_fg))
         if not self._privacy.get("hide_proj_ca") and c.get("avg_proj_ca") is not None:
             left_kv.append(("Avg Projected CA", f"{c['avg_proj_ca']:.1f}", ability_color(c["avg_proj_ca"], pal).name()))
-        if not (self._privacy.get("attribute_masking_mode", "off") != "off" and self._privacy.get("mask_hide_unscouted_ratings")):
+        allow_own_ratings = bool(self._club.get("is_managed")) and bool(self._privacy.get("mask_allow_own_club", True))
+        if not (self._privacy.get("attribute_masking_mode", "off") != "off" and self._privacy.get("mask_hide_unscouted_ratings") and not allow_own_ratings):
             if c.get("avg_ip") is not None or c.get("avg_oop") is not None:
                 ip_s = f"{c['avg_ip']:.1f}" if c.get("avg_ip") is not None else "—"
                 oop_s = f"{c['avg_oop']:.1f}" if c.get("avg_oop") is not None else "—"
@@ -918,10 +919,11 @@ class ClubDetailDialog(QDialog):
         root.addWidget(body, 1)
 
     def _effective_squad_cols(self) -> list[tuple[str, str, bool, int, str, str]]:
+        is_own = bool(self._club.get("is_managed"))
         out = [
             _SQUAD_COL_BY_KEY[k]
             for k in self._squad_col_keys
-            if k in _SQUAD_COL_BY_KEY and _col_allowed_by_privacy(_SQUAD_COL_BY_KEY[k][4], self._privacy)
+            if k in _SQUAD_COL_BY_KEY and _col_allowed_by_privacy(_SQUAD_COL_BY_KEY[k][4], self._privacy, is_own_club=is_own)
         ]
         if not any(c[0] == "name" for c in out):
             out.insert(0, _SQUAD_COL_BY_KEY["name"])
@@ -1099,9 +1101,10 @@ class ClubDetailDialog(QDialog):
                     self.tbl_squad.setItem(ri, ci, it)
 
             scale = max(0.75, min(1.8, self._zoom_pct / 100.0))
+            font_px = max(12, round(float(self._palette.get("font_pt", 11)) * 1.24 * scale))
             # Use QSS-scaled font metrics so auto-fit never clips headers/values at 115%-200% zoom
             f_cell = QFont(self.tbl_squad.font())
-            f_cell.setPixelSize(max(12, round(13.5 * scale)))
+            f_cell.setPixelSize(font_px)
             fm = QFontMetrics(f_cell)
             f_bold = QFont(f_cell)
             f_bold.setBold(True)
@@ -1355,7 +1358,7 @@ class ClubsWorkspace(QWidget):
         self._sort_rust_col: int = 7
         self._sort_desc: bool = True
         self._last_col_sig: tuple[str, ...] = ()
-        self._user_resized_cols: set[str] = set()
+        self._user_resized_cols: dict[str, int] = {}
         self._suppress_col_resize: bool = False
 
         self._search_timer = QTimer(self)
@@ -1824,17 +1827,17 @@ class ClubsWorkspace(QWidget):
         self._autosize_cols()
         self.stack.setCurrentIndex(1)
 
-    def _on_club_section_resized(self, logical: int, _old: int, _new: int) -> None:
+    def _on_club_section_resized(self, logical: int, _old: int, new_size: int) -> None:
         if self._suppress_col_resize:
             return
         spec = self.table_model.col_spec(logical)
         if spec is not None:
-            self._user_resized_cols.add(spec[0])
+            self._user_resized_cols[spec[0]] = max(40, int(new_size))
 
     def _on_club_header_double_clicked(self, logical: int) -> None:
         spec = self.table_model.col_spec(logical)
         if spec is not None:
-            self._user_resized_cols.discard(spec[0])
+            self._user_resized_cols.pop(spec[0], None)
             self._autosize_cols()
 
     def _autosize_cols(self) -> None:
@@ -1858,6 +1861,7 @@ class ClubsWorkspace(QWidget):
             for ci, spec in enumerate(self.table_model._cols):
                 ck, hdr_lbl, _rc, _desc, def_w, _ar, _gate = spec
                 if ck in self._user_resized_cols:
+                    self.table_view.setColumnWidth(ci, max(40, int(self._user_resized_cols[ck])))
                     continue
                 # Include sort indicator room in header measurement
                 w_hdr = fm_b.horizontalAdvance(f"{hdr_lbl} ▼") + 18

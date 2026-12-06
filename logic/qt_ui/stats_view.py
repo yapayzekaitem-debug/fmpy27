@@ -1065,7 +1065,7 @@ class AttributesAccordionSection(QFrame):
 
         self._body = QWidget(self)
         bl = QVBoxLayout(self._body)
-        bl.setContentsMargins(16, 8, 16, 14)
+        bl.setContentsMargins(12, 8, 12, 12)
         bl.setSpacing(10)
 
         p1_hex = _p1_color(pal).name()
@@ -1134,18 +1134,19 @@ class AttributesAccordionSection(QFrame):
         def _make_val_lbl(txt: str, col_hex: str, is_20: bool, winner_hex: str, parent_w: QWidget) -> QLabel:
             vl = QLabel(txt, parent_w)
             vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            vl.setMinimumWidth(36 if is_cmp else 38)
+            vl.setMinimumWidth(32 if is_cmp else 36)
+            val_px = "16px" if is_cmp else "17px"
             deco = " text-decoration: underline;" if winner_hex else ""
             if is_20:
                 vl.setStyleSheet(
-                    f"color: {col_hex}; font-size: 17px; font-weight: 800;{deco} "
+                    f"color: {col_hex}; font-size: {val_px}; font-weight: 800;{deco} "
                     f"background-color: {stat20_bg}; border: 1px solid {stat20_bd}; "
                     f"border-radius: 4px; padding: 0px 4px;"
                 )
             else:
                 fw = "800" if winner_hex else "700"
                 vl.setStyleSheet(
-                    f"color: {col_hex}; font-size: 17px; font-weight: {fw};{deco} "
+                    f"color: {col_hex}; font-size: {val_px}; font-weight: {fw};{deco} "
                     f"background: transparent; border: none; padding: 0px 2px;"
                 )
             return vl
@@ -1166,7 +1167,7 @@ class AttributesAccordionSection(QFrame):
                 f"QFrame#AttrRow:hover {{ background-color: {attr_hover_bg}; }}"
             )
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setContentsMargins(10, 8, 10, 8)
             cl.setSpacing(6)
 
             ch = QHBoxLayout()
@@ -1196,7 +1197,8 @@ class AttributesAccordionSection(QFrame):
 
             def _render_rows_col(sub_items: list[tuple[str, Any, Any, bool]]) -> QWidget:
                 col_w = QWidget(card)
-                col_w.setStyleSheet("background: transparent; border: none;")
+                col_w.setObjectName("AttrCol")
+                col_w.setStyleSheet("QWidget#AttrCol { background: transparent; border: none; }")
                 col_lay = QVBoxLayout(col_w)
                 col_lay.setContentsMargins(0, 0, 0, 0)
                 col_lay.setSpacing(1)
@@ -1204,14 +1206,18 @@ class AttributesAccordionSection(QFrame):
                     t1, c1, is20_1, n1 = _fmt_fm27_attr_val(rv1, pal, invert=inv)
                     row_f = QFrame(col_w)
                     row_f.setObjectName("AttrRow")
+                    row_f.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
                     row_f.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
                     rl = QHBoxLayout(row_f)
-                    rl.setContentsMargins(6, 4, 6, 4)
-                    rl.setSpacing(6)
+                    rl.setContentsMargins(5, 4, 5, 4)
+                    rl.setSpacing(4 if is_cmp else 6)
 
                     kl = QLabel(disp_lbl, row_f)
+                    kl.setWordWrap(True)
+                    kl.setMinimumWidth(0)
+                    kl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
                     kl.setStyleSheet(
-                        f"color: {lbl_hex}; font-size: 14.5px; font-weight: 500; "
+                        f"color: {lbl_hex}; font-size: {'13.5px' if is_cmp else '14px'}; font-weight: 500; "
                         f"background: transparent; border: none;"
                     )
                     rl.addWidget(kl, 1)
@@ -1245,9 +1251,9 @@ class AttributesAccordionSection(QFrame):
                         rl.addWidget(_make_val_lbl(t1, c1, is20_1, win1_hex, row_f))
                         dl = QLabel(d_txt, row_f)
                         dl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                        dl.setFixedWidth(36)
+                        dl.setFixedWidth(30)
                         dl.setStyleSheet(
-                            f"color: {d_col}; font-size: 14px; font-weight: {d_fw}; "
+                            f"color: {d_col}; font-size: 13.5px; font-weight: {d_fw}; "
                             f"background: transparent; border: none;"
                         )
                         rl.addWidget(dl)
@@ -1296,8 +1302,8 @@ class AttributesAccordionSection(QFrame):
 
         grid3 = QGridLayout()
         grid3.setContentsMargins(0, 0, 0, 0)
-        grid3.setHorizontalSpacing(12)
-        grid3.setVerticalSpacing(12)
+        grid3.setHorizontalSpacing(10)
+        grid3.setVerticalSpacing(10)
         for col_i, (gname, anames) in enumerate(main_cols_spec):
             rows_spec: list[tuple[str, Any, Any, bool]] = []
             for an in anames:
@@ -2072,7 +2078,7 @@ class PlayerStatsModal(QDialog):
             pm = QPixmap(str(fp))
             if not pm.isNull():
                 dpr = 2
-                inner = 64
+                inner = max(56, 68 - 2 * border_px - 2)
                 scaled = pm.scaled(
                     inner * dpr,
                     inner * dpr,
@@ -2709,9 +2715,20 @@ class ScatterPlotWidget(QWidget):
         self._eur_rate = eur_rate
         self.update()
 
+    def _scaled_font(self, delta_pt: int, *, min_px: int = 10, bold: bool = False) -> QFont:
+        f = QFont(self.font())
+        px = f.pixelSize()
+        if px > 0:
+            f.setPixelSize(max(min_px, px + delta_pt))
+        else:
+            pt = f.pointSize()
+            f.setPointSize(max(8, (pt if pt > 0 else 10) + delta_pt))
+        if bold:
+            f.setBold(True)
+        return f
+
     def _plot_rect(self) -> QRectF:
-        f_tick = QFont(self.font())
-        f_tick.setPointSize(max(8, f_tick.pointSize() - 2))
+        f_tick = self._scaled_font(-2, min_px=10)
         fm = QFontMetrics(f_tick)
         y0, y1 = self._y_bounds
         max_yw = 36
@@ -2854,8 +2871,7 @@ class ScatterPlotWidget(QWidget):
         strong_col = QColor(pal.get("text_strong", "#ffffff"))
 
         # ── Top Legend Row ──
-        f_leg = QFont(self.font())
-        f_leg.setPointSize(max(8, f_leg.pointSize() - 1))
+        f_leg = self._scaled_font(-1, min_px=11)
         p.setFont(f_leg)
         fm_l = QFontMetrics(f_leg)
         lx = rect.left()
@@ -2900,8 +2916,7 @@ class ScatterPlotWidget(QWidget):
             return
 
         # ── Gridlines & Axis Ticks (5 steps) ──
-        f_tick = QFont(self.font())
-        f_tick.setPointSize(max(8, f_tick.pointSize() - 2))
+        f_tick = self._scaled_font(-2, min_px=10)
         p.setFont(f_tick)
         x0, x1 = self._x_bounds
         y0, y1 = self._y_bounds
@@ -2941,9 +2956,7 @@ class ScatterPlotWidget(QWidget):
         # ── Axis Titles ──
         sd_x = se.STAT_BY_KEY.get(self._x_key)
         sd_y = se.STAT_BY_KEY.get(self._y_key)
-        f_ax = QFont(self.font())
-        f_ax.setPointSize(max(8, f_ax.pointSize() - 1))
-        f_ax.setBold(True)
+        f_ax = self._scaled_font(-1, min_px=11, bold=True)
         p.setFont(f_ax)
         p.setPen(strong_col)
         p.drawText(
@@ -3479,6 +3492,8 @@ class StatisticsWorkspace(QWidget):
         self._sl_uids: set[int] = set()
         self._skills_catalog: list[dict[str, Any]] = []
         self._height_unit: str = "cm"
+        self._zoom_pct: int = 100
+        self._club_colors_by_name: dict[str, tuple[int, int]] = {}
 
         self._active_cat: str = "Attacking"
         self._view_mode: str = "scatter"  # "table" | "scatter"
@@ -3533,6 +3548,7 @@ class StatisticsWorkspace(QWidget):
         self._shown_count = 0
         self._total_count = 0
         self._pending_club_search = False
+        self._club_colors_by_name.clear()
         self._reset_filter_widgets()
         self.clear_view_buffers()
 
@@ -3593,6 +3609,7 @@ class StatisticsWorkspace(QWidget):
         # ── ROW 1: Category Pills + Heatmap / Percentiles / vs Same Pos + Table|Scatter + Export CSV ──
         row1_frame = QFrame(self)
         row1_frame.setObjectName("ToolBar")
+        row1_frame.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         r1 = QHBoxLayout(row1_frame)
         r1.setContentsMargins(12, 6, 12, 6)
         r1.setSpacing(5)
@@ -3653,6 +3670,7 @@ class StatisticsWorkspace(QWidget):
         # ── ROW 2: Search + ★ Shortlist + Min mins + Position Pills + Clear + Matched Count ──
         row2_frame = QFrame(self)
         row2_frame.setObjectName("FilterBar")
+        row2_frame.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         r2 = QHBoxLayout(row2_frame)
         r2.setContentsMargins(12, 5, 12, 5)
         r2.setSpacing(5)
@@ -3719,6 +3737,7 @@ class StatisticsWorkspace(QWidget):
         # ── ROW 3: Scatter Controls Bar (X Axis + Min/Max | Y Axis + Min/Max | Swap) ──
         self.scatter_bar = QFrame(self)
         self.scatter_bar.setObjectName("FilterBar")
+        self.scatter_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         r3 = QHBoxLayout(self.scatter_bar)
         r3.setContentsMargins(12, 5, 12, 5)
         r3.setSpacing(6)
@@ -3875,6 +3894,16 @@ class StatisticsWorkspace(QWidget):
         self.lbl_state_sub.setText(subtitle)
         self.stack.setCurrentIndex(0)
 
+    def set_club_colors(self, by_name: dict[str, tuple[int, int]] | None) -> None:
+        self._club_colors_by_name = dict(by_name or {})
+        self.table_model.set_club_colors(self._club_colors_by_name)
+
+    def _apply_row_metrics(self) -> None:
+        scale = max(0.75, min(1.8, self._zoom_pct / 100.0))
+        rh = max(26, round(int(self._palette.get("row_h", 34)) * scale))
+        if hasattr(self, "table_view"):
+            self.table_view.verticalHeader().setDefaultSectionSize(rh)
+
     def set_theme_context(
         self,
         *,
@@ -3882,6 +3911,7 @@ class StatisticsWorkspace(QWidget):
         currency: str,
         eur_rate: float,
         privacy: dict[str, Any],
+        zoom_pct: int | None = None,
         height_unit: str | None = None,
         skills_catalog: list[dict[str, Any]] | None = None,
     ) -> None:
@@ -3893,11 +3923,15 @@ class StatisticsWorkspace(QWidget):
         priv_changed = new_priv != prev_priv
         cur_changed = (currency, eur_rate) != prev_cur
         hu_changed = new_hu != prev_hu
+        zoom_changed = zoom_pct is not None and max(50, min(200, int(zoom_pct))) != self._zoom_pct
         self._palette = palette
         self._currency = currency
         self._eur_rate = eur_rate
         self._privacy = new_priv
         self._height_unit = new_hu
+        if zoom_pct is not None:
+            self._zoom_pct = max(50, min(200, int(zoom_pct)))
+        self._apply_row_metrics()
         if skills_catalog is not None:
             self._skills_catalog = list(skills_catalog)
         if priv_changed or cur_changed or hu_changed:
@@ -3923,6 +3957,8 @@ class StatisticsWorkspace(QWidget):
                 self._refresh_scatter_only()
                 return
         self.table_model.set_visual_context(palette=palette, currency=currency, eur_rate=eur_rate)
+        if zoom_changed and self._view_mode == "table":
+            self._autosize_table_cols()
         self.scatter_widget.update_visual_context(palette=palette, currency=currency, eur_rate=eur_rate)
 
     def set_shortlist_uids(self, uids: set[int], *, recompute: bool = True) -> None:
@@ -3988,6 +4024,7 @@ class StatisticsWorkspace(QWidget):
         self._total_count = int(meta.get("active_count") or meta.get("total_with_mins") or 0)
         if not ready:
             self._last_save_key = ""
+            self._club_colors_by_name.clear()
             self.clear_view_buffers()
             self._sync_toolbar_state()
             self.show_loading("No Save Loaded", "Open an FM27 .fm save to analyze match statistics, radars, and scatter plots.")
@@ -3996,11 +4033,11 @@ class StatisticsWorkspace(QWidget):
         if self._state is not None and hasattr(self._state, "club_colors"):
             try:
                 _by_uid, by_name = self._state.club_colors()
-                self.table_model.set_club_colors(by_name)
+                self.set_club_colors(by_name)
             except Exception:
-                self.table_model.set_club_colors({})
+                self.set_club_colors({})
         else:
-            self.table_model.set_club_colors({})
+            self.set_club_colors({})
         self._qf_cache_dirty = True
         self._populate_axis_combos()
         if is_new_save:
@@ -4362,6 +4399,8 @@ class StatisticsWorkspace(QWidget):
                 vs_same_pos=self._vs_same_pos,
                 allowed_uids=allowed_uids,
             )
+            if not self.table_model._club_colors_by_name and self._club_colors_by_name:
+                self.table_model.set_club_colors(self._club_colors_by_name)
             shown, total = self.table_model.set_rust_buffer(
                 buf,
                 stat_keys=cols,
@@ -4389,15 +4428,19 @@ class StatisticsWorkspace(QWidget):
 
     def _autosize_table_cols(self) -> None:
         hdr = self.table_view.horizontalHeader()
-        fm = QFontMetrics(self.table_view.font())
-        f_bold = QFont(self.table_view.font())
+        scale = max(0.75, min(1.8, self._zoom_pct / 100.0))
+        font_px = max(12, round(float(self._palette.get("font_pt", 11)) * 1.24 * scale))
+        f_cell = QFont(self.table_view.font())
+        f_cell.setPixelSize(font_px)
+        fm = QFontMetrics(f_cell)
+        f_bold = QFont(f_cell)
         f_bold.setBold(True)
         fm_b = QFontMetrics(f_bold)
         sample_n = min(self.table_model.rowCount(), 120)
 
         def _fit_text_col(col_idx: int, min_w: int, max_w: int, extra_px: int, use_bold: bool = False) -> int:
             h_txt = str(self.table_model.headerData(col_idx, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
-            w_hdr = fm_b.horizontalAdvance(h_txt) + 22
+            w_hdr = fm_b.horizontalAdvance(f"{h_txt} ▼") + 16
             meas = fm_b if use_bold else fm
             ws: list[int] = []
             for r in range(sample_n):
@@ -4412,13 +4455,12 @@ class StatisticsWorkspace(QWidget):
                 target = w_hdr
             return max(min_w, min(max_w, target))
 
-        self.table_view.setColumnWidth(0, _fit_text_col(0, 128, 210, 26, use_bold=True))
-        self.table_view.setColumnWidth(1, _fit_text_col(1, 86, 172, 34, use_bold=True))
-        self.table_view.setColumnWidth(2, 46)
-        self.table_view.setColumnWidth(3, _fit_text_col(3, 62, 122, 16, use_bold=False))
+        self.table_view.setColumnWidth(0, _fit_text_col(0, round(128 * scale), round(220 * scale), 26, use_bold=True))
+        self.table_view.setColumnWidth(1, _fit_text_col(1, round(86 * scale), round(180 * scale), 34, use_bold=True))
+        self.table_view.setColumnWidth(2, _fit_text_col(2, round(46 * scale), round(92 * scale), 14, use_bold=False))
+        self.table_view.setColumnWidth(3, _fit_text_col(3, round(62 * scale), round(128 * scale), 16, use_bold=False))
         for c in range(4, self.table_model.columnCount()):
-            h_txt = str(self.table_model.headerData(c, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
-            self.table_view.setColumnWidth(c, max(68, min(116, fm_b.horizontalAdvance(h_txt) + 22)))
+            self.table_view.setColumnWidth(c, _fit_text_col(c, round(68 * scale), round(145 * scale), 18, use_bold=False))
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
 
     def _refresh_scatter_only(self) -> None:
