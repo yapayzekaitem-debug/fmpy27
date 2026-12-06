@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 import analyze as core_analyze
+import ui as core_ui
 from dwrs import familiarity_degree_info
 from exporter_io import _read_text_with_fallback
 from qt_ui.columns import (
@@ -1116,7 +1117,9 @@ class ScoutMainWindow(QMainWindow):
 
         self.btn_import_shortlist = QPushButton("Import Shortlist…", self.nav_bar)
         self.btn_import_shortlist.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_import_shortlist.setToolTip("Import player UIDs from an exported shortlist (.json or .csv)")
+        self.btn_import_shortlist.setToolTip(
+            "You can import your BepInEx export CSVs (or saved .json / .csv / .html shortlists) to import players into your Shortlist"
+        )
         self.btn_import_shortlist.clicked.connect(self._import_shortlist)
         self.btn_import_shortlist.hide()
 
@@ -2691,14 +2694,18 @@ class ScoutMainWindow(QMainWindow):
             QMessageBox.information(self, "No Save Loaded", "Load a save file before importing a shortlist.")
             return
         try:
-            exp_dir = core_ui.ensure_export_subdir("shortlists")
+            exp_dir = resolve_exports_dir(self.state.config)
+            exp_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
-            exp_dir = Path.home()
+            try:
+                exp_dir = core_ui.ensure_export_subdir("shortlists")
+            except OSError:
+                exp_dir = Path.home()
         src_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Import Shortlist",
+            "Import Shortlist (BepInEx CSV or Saved Shortlist)",
             str(exp_dir),
-            "Shortlist Files (*.json *.csv *.txt);;FMPY27 Shortlist JSON (*.json);;CSV Files (*.csv);;All Files (*)",
+            "Shortlist / BepInEx CSV (*.csv *.json *.html *.htm *.txt);;CSV Files (*.csv);;FMPY27 Shortlist JSON (*.json);;All Files (*)",
         )
         if not src_path:
             return

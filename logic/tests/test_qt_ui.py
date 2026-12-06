@@ -473,8 +473,20 @@ class QtUiParityTests(unittest.TestCase):
                     parsed_uids = state.parse_shortlist_file(sl_json)
                     self.assertEqual(parsed_uids, [101, 202, 303])
                     sl_csv = sl_dir / "test_sl.csv"
-                    sl_csv.write_text("uid,name\n404,Beta\nr-505,Gamma\n", encoding="utf-8")
+                    sl_csv.write_text("Unique ID;Name\n404;Beta\nr-505;Gamma\n", encoding="utf-8")
                     self.assertEqual(state.parse_shortlist_file(sl_csv), [404, 505])
+                    # Verify click handlers don't raise NameError (mocking QFileDialog cancel)
+                    win.status["save"] = {"name": "mock.fm", "path": str(tmp_p / "mock.fm")}
+                    with patch("qt_ui.main_window.QFileDialog.getOpenFileName", return_value=("", "")), \
+                         patch("qt_ui.main_window.QFileDialog.getSaveFileName", return_value=("", "")), \
+                         patch.object(core_ui, "EXPORTED_SHORTLISTS_DIR", sl_dir), \
+                         patch.object(core_ui, "EXPORTED_SAVES_DIR", tmp_p / "exports" / "saves"), \
+                         patch.object(core_ui, "EXPORTED_PLAYERS_DIR", tmp_p / "exports" / "players"):
+                        win._shortlist_uids = {101}
+                        win._import_shortlist()
+                        win._export_shortlist()
+                        win._export_csv(all_roles=False)
+                        win._export_save_db()
                 finally:
                     state.close()
         # Verify unpatched categorized exports folder lives directly under FMPY27/exports/

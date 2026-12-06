@@ -3956,6 +3956,7 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Import Failed", str(exc))
 
     def _import_weighing_file(self) -> None:
+        import ui as core_ui
         start_dir = str(core_ui.ensure_export_subdir("weighings"))
         path, _ = QFileDialog.getOpenFileName(self, "Import Weighing JSON", start_dir, "JSON Files (*.json)")
         if not path:

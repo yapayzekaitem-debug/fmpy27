@@ -3282,16 +3282,28 @@ class AnalyzerState:
                     _push(item.get("uid") if isinstance(item, dict) else item)
             return out
 
+        if suf in (".html", ".htm"):
+            try:
+                exp = load_export(p)
+                for u in exp.uids:
+                    _push(u)
+                return out
+            except Exception:
+                pass
+
         import csv as _csv
         text = p.read_text(encoding="utf-8-sig", errors="replace")
         if suf == ".csv":
-            reader = _csv.reader(text.splitlines())
+            lines = text.splitlines()
+            first = lines[0] if lines else ""
+            delim = ";" if (first.count(";") > first.count(",") and first.count(";") >= first.count("\t")) else ("\t" if first.count("\t") > first.count(",") else ",")
+            reader = _csv.reader(lines, delimiter=delim)
             header = next(reader, None)
             if header is not None:
                 uid_col = -1
                 for idx, h in enumerate(header):
                     hl = str(h).strip().lower()
-                    if hl in ("uid", "unique id", "id", "player_uid", "player id"):
+                    if hl in ("uid", "unique id", "id", "player_uid", "player id", "unique_id"):
                         uid_col = idx
                         break
                 if uid_col >= 0:
