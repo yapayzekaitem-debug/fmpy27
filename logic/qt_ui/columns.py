@@ -86,7 +86,7 @@ BASE_COLS: tuple[ColDef, ...] = (
     ColDef("release_clause", "Money & Contract", "release_clause", "Release Clause", True, False, True, 114, 86, modal_label="Release Clause", tip_title="Minimum Fee Release Clause", tip_body="Active minimum fee release clause from the player's contract (in selected currency), or — if none. Hover a cell for clause details (e.g. Foreign / Domestic / Relegation). Filter supports K/M (e.g. 20M)."),
     ColDef("contract_end", "Money & Contract", "contract_end", "Expires", False, False, False, 94, 76, tip_title="Contract Expiry Date", tip_body="End date of the player's current contract."),
     ColDef("squad_status", "Money & Contract", "squad_status", "Agreed Time", False, False, False, 120, 80, tip_title="Agreed Playing Time", tip_body="Squad status agreed in current contract."),
-    ColDef("on_loan", "Money & Contract", "on_loan", "Loan", False, True, False, 56, 46, tip_title="On Loan", tip_body="Shows 'Yes' if player is currently out/in on loan."),
+    ColDef("on_loan", "Money & Contract", "on_loan", "Loan", False, True, False, 56, 46, tip_title="On Loan", tip_body="Shows 'Loan' if player is currently on loan (loaned players are also subtly tinted in the Name column)."),
 
     ColDef("caps", "Match Stats", "caps", "Caps", True, False, False, 56, 44, tip_title="International Caps (Save Stats)", tip_body="International appearances recorded in the save's player season stats."),
     ColDef("apps", "Match Stats", "apps", "Apps", True, False, False, 56, 44, tip_title="Season Appearances (Save Stats)", tip_body="Current-season club appearances (starts + subs) from save season stats."),

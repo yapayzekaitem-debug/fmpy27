@@ -1332,7 +1332,7 @@ def _resolve_sort_term(
 def _result_row(
     r: sqlite3.Row | dict[str, Any], scores: dict[str, float], req_roles: Iterable[str],
     target_role: str | None, extra: dict | None, full_roles: bool, attr_names: tuple[str, ...] | None = None,
-    *, include_skills: bool = True,
+    *, include_skills: bool = True, loan_parent_club: str = "",
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "uid": r["uid"],
@@ -1412,6 +1412,7 @@ def _result_row(
         "contract_end": r["contract_end_str"] or "",
         "squad_status": r["squad_status"] or "",
         "on_loan": "Yes" if r["on_loan"] else "",
+        "loan_parent_club": loan_parent_club if r["on_loan"] else "",
         "attrs": (dict(zip(ATTR_NAMES_ORDERED, r["attr_vec"])) if attr_names is None else
                   {name: r["attr_vec"][ATTR_INDEX[name]] for name in attr_names}),
         "extra": extra or {},
@@ -1491,6 +1492,7 @@ class AnalyzerState:
         self._active_query_token: CancelToken | None = None
         self._meta_lock = threading.RLock()
         self._facepack = FacepackResolver()
+        self._last_drawer_vec: tuple[str, int, tuple[int, ...], tuple[int, ...], bool, int | None, int | None] | None = None
         self._updater = UpdateManager()
         self._session_stats = SessionStatsTracker(
             install_id=str(self.config.get("stats_client_id") or "").strip(),
@@ -1887,6 +1889,7 @@ class AnalyzerState:
         self._role_score_cache.clear()
         self._strict_engines.clear()
         self._empirical_role_engine = None
+        self._last_drawer_vec = None
 
     def _role_column_engine(self, use_strict_roles: bool) -> tuple[DwrsEngine, str]:
         """Return engine & cache key for individual role:* columns.
@@ -1906,6 +1909,40 @@ class AnalyzerState:
         with self._meta_lock:
             fp_dir = self.config.get("facepack_dir")
         return self._facepack.resolve(fp_dir, uid)
+
+    def resolve_face_nonblocking(
+        self,
+        uid: int,
+        on_ready: Callable[[], None] | None = None,
+    ) -> tuple[Path | None, bool]:
+        with self._meta_lock:
+            fp_dir = self.config.get("facepack_dir")
+        return self._facepack.resolve_nonblocking(fp_dir, uid, on_ready=on_ready)
+
+    def clear_facepack_callbacks(self) -> None:
+        self._facepack.clear_ready_callbacks()
+
+    def on_loan_uids(self) -> set[int]:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return set()
+            return set(store.on_loan_uids())
+
+    def club_name_for_uid(self, club_uid: int | None) -> str:
+        if club_uid is None or isinstance(club_uid, bool):
+            return ""
+        try:
+            cuid_i = int(club_uid)
+        except (TypeError, ValueError):
+            return ""
+        if cuid_i < 0:
+            return ""
+        with self._lock:
+            store = self._store
+            if store is None:
+                return ""
+            return str(store.club_names_by_uid().get(cuid_i, ""))
 
     def stop_watches(self) -> None:
         with self._exp_cond:
@@ -4475,6 +4512,7 @@ class AnalyzerState:
         )
         rows = []
         attr_names = None if columns is None else tuple(c[5:] for c in columns if c.startswith("attr:") and c[5:] in ATTR_INDEX)
+        club_names_cache: dict[int, str] | None = None
         for r in hydrated_rows:
             evaluated = None
             if full_roles:
@@ -4501,6 +4539,16 @@ class AnalyzerState:
                     if value is not None:
                         scores[role] = value
             extra = export_rows.get(r["uid"]) if export_rows is not None else None
+            lp_club = ""
+            lp_uid = r["loan_parent_club_uid"]
+            if r["on_loan"] and lp_uid is not None and not isinstance(lp_uid, bool):
+                lp_uid_i = int(lp_uid)
+                if lp_uid_i >= 0 and lp_uid_i != r["club_uid"]:
+                    if club_names_cache is None:
+                        club_names_cache = store.club_names_by_uid()
+                    lp_cand = str(club_names_cache.get(lp_uid_i, "")).strip()
+                    if lp_cand and lp_cand.lower() not in ("free agent", str(r["club"] or "").strip().lower()):
+                        lp_club = lp_cand
             row = _result_row(
                 r,
                 scores,
@@ -4510,6 +4558,7 @@ class AnalyzerState:
                 full_roles,
                 attr_names,
                 include_skills=need_skills,
+                loan_parent_club=lp_club,
             )
             if columns is not None:
                 for group in _GROUP_COLUMNS.keys() - display_groups:
@@ -4619,7 +4668,58 @@ class AnalyzerState:
                 export_row=(extra_map if use_export and extra_map else None),
             )
 
-    def player_detail(self, uid: int, *, drawer: str = "", use_export: bool = True) -> dict[str, Any] | None:
+    def needs_cold_drawer_role_engine(self) -> bool:
+        with self._lock:
+            return (
+                str(self.config["dwrs"].get("rating_mode", "strict")) == "strict"
+                and self._empirical_role_engine is None
+            )
+
+    def player_drawer_roles(self, uid: int, *, raw_mode: bool = True) -> dict[str, float]:
+        """Compute full IP/OOP role scores for PlayerDrawer (respecting Fog-of-War & privacy)."""
+        with self._lock:
+            if self.save_path is None:
+                return {}
+            store = self._store
+            if store is None:
+                return {}
+            uid_i = int(uid)
+            skey = self._loaded_source_key or ""
+            privacy = _normalize_privacy_config(self.config.get("privacy"))
+            cached = self._last_drawer_vec
+            if cached is not None and cached[0] == skey and cached[1] == uid_i:
+                _sk, _cu, vec, pos_tup, is_gk, c_uid, lp_uid = cached
+            else:
+                r = store.get_row_by_uid(uid_i)
+                if r is None:
+                    return {}
+                vec = tuple(r["attr_vec"])
+                pos_tup = tuple(r["pos_tuple"])
+                min_pos_rating = int(self.config["dwrs"].get("min_position_rating", 15))
+                _positions, gk, outfield = self.engine.position_info(pos_tup, min_pos_rating)
+                is_gk = gk and not outfield
+                c_uid = r["club_uid"]
+                lp_uid = r["loan_parent_club_uid"]
+            if _is_player_masked(c_uid, lp_uid, self.managed_club_uid, privacy) and privacy.get("mask_hide_unscouted_ratings"):
+                return {}
+            role_eng, _ = self._role_column_engine(use_strict_roles=False)
+            roles = role_eng.valid_roles if raw_mode else (role_eng.gk_roles if is_gk else role_eng.outfield_roles)
+            scores: dict[str, float] = {}
+            for role in roles:
+                score = role_eng.evaluate_vec(vec, role, pos_tup)
+                if score is not None:
+                    scores[role] = round(score, 2)
+            return scores
+
+    def player_detail(
+        self,
+        uid: int,
+        *,
+        drawer: str = "",
+        use_export: bool = True,
+        face_on_ready: Callable[[], None] | None = None,
+        include_roles: bool = True,
+    ) -> dict[str, Any] | None:
         with self._lock:
             if self.save_path is None:
                 return None
@@ -4639,19 +4739,38 @@ class AnalyzerState:
             min_pos_rating = int(self.config["dwrs"].get("min_position_rating", 15))
             privacy = _normalize_privacy_config(self.config.get("privacy"))
             extra_map = (self.active_export.rows_by_uid.get(uid, {}) if (use_export and self.active_export) else {})
+            lp_club = ""
+            lp_uid = r["loan_parent_club_uid"]
+            if r["on_loan"] and lp_uid is not None and not isinstance(lp_uid, bool):
+                lp_uid_i = int(lp_uid)
+                if lp_uid_i >= 0 and lp_uid_i != r["club_uid"]:
+                    lp_cand = str(store.club_names_by_uid().get(lp_uid_i, "")).strip()
+                    if lp_cand and lp_cand.lower() not in ("free agent", str(r["club"] or "").strip().lower()):
+                        lp_club = lp_cand
             if drawer:
                 positions, gk, outfield = self.engine.position_info(pos_tup, min_pos_rating)
                 is_gk = gk and not outfield
-                role_eng, _ = self._role_column_engine(use_strict_roles=False)
-                roles = role_eng.valid_roles if drawer == "raw" else (role_eng.gk_roles if is_gk else role_eng.outfield_roles)
-                scores = {}
-                for role in roles:
-                    score = role_eng.evaluate_vec(vec, role, pos_tup)
-                    if score is not None:
-                        scores[role] = round(score, 2)
+                scores: dict[str, float] = {}
+                roles_deferred = False
+                if include_roles:
+                    role_eng, _ = self._role_column_engine(use_strict_roles=False)
+                    roles = role_eng.valid_roles if drawer == "raw" else (role_eng.gk_roles if is_gk else role_eng.outfield_roles)
+                    for role in roles:
+                        score = role_eng.evaluate_vec(vec, role, pos_tup)
+                        if score is not None:
+                            scores[role] = round(score, 2)
+                else:
+                    roles_deferred = True
+                face_path, face_pending = self.resolve_face_nonblocking(uid, on_ready=face_on_ready)
                 detail = {
                     **{key: r[key] for key in ("uid", "name", "age", "club", "ca", "pa", "value_num", "release_clause_num", "release_clause_info", "wage_wk_num", "wage_yr_num", "contract_end_str", "height_num", "left_foot", "right_foot", "prof", "amb", "inj", "pres", "cons", "imp_m", "loyalty", "adaptability", "sportsmanship", "temperament", "controversy", "versatility", "dirtiness", "rep_current", "rep_home", "rep_world", "rep_bucket", "club_reputation")},
-                    "has_face": self.resolve_face(uid) is not None,
+                    "on_loan": bool(r["on_loan"]),
+                    "loan_parent_club_uid": r["loan_parent_club_uid"],
+                    "loan_parent_club": lp_club,
+                    "has_face": face_path is not None,
+                    "face_path": str(face_path) if face_path is not None else "",
+                    "face_pending": bool(face_pending),
+                    "roles_deferred": roles_deferred,
                     "skill_count": len(r["skill_ids"]) if r["skill_ids"] is not None else None,
                     "skills": _skill_names(r["skill_ids"]),
                     "nation_keys": [k for k in (r["nation_keys"] or "").split(",") if k],
@@ -4663,7 +4782,7 @@ class AnalyzerState:
                 }
                 if isinstance(detail.get("pa"), (int, float)) and detail["pa"] < 0:
                     detail["pa"] = None
-                return _apply_privacy_to_row(
+                out_detail = _apply_privacy_to_row(
                     detail,
                     club_uid=r["club_uid"],
                     loan_parent_uid=r["loan_parent_club_uid"],
@@ -4671,6 +4790,16 @@ class AnalyzerState:
                     privacy=privacy,
                     export_row=(extra_map if use_export and extra_map else None),
                 )
+                self._last_drawer_vec = (
+                    self._loaded_source_key or "",
+                    int(uid),
+                    vec,
+                    pos_tup,
+                    bool(is_gk),
+                    r["club_uid"],
+                    r["loan_parent_club_uid"],
+                )
+                return out_detail
             dev_inputs = struct.unpack("<14h", r["dev_inputs"])
             dev = compute_development_from_inputs(dev_inputs, self.config["development"], is_gk=is_gk_pos_tuple(pos_tup))
             eval_res = self.engine.evaluate_player_vec(
@@ -4688,7 +4817,7 @@ class AnalyzerState:
             values = dict(r)
             values.update(zip(_SUMMARY_COLS, _summary_values(eval_res)))
             values.update(dev_pct=dev.dev_probability, ga_dev_pct=dev.ga_dev_probability, proj_ca=dev.projected_ca)
-            result = _result_row(values, eval_res["all_scores"], (), None, extra, True)
+            result = _result_row(values, eval_res["all_scores"], (), None, extra, True, loan_parent_club=lp_club)
             del result["role_scores"]
             result["strict_scores"] = strict_scores
             result["pos_ratings"] = pos_ratings

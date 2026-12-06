@@ -755,6 +755,8 @@ class CompactPlayerStore:
             lock.acquire()
         try:
             self._club_colors_cache = None
+            self._club_names_cache = None
+            self._on_loan_uids_cache = None
             h = getattr(self, "_handle", 0)
             if h and _RLIB is not None:
                 self._handle = 0
@@ -780,6 +782,8 @@ class CompactPlayerStore:
     def release_caches(self) -> None:
         with self._handle_lock:
             self._club_colors_cache = None
+            self._club_names_cache = None
+            self._on_loan_uids_cache = None
             if self._handle:
                 _rlib().fm_cs_release_caches(ctypes.c_void_p(self._handle))
         clear_module_caches()
@@ -2082,6 +2086,7 @@ class CompactPlayerStore:
                         by_uid[int(cuid)] = (int(bg), int(fg))
                     off += 16
             by_name: dict[str, tuple[int, int]] = {}
+            names_by_uid: dict[int, str] = {}
             by_name_ok = True
             if by_uid:
                 try:
@@ -2097,16 +2102,75 @@ class CompactPlayerStore:
                         for row in self.hydrate_rows(rep_idxs, need_full_dag=False, need_skills=False):
                             cname = str(row.get("club") or "").strip()
                             cuid = row.get("club_uid")
-                            if cname and cuid is not None and not isinstance(cuid, bool):
-                                c_pair = by_uid.get(int(cuid))
-                                if c_pair is not None:
-                                    by_name[cname] = c_pair
+                            if cname and cname.lower() != "free agent" and not row.get("is_free") and cuid is not None and not isinstance(cuid, bool):
+                                cuid_i = int(cuid)
+                                if cuid_i >= 0:
+                                    names_by_uid[cuid_i] = cname
+                                    c_pair = by_uid.get(cuid_i)
+                                    if c_pair is not None:
+                                        by_name[cname] = c_pair
                 except Exception:
                     by_name_ok = False
             res = (by_uid, by_name)
             if by_name_ok:
                 self._club_colors_cache = res
+                if names_by_uid:
+                    self._club_names_cache = names_by_uid
             return res
+
+    def club_names_by_uid(self) -> dict[int, str]:
+        """Return cached mapping of club_uid -> club_name built lazily from representative rows."""
+        with self._handle_lock:
+            if not self._handle:
+                self._club_names_cache = None
+                return {}
+            cached = getattr(self, "_club_names_cache", None)
+            if cached is not None:
+                return cached
+            names_by_uid: dict[int, str] = {}
+            try:
+                cidxs, _ = self._decode_col_i64(36)
+                seen_c: set[int] = set()
+                rep_idxs: list[int] = []
+                for pi, ci in enumerate(cidxs):
+                    if ci not in seen_c:
+                        seen_c.add(ci)
+                        rep_idxs.append(pi)
+                if rep_idxs:
+                    for row in self.hydrate_rows(rep_idxs, need_full_dag=False, need_skills=False):
+                        cname = str(row.get("club") or "").strip()
+                        cuid = row.get("club_uid")
+                        if cname and cname.lower() != "free agent" and not row.get("is_free") and cuid is not None and not isinstance(cuid, bool):
+                            cuid_i = int(cuid)
+                            if cuid_i >= 0:
+                                names_by_uid[cuid_i] = cname
+            except Exception:
+                return {}
+            self._club_names_cache = names_by_uid
+            return names_by_uid
+
+    def on_loan_uids(self) -> set[int]:
+        """Return cached set of player UIDs currently on loan (native Rust O(N) flag scan, ~1 ms)."""
+        with self._handle_lock:
+            if not self._handle:
+                self._on_loan_uids_cache = None
+                return set()
+            cached = getattr(self, "_on_loan_uids_cache", None)
+            if cached is not None:
+                return set(cached)
+            n = self.count
+            if n <= 0:
+                self._on_loan_uids_cache = frozenset()
+                return set()
+            mask = bytearray([1]) * n
+            m_ptr = (ctypes.c_uint8 * n).from_buffer(mask)
+            rc = int(_rlib().fm_cs_filter_on_loan_flag(ctypes.c_void_p(self._handle), 1, m_ptr))
+            if rc != 0:
+                return set()
+            idxs = [i for i, b in enumerate(mask) if b]
+            uids = frozenset(int(u) for u in self.uids_for_indices(idxs)) if idxs else frozenset()
+            self._on_loan_uids_cache = uids
+            return set(uids)
 
     def attach_clubs_meta(self, blob: bytes) -> int:
         with self._handle_lock:

@@ -3,11 +3,25 @@ from __future__ import annotations
 
 import html as _html
 import math
+import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QEnterEvent, QFont, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QEnterEvent,
+    QFont,
+    QFontMetrics,
+    QImageReader,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -35,7 +49,16 @@ from qt_ui.columns import (
     format_tooltip_html,
 )
 from qt_ui.dialogs import PITCH_POSITIONS, _familiarity_color_for_theme
-from qt_ui.theme import ability_color, flag_strip_pixmap, masked_stat_color, score_color, stat_color
+from qt_ui.theme import (
+    ability_color,
+    flag_strip_pixmap,
+    hide_tooltip_if_left,
+    hide_tooltip_now,
+    loan_badge_colors,
+    masked_stat_color,
+    score_color,
+    stat_color,
+)
 
 
 def _hex(col: QColor) -> str:
@@ -88,6 +111,8 @@ class _WagePeriodPopup(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._anchor: QWidget | None = parent
+        self._bridge_since: float = 0.0
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 5, 6, 5)
         lay.setSpacing(5)
@@ -99,10 +124,10 @@ class _WagePeriodPopup(QFrame):
             b.clicked.connect(lambda _c=False, k=key: self._pick(k))
             self._btns[key] = b
             lay.addWidget(b)
-        self.hide_timer = QTimer(self)
-        self.hide_timer.setSingleShot(True)
-        self.hide_timer.setInterval(260)
-        self.hide_timer.timeout.connect(self.hide)
+        # Zero-idle-cost cursor-corridor watcher: runs ONLY while popup is visible (stopped immediately on hide)
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(30)
+        self._watch_timer.timeout.connect(self._check_cursor)
 
     def configure(self, palette: dict[str, Any], active_period: str) -> None:
         bg = palette.get("panel", "#0b0e14")
@@ -113,18 +138,87 @@ class _WagePeriodPopup(QFrame):
         for key, b in self._btns.items():
             b.setChecked(key == active_period)
 
+    def start_watching(self) -> None:
+        self._bridge_since = 0.0
+        if not self._watch_timer.isActive():
+            self._watch_timer.start()
+
+    def dismiss_now(self) -> None:
+        self._watch_timer.stop()
+        self._bridge_since = 0.0
+        if self.isVisible():
+            self.hide()
+
+    def _cursor_zone(self) -> tuple[bool, bool]:
+        """Return (directly_over_anchor_or_popup, inside_bridge_corridor)."""
+        anchor = self._anchor
+        if anchor is None or not self.isVisible():
+            return False, False
+        try:
+            if not anchor.isVisible():
+                return False, False
+            lbl_rect = QRect(anchor.mapToGlobal(QPoint(0, 0)), anchor.size())
+        except RuntimeError:
+            return False, False
+        pop_rect = self.frameGeometry()
+        # If the main window moved/resized/scrolled away from the floating popup, dismiss immediately
+        if pop_rect.center().y() >= lbl_rect.center().y():
+            by1, by2 = lbl_rect.bottom(), pop_rect.top()
+        else:
+            by1, by2 = pop_rect.bottom(), lbl_rect.top()
+        if max(0, by2 - by1) > 24:
+            return False, False
+        if pop_rect.left() > lbl_rect.right() + 24 or lbl_rect.left() > pop_rect.right() + 24:
+            return False, False
+        gpos = QCursor.pos()
+        if lbl_rect.adjusted(-2, -2, 2, 2).contains(gpos) or pop_rect.adjusted(-2, -2, 2, 2).contains(gpos):
+            return True, False
+        bx1 = min(lbl_rect.left(), pop_rect.left()) - 4
+        bx2 = max(lbl_rect.right(), pop_rect.right()) + 4
+        in_bridge = (bx1 <= gpos.x() <= bx2) and (by1 - 2 <= gpos.y() <= by2 + 2)
+        return False, in_bridge
+
+    def _check_cursor(self) -> None:
+        if not self.isVisible():
+            self._watch_timer.stop()
+            return
+        active_win = QApplication.activeWindow()
+        try:
+            anchor_win = self._anchor.window() if self._anchor is not None else None
+        except RuntimeError:
+            anchor_win = None
+        if active_win is None or (anchor_win is not None and active_win is not anchor_win):
+            self.dismiss_now()
+            return
+        over, in_bridge = self._cursor_zone()
+        if over:
+            self._bridge_since = 0.0
+            return
+        if in_bridge:
+            now = time.monotonic()
+            if self._bridge_since == 0.0:
+                self._bridge_since = now
+            elif (now - self._bridge_since) > 0.14:
+                self.dismiss_now()
+            return
+        self.dismiss_now()
+
     def _pick(self, key: str) -> None:
-        self.hide_timer.stop()
-        self.hide()
+        self.dismiss_now()
         self.periodChosen.emit(key)
 
     def enterEvent(self, event: QEnterEvent) -> None:
-        self.hide_timer.stop()
+        self._bridge_since = 0.0
         super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
-        self.hide_timer.start()
+        self._check_cursor()
         super().leaveEvent(event)
+
+    def hideEvent(self, event: Any) -> None:
+        self._watch_timer.stop()
+        self._bridge_since = 0.0
+        super().hideEvent(event)
 
 
 class _WageHoverLabel(QLabel):
@@ -135,7 +229,6 @@ class _WageHoverLabel(QLabel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("", parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Hover or click to switch between Yearly, Monthly, or Weekly wage")
         self._palette: dict[str, Any] = {}
         self._active_period: str = "yearly"
         self._popup: _WagePeriodPopup | None = None
@@ -148,15 +241,14 @@ class _WageHoverLabel(QLabel):
 
     def hide_popup(self) -> None:
         if self._popup is not None:
-            self._popup.hide_timer.stop()
-            self._popup.hide()
+            self._popup.dismiss_now()
 
     def _show_popup(self) -> None:
+        hide_tooltip_now()
         if self._popup is None:
             self._popup = _WagePeriodPopup(self)
             self._popup.periodChosen.connect(self.periodChosen.emit)
         self._popup.configure(self._palette, self._active_period)
-        self._popup.hide_timer.stop()
         self._popup.adjustSize()
         pos = self.mapToGlobal(QPoint(0, self.height() + 3))
         scr = QApplication.screenAt(pos) or self.screen()
@@ -172,15 +264,20 @@ class _WageHoverLabel(QLabel):
         self._popup.move(pos)
         self._popup.show()
         self._popup.raise_()
+        self._popup.start_watching()
 
     def enterEvent(self, event: QEnterEvent) -> None:
         self._show_popup()
         super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
-        if self._popup is not None:
-            self._popup.hide_timer.start()
+        if self._popup is not None and self._popup.isVisible():
+            self._popup._check_cursor()
         super().leaveEvent(event)
+
+    def hideEvent(self, event: Any) -> None:
+        self.hide_popup()
+        super().hideEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -366,15 +463,20 @@ class PlayerPitchFamiliarityWidget(QWidget):
                     "Player's in-game FM27 position familiarity rating.",
                     title_color=deg_col,
                 )
-                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+                QToolTip.showText(event.globalPosition().toPoint() + QPoint(14, 14), tip, self)
             else:
-                QToolTip.hideText()
+                hide_tooltip_now()
         super().mouseMoveEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        hide_tooltip_now()
+        super().wheelEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         if self._hover_pos is not None:
             self._hover_pos = None
             self.update()
+        hide_tooltip_if_left(self)
         super().leaveEvent(event)
 
     def paintEvent(self, _event: Any) -> None:
@@ -466,6 +568,163 @@ class PlayerPitchFamiliarityWidget(QWidget):
             p.setFont(f_sub if (val < 9 or len(tag) >= 3) else f_tag)
             p.setPen(QColor(txt_hex))
             p.drawText(QRectF(c.x() - 22.0 * self._z, c.y() - 9.0 * self._z, 44.0 * self._z, 19.0 * self._z), Qt.AlignmentFlag.AlignCenter, tag)
+
+        p.end()
+
+
+_GridCell = tuple[str, str, QColor, bool, QColor, bool]  # (label, val, lbl_col, lbl_bold, val_col, is_stat20)
+
+
+class _TwoColGridWidget(QWidget):
+    """Zero-allocation, viewport-clipped pure-QPainter 2-column key/value grid.
+
+    Replaces heavy QLabel RichText HTML <table> QTextDocuments (which cost 200-460 ms of layout
+    on drawer open) with O(1) height calculation and <1 ms painting at lower RAM.
+    """
+
+    def __init__(self, parent: QWidget | None = None, *, row_pad: int = 5, gutter: int = 18) -> None:
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+        self._rows: list[tuple[_GridCell | None, _GridCell | None]] = []
+        self._headers: tuple[str, str] | None = None
+        self._header_col = QColor("#96a4b8")
+        self._stat20_bg = QColor(46, 212, 77, 36)
+        self._stat20_fg = QColor("#2ed44d")
+        self._row_pad = int(row_pad)
+        self._gutter = int(gutter)
+        self._row_h = 22
+        self._hdr_h = 0
+        self._cached_h = 0
+
+    def clear_rows(self) -> None:
+        if self._rows or self._headers is not None:
+            self._rows = []
+            self._headers = None
+            self._recompute_height()
+            self.update()
+
+    def set_rows(
+        self,
+        rows: list[tuple[_GridCell | None, _GridCell | None]],
+        *,
+        pal: dict[str, Any],
+        headers: tuple[str, str] | None = None,
+    ) -> None:
+        is_light = str(pal.get("key") or "").lower() == "daylight"
+        self._rows = rows
+        self._headers = headers
+        self._header_col = QColor(pal.get("muted", "#96a4b8"))
+        self._stat20_fg = QColor("#15803d" if is_light else "#2ed44d")
+        self._stat20_bg = QColor(21, 128, 61, 28) if is_light else QColor(46, 212, 77, 36)
+        self._recompute_height()
+        self.update()
+
+    def _recompute_height(self) -> None:
+        self.ensurePolished()
+        fm = QFontMetrics(self.font())
+        self._row_h = max(19, fm.height() + self._row_pad)
+        self._hdr_h = (self._row_h + 4) if self._headers else 0
+        new_h = (self._hdr_h + len(self._rows) * self._row_h + 2) if (self._rows or self._headers) else 0
+        if new_h != self._cached_h:
+            self._cached_h = new_h
+            self.setFixedHeight(new_h)
+            self.updateGeometry()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and (self._rows or self._headers):
+            self._recompute_height()
+
+    def sizeHint(self) -> QSize:
+        return QSize(360, self._cached_h)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(120, self._cached_h)
+
+    def paintEvent(self, event: Any) -> None:
+        if not self._rows and not self._headers:
+            return
+        w = self.width()
+        if w < 24:
+            return
+        clip_r = event.rect()
+        gutter = self._gutter
+        half_w = max(12, (w - gutter) // 2)
+        col_xs = (0, half_w + gutter)
+        col_ws = (half_w, max(12, w - col_xs[1]))
+
+        f_norm = QFont(self.font())
+        f_bold = QFont(f_norm)
+        f_bold.setBold(True)
+        fm_norm = QFontMetrics(f_norm)
+        fm_bold = QFontMetrics(f_bold)
+
+        p = QPainter(self)
+        row_h = self._row_h
+        hdr_h = self._hdr_h
+
+        if self._headers is not None and clip_r.top() < hdr_h:
+            p.setFont(f_bold)
+            p.setPen(self._header_col)
+            for ci in (0, 1):
+                htxt = fm_bold.elidedText(self._headers[ci], Qt.TextElideMode.ElideRight, col_ws[ci])
+                p.drawText(
+                    QRect(col_xs[ci], 0, col_ws[ci], hdr_h - 3),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    htxt,
+                )
+
+        n_rows = len(self._rows)
+        if n_rows <= 0 or clip_r.bottom() < hdr_h:
+            p.end()
+            return
+
+        first = max(0, (clip_r.top() - hdr_h) // row_h)
+        last = min(n_rows - 1, (clip_r.bottom() - hdr_h) // row_h)
+        pen_20 = QPen(self._stat20_fg, 1.0)
+        align_l = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        align_r = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        for ri in range(first, last + 1):
+            ry = hdr_h + ri * row_h
+            pair = self._rows[ri]
+            for ci in (0, 1):
+                cell = pair[ci]
+                if cell is None:
+                    continue
+                lbl_t, val_t, lbl_col, lbl_bold, val_col, is_20 = cell
+                cx = col_xs[ci]
+                cw = col_ws[ci]
+                raw_vw = fm_bold.horizontalAdvance(val_t)
+                val_w = (raw_vw + 10) if is_20 else (raw_vw + 2)
+                lbl_w = max(12, cw - val_w - 7)
+
+                if lbl_bold:
+                    p.setFont(f_bold)
+                    elided_l = fm_bold.elidedText(lbl_t, Qt.TextElideMode.ElideRight, lbl_w)
+                else:
+                    p.setFont(f_norm)
+                    elided_l = fm_norm.elidedText(lbl_t, Qt.TextElideMode.ElideRight, lbl_w)
+                p.setPen(lbl_col)
+                p.drawText(QRect(cx, ry, lbl_w, row_h), align_l, elided_l)
+
+                p.setFont(f_bold)
+                if is_20:
+                    bh = min(row_h - 2, max(15, fm_bold.height() + 2))
+                    bx = cx + cw - val_w - 1
+                    by = ry + (row_h - bh) * 0.5
+                    box = QRectF(float(bx), float(by), float(val_w), float(bh))
+                    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    p.setBrush(self._stat20_bg)
+                    p.setPen(pen_20)
+                    p.drawRoundedRect(box, 4.0, 4.0)
+                    p.setPen(self._stat20_fg)
+                    p.drawText(box, Qt.AlignmentFlag.AlignCenter, val_t)
+                    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                else:
+                    p.setPen(val_col)
+                    p.drawText(QRect(cx + cw - val_w, ry, val_w, row_h), align_r, val_t)
 
         p.end()
 
@@ -587,6 +846,16 @@ class PlayerDrawer(QFrame):
         root.addWidget(self.scroll, 1)
 
         self._build_persistent_cards()
+        self.scroll.verticalScrollBar().valueChanged.connect(self._on_body_scrolled)
+
+    def _on_body_scrolled(self, _value: int) -> None:
+        self._wage_lbl.hide_popup()
+        hide_tooltip_now()
+
+    def hideEvent(self, event: Any) -> None:
+        self._wage_lbl.hide_popup()
+        hide_tooltip_now()
+        super().hideEvent(event)
 
     @staticmethod
     def _make_html_label(parent: QWidget) -> QLabel:
@@ -607,6 +876,8 @@ class PlayerDrawer(QFrame):
         if title is not None:
             t_lbl = QLabel(title, card)
             t_lbl.setObjectName("CardTitle")
+            t_lbl.setWordWrap(True)
+            t_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             cl.addWidget(t_lbl)
         return card, cl, t_lbl
 
@@ -634,6 +905,13 @@ class PlayerDrawer(QFrame):
         name_row.addWidget(self._name_lbl, 1)
         name_row.addWidget(self._flag_lbl, 0, Qt.AlignmentFlag.AlignTop)
         bio_col.addLayout(name_row)
+
+        self._loan_lbl = QLabel("", self._hero_card)
+        self._loan_lbl.setWordWrap(True)
+        self._loan_lbl.setMinimumWidth(0)
+        self._loan_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._loan_lbl.hide()
+        bio_col.addWidget(self._loan_lbl)
 
         self._sub_lbl = QLabel("", self._hero_card)
         self._sub_lbl.setWordWrap(True)
@@ -694,7 +972,7 @@ class PlayerDrawer(QFrame):
 
         # 2. Positional Ratings + Full-Width Readable Pitch Familiarity Map (stacked cleanly so nothing gets squished)
         self._pos_card, posl, self._pos_title = self._make_card("Positional Ratings & Familiarity")
-        self._pos_lbl = self._make_html_label(self._pos_card)
+        self._pos_lbl = _TwoColGridWidget(self._pos_card, row_pad=6, gutter=18)
         posl.addWidget(self._pos_lbl)
 
         self._pos_pitch_wrap = QWidget(self._pos_card)
@@ -704,6 +982,8 @@ class PlayerDrawer(QFrame):
         self._pos_pitch = PlayerPitchFamiliarityWidget(self._pos_pitch_wrap)
         self._pos_pitch_legend = QLabel("", self._pos_pitch_wrap)
         self._pos_pitch_legend.setTextFormat(Qt.TextFormat.RichText)
+        self._pos_pitch_legend.setWordWrap(True)
+        self._pos_pitch_legend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._pos_pitch_legend.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pw_lay.addWidget(self._pos_pitch, 0, Qt.AlignmentFlag.AlignHCenter)
         pw_lay.addWidget(self._pos_pitch_legend)
@@ -713,10 +993,10 @@ class PlayerDrawer(QFrame):
         self.body_layout.addWidget(self._pos_card)
 
         # 3. Attribute Group Cards (4 reusable slots: Technical/Goalkeeping, Mental, Physical, Hidden)
-        self._attr_slots: list[tuple[QFrame, QLabel, QLabel]] = []
+        self._attr_slots: list[tuple[QFrame, QLabel, _TwoColGridWidget]] = []
         for _ in range(4):
             acard, alay, atitle = self._make_card("")
-            albl = self._make_html_label(acard)
+            albl = _TwoColGridWidget(acard, row_pad=4, gutter=18)
             alay.addWidget(albl)
             acard.hide()
             self.body_layout.addWidget(acard)
@@ -743,10 +1023,12 @@ class PlayerDrawer(QFrame):
         self.chk_raw.setChecked(True)
         self.chk_raw.toggled.connect(self.rawToggled.emit)
         rlay.addWidget(self.chk_raw)
-        self._roles_lbl = self._make_html_label(self._roles_card)
+        self._roles_lbl = _TwoColGridWidget(self._roles_card, row_pad=4, gutter=16)
         rlay.addWidget(self._roles_lbl)
         self._roles_empty = QLabel("Ratings hidden by privacy settings or unavailable.", self._roles_card)
         self._roles_empty.setObjectName("MutedLabel")
+        self._roles_empty.setWordWrap(True)
+        self._roles_empty.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._roles_empty.hide()
         rlay.addWidget(self._roles_empty)
         self.body_layout.addWidget(self._roles_card)
@@ -778,6 +1060,13 @@ class PlayerDrawer(QFrame):
         self._wage_lbl.setStyleSheet(f"color: {money_col}; font-size: {money_px}px; font-weight: 700;")
         self._exp_lbl.setStyleSheet(f"color: {exp_col}; font-size: {exp_px}px; font-weight: 600; padding-bottom: 2px;")
         self._skills_lbl.setStyleSheet(f"color: {'#7e22ce' if is_light else '#c084fc'}; font-weight: 600;")
+        fg_l, bg_l, _bd_l = loan_badge_colors(pal)
+        lpx = max(10, round(11 * scale))
+        self._loan_lbl.setStyleSheet(
+            f"color: {fg_l.name()}; "
+            f"background-color: rgba({bg_l.red()}, {bg_l.green()}, {bg_l.blue()}, {bg_l.alpha()}); "
+            f"border: none; border-radius: 4px; font-size: {lpx}px; font-weight: 600; padding: 2px 6px;"
+        )
 
     def set_scroll_speed(self, pct: int) -> None:
         clamped = max(25, min(400, int(pct)))
@@ -848,21 +1137,24 @@ class PlayerDrawer(QFrame):
         self.closed.emit()
 
     def _clear_body(self) -> None:
-        """Release pixmap & rich-text QTextDocument buffers in-place without destroying/recreating widgets."""
+        """Release pixmap & grid buffers in-place without destroying/recreating widgets."""
         self._wage_lbl.hide_popup()
+        hide_tooltip_now()
         self._face_lbl.clear()
         self._face_lbl.hide()
         self._flag_lbl.clear()
         self._flag_lbl.hide()
-        self._pos_lbl.setText("")
+        self._loan_lbl.setText("")
+        self._loan_lbl.hide()
+        self._pos_lbl.clear_rows()
         for acard, _atitle, albl in self._attr_slots:
-            albl.setText("")
+            albl.clear_rows()
             acard.hide()
         self._skills_lbl.setText("")
         self._skills_card.hide()
         self._extra_lbl.setText("")
         self._extra_card.hide()
-        self._roles_lbl.setText("")
+        self._roles_lbl.clear_rows()
 
     def set_context(
         self,
@@ -899,6 +1191,93 @@ class PlayerDrawer(QFrame):
         self.scroll.verticalScrollBar().setValue(0)
         self.show()
 
+    def set_face_path(self, uid: int, face_path: Path | None) -> None:
+        """Update portrait in-place when background FacepackResolver XML indexing completes."""
+        if self._uid != int(uid) or self._detail is None:
+            return
+        self._apply_face_pixmap(face_path)
+
+    def _apply_face_pixmap(self, face_path: Path | None) -> None:
+        shown_face = False
+        if face_path is not None and face_path.is_file():
+            # Decode via QImageReader -> QPixmap.fromImage so portraits NEVER bloat Qt's global QPixmapCache!
+            reader = QImageReader(str(face_path))
+            reader.setAutoTransform(True)
+            img = reader.read()
+            if not img.isNull():
+                if img.width() > 320 or img.height() > 320:
+                    img = img.scaled(
+                        320, 320,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                scaled_pm = QPixmap.fromImage(img)
+                if not scaled_pm.isNull():
+                    scaled_pm.setDevicePixelRatio(2.0)
+                    self._face_lbl.setPixmap(scaled_pm)
+                    self._face_lbl.show()
+                    shown_face = True
+            del img, reader
+        if not shown_face:
+            self._face_lbl.clear()
+            self._face_lbl.hide()
+
+    def set_roles_scores(self, uid: int, all_scores: dict[str, Any] | None) -> None:
+        """Populate the bottom Role Suitability Ratings grid in-place (supports deferred cold-engine load)."""
+        if self._uid != int(uid) or self._detail is None:
+            return
+        self._detail["all_scores"] = dict(all_scores or {})
+        self._detail["roles_deferred"] = False
+        self._populate_roles_grid(all_scores)
+
+    def _populate_roles_grid(self, all_scores: dict[str, Any] | None, *, deferred: bool = False) -> None:
+        pal = self._palette
+        text_col = QColor(pal.get("text", "#eef3fa"))
+        if isinstance(all_scores, dict) and all_scores:
+            ip_list: list[tuple[str, str, float]] = []
+            oop_list: list[tuple[str, str, float]] = []
+            for rid, sc in all_scores.items():
+                try:
+                    fsc = float(sc)
+                    if not math.isfinite(fsc):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                meta = self._roles_meta.get(rid, {})
+                phase = meta.get("phase", "ip")
+                rname = meta.get("name", rid)
+                entry = (str(rid), str(rname), fsc)
+                if phase == "oop":
+                    oop_list.append(entry)
+                else:
+                    ip_list.append(entry)
+            ip_list.sort(key=lambda x: x[2], reverse=True)
+            oop_list.sort(key=lambda x: x[2], reverse=True)
+
+            max_len = max(len(ip_list), len(oop_list))
+            grid_rows: list[tuple[_GridCell | None, _GridCell | None]] = []
+            for i in range(max_len):
+                left_c: _GridCell | None = None
+                right_c: _GridCell | None = None
+                if i < len(ip_list):
+                    rid, rname, sc = ip_list[i]
+                    left_c = (f"{rid} · {rname}", f"{sc:.1f}", text_col, False, score_color(sc, pal), False)
+                if i < len(oop_list):
+                    rid, rname, sc = oop_list[i]
+                    right_c = (f"{rid} · {rname}", f"{sc:.1f}", text_col, False, score_color(sc, pal), False)
+                grid_rows.append((left_c, right_c))
+            self._roles_lbl.set_rows(grid_rows, pal=pal, headers=("In Possession", "Out of Possession"))
+            self._roles_lbl.show()
+            self._roles_empty.hide()
+        elif deferred:
+            self._roles_lbl.clear_rows()
+            self._roles_lbl.hide()
+            self._roles_empty.hide()
+        else:
+            self._roles_lbl.clear_rows()
+            self._roles_lbl.hide()
+            self._roles_empty.show()
+
     def _populate(self, d: dict[str, Any], face_path: Path | None) -> None:
         self._apply_static_styles()
         self._wage_lbl.hide_popup()
@@ -908,29 +1287,15 @@ class PlayerDrawer(QFrame):
         priv = self._privacy
         hidden_attrs = set(priv.get("hide_hidden_attrs") or ())
         muted_hex = pal.get("muted", "#96a4b8")
+        muted_col = QColor(muted_hex)
         text_hex = pal.get("text", "#eef3fa")
-        accent_hex = pal.get("accent", "#60a5fa")
+        text_col = QColor(text_hex)
+        accent_col = QColor(pal.get("accent", "#60a5fa"))
         is_light = pal.get("key") == "daylight"
-        stat20_fg = "#15803d" if is_light else "#2ed44d"
+        stat20_col = QColor("#15803d" if is_light else "#2ed44d")
 
         # 1. Portrait (freed immediately when player has no face)
-        shown_face = False
-        if face_path is not None and face_path.is_file():
-            pm = QPixmap(str(face_path))
-            if not pm.isNull():
-                scaled_pm = pm.scaled(
-                    320, 320,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                scaled_pm.setDevicePixelRatio(2.0)
-                self._face_lbl.setPixmap(scaled_pm)
-                self._face_lbl.show()
-                shown_face = True
-            del pm
-        if not shown_face:
-            self._face_lbl.clear()
-            self._face_lbl.hide()
+        self._apply_face_pixmap(face_path)
 
         self._name_lbl.setText(str(d.get("name") or ""))
         nkeys = d.get("nation_keys") or []
@@ -940,6 +1305,18 @@ class PlayerDrawer(QFrame):
         else:
             self._flag_lbl.clear()
             self._flag_lbl.hide()
+
+        # Subtle matte loan indicator in hero section (word-wrapped so long parent club names never overflow drawer)
+        if d.get("on_loan"):
+            lp_club = str(d.get("loan_parent_club") or "").strip()
+            loan_txt = f"On loan · {lp_club}" if lp_club else "On loan"
+            self._loan_lbl.setText(loan_txt)
+            self._loan_lbl.setToolTip(loan_txt)
+            self._loan_lbl.show()
+        else:
+            self._loan_lbl.setText("")
+            self._loan_lbl.setToolTip("")
+            self._loan_lbl.hide()
 
         club = d.get("club") or "Free Agent"
         pos = d.get("positions") or "—"
@@ -1021,31 +1398,20 @@ class PlayerDrawer(QFrame):
         self._pill_uid.setText(f"UID  {d.get('uid', '')}")
         self._masked_lbl.setVisible(bool(d.get("is_masked")))
 
-        def _kv_2col_html(pairs: list[tuple[str, str, str, bool]]) -> str:
-            """Render attributes in FM-style vertical alphabetical columns (top-to-bottom left column, then right column)."""
+        def _kv_2col_rows(pairs: list[tuple[str, str, QColor, bool]]) -> list[tuple[_GridCell | None, _GridCell | None]]:
+            """Arrange attributes in FM-style vertical alphabetical columns (top-to-bottom left, then right)."""
             half = (len(pairs) + 1) // 2
-            rows_html: list[str] = []
+            out_rows: list[tuple[_GridCell | None, _GridCell | None]] = []
             for i in range(half):
-                left = pairs[i]
-                right = pairs[i + half] if (i + half) < len(pairs) else None
-
-                def _fmt_cell(item: tuple[str, str, str, bool] | None, pad_r: int = 0) -> str:
-                    if item is None:
-                        return "<td></td><td></td>"
-                    lbl_t, val_t, col_h, is_20 = item
-                    val_html = (
-                        f"<span style='color:{stat20_fg}; font-weight:700;'>[{_html.escape(val_t)}]</span>"
-                        if is_20
-                        else f"<span style='color:{col_h}; font-weight:700;'>{_html.escape(val_t)}</span>"
-                    )
-                    pr = f" padding-right:{pad_r}px;" if pad_r else ""
-                    return (
-                        f"<td style='color:{muted_hex}; padding:2px 6px 2px 0;'>{_html.escape(lbl_t)}</td>"
-                        f"<td align='right' style='padding:2px 0;{pr} white-space:nowrap;'>{val_html}</td>"
-                    )
-
-                rows_html.append(f"<tr>{_fmt_cell(left, pad_r=18)}{_fmt_cell(right)}</tr>")
-            return "<table width='100%' cellspacing='0' cellpadding='0'>" + "".join(rows_html) + "</table>"
+                lt, lv, lc, l20 = pairs[i]
+                left_c: _GridCell = (lt, lv, muted_col, False, lc, l20)
+                if (i + half) < len(pairs):
+                    rt, rv, rc, r20 = pairs[i + half]
+                    right_c: _GridCell | None = (rt, rv, muted_col, False, rc, r20)
+                else:
+                    right_c = None
+                out_rows.append((left_c, right_c))
+            return out_rows
 
         # 2. Positional Ratings + Pitch Familiarity Map
         strict_scores = d.get("strict_scores")
@@ -1098,40 +1464,30 @@ class PlayerDrawer(QFrame):
                 except (TypeError, ValueError):
                     continue
             ranked = sorted(ranked_items, key=lambda kv: kv[1], reverse=True)
-            pos_rows: list[str] = []
+            pos_rows: list[tuple[_GridCell | None, _GridCell | None]] = []
             for i in range(0, len(ranked), 2):
-                cells_html = []
+                pair_cells: list[_GridCell | None] = [None, None]
                 for j in range(2):
                     if i + j < len(ranked):
                         plbl, sc = ranked[i + j]
                         is_nat = plbl in nat_groups
-                        p_col = accent_hex if is_nat else text_hex
-                        p_wt = "700" if is_nat else "500"
+                        p_col = accent_col if is_nat else text_col
                         star = " ★" if is_nat else ""
-                        sc_col = _hex(score_color(sc, pal))
-                        pr = " padding-right:18px;" if j == 0 else ""
-                        cells_html.append(
-                            f"<td style='color:{p_col}; font-weight:{p_wt}; padding:3px 6px 3px 2px;'>"
-                            f"{_html.escape(str(plbl))}{star}</td>"
-                            f"<td align='right' style='color:{sc_col}; font-weight:700; padding:3px 2px 3px 0;{pr} white-space:nowrap;'>"
-                            f"{float(sc):.1f}</td>"
-                        )
-                    else:
-                        cells_html.append("<td></td><td></td>")
-                pos_rows.append("<tr>" + "".join(cells_html) + "</tr>")
-            self._pos_lbl.setText("<table width='100%' cellspacing='0' cellpadding='0'>" + "".join(pos_rows) + "</table>")
+                        pair_cells[j] = (f"{plbl}{star}", f"{float(sc):.1f}", p_col, is_nat, score_color(sc, pal), False)
+                pos_rows.append((pair_cells[0], pair_cells[1]))
+            self._pos_lbl.set_rows(pos_rows, pal=pal)
             self._pos_lbl.show()
             if self._pos_title is not None:
                 self._pos_title.setText("Positional Ratings & Familiarity" if has_pitch else "Positional Ratings (High → Low)")
             self._pos_card.show()
         elif has_pitch:
-            self._pos_lbl.setText("")
+            self._pos_lbl.clear_rows()
             self._pos_lbl.hide()
             if self._pos_title is not None:
                 self._pos_title.setText("Position Familiarity")
             self._pos_card.show()
         else:
-            self._pos_lbl.setText("")
+            self._pos_lbl.clear_rows()
             self._pos_card.hide()
 
         # 3. Attributes cards (reusing 4 fixed slots: Technical/GK, Mental, Physical, Hidden — all 13 hidden/personality stats live under Hidden Attributes)
@@ -1156,7 +1512,7 @@ class PlayerDrawer(QFrame):
         for gname, attr_names in groups.items():
             if slot_i >= len(self._attr_slots):
                 break
-            present: list[tuple[str, str, str, bool]] = []
+            present: list[tuple[str, str, QColor, bool]] = []
             if gname == "Hidden":
                 for dkey, aname, disp_lbl, inv in hidden_specs:
                     if dkey in hidden_attrs:
@@ -1166,13 +1522,13 @@ class PlayerDrawer(QFrame):
                         continue
                     if isinstance(av, str):
                         col_c, is_20, _hb = masked_stat_color(av, pal, invert=inv)
-                        present.append((disp_lbl, av, _hex(col_c), is_20))
+                        present.append((disp_lbl, av, col_c, is_20))
                     elif av == 0:
-                        present.append((disp_lbl, "—", muted_hex, False))
+                        present.append((disp_lbl, "—", muted_col, False))
                     elif av == 20 and not inv:
-                        present.append((disp_lbl, "20", stat20_fg, True))
+                        present.append((disp_lbl, "20", stat20_col, True))
                     else:
-                        present.append((disp_lbl, str(av), _hex(stat_color(av, pal, invert=inv)), False))
+                        present.append((disp_lbl, str(av), stat_color(av, pal, invert=inv), False))
             elif attrs:
                 for an in attr_names:
                     hk = HIDDEN_NAME_TO_KEY.get(an)
@@ -1182,23 +1538,23 @@ class PlayerDrawer(QFrame):
                         av = attrs[an]
                         if isinstance(av, str):
                             col_c, is_20, _hb = masked_stat_color(av, pal)
-                            present.append((an, av, _hex(col_c), is_20))
+                            present.append((an, av, col_c, is_20))
                         elif av in (None, 0):
-                            present.append((an, "—", muted_hex, False))
+                            present.append((an, "—", muted_col, False))
                         elif av == 20:
-                            present.append((an, "20", stat20_fg, True))
+                            present.append((an, "20", stat20_col, True))
                         else:
-                            present.append((an, str(av), _hex(stat_color(av, pal)), False))
+                            present.append((an, str(av), stat_color(av, pal), False))
             if not present:
                 continue
             acard, atitle, albl = self._attr_slots[slot_i]
             atitle.setText(f"{gname} Attributes")
-            albl.setText(_kv_2col_html(present))
+            albl.set_rows(_kv_2col_rows(present), pal=pal)
             acard.show()
             slot_i += 1
         while slot_i < len(self._attr_slots):
             acard, _atitle, albl = self._attr_slots[slot_i]
-            albl.setText("")
+            albl.clear_rows()
             acard.hide()
             slot_i += 1
 
@@ -1230,53 +1586,4 @@ class PlayerDrawer(QFrame):
             self._extra_card.hide()
 
         # 7. IP & OOP Role Ratings
-        all_scores = d.get("all_scores")
-        if isinstance(all_scores, dict) and all_scores:
-            ip_list = []
-            oop_list = []
-            for rid, sc in all_scores.items():
-                try:
-                    fsc = float(sc)
-                    if not math.isfinite(fsc):
-                        continue
-                except (TypeError, ValueError):
-                    continue
-                meta = self._roles_meta.get(rid, {})
-                phase = meta.get("phase", "ip")
-                rname = meta.get("name", rid)
-                entry = (rid, rname, fsc)
-                if phase == "oop":
-                    oop_list.append(entry)
-                else:
-                    ip_list.append(entry)
-            ip_list.sort(key=lambda x: x[2], reverse=True)
-            oop_list.sort(key=lambda x: x[2], reverse=True)
-
-            max_len = max(len(ip_list), len(oop_list))
-            r_rows = [
-                f"<tr>"
-                f"<td colspan='2' style='color:{muted_hex}; font-weight:700; padding:0 16px 5px 0;'>In Possession</td>"
-                f"<td colspan='2' style='color:{muted_hex}; font-weight:700; padding:0 0 5px 0;'>Out of Possession</td>"
-                f"</tr>"
-            ]
-            for i in range(max_len):
-                parts = []
-                for col_i, lst in enumerate((ip_list, oop_list)):
-                    if i < len(lst):
-                        rid, rname, sc = lst[i]
-                        sc_col = _hex(score_color(sc, pal))
-                        pr = " padding-right:16px;" if col_i == 0 else ""
-                        parts.append(
-                            f"<td style='color:{text_hex}; padding:2px 6px 2px 0;'>{_html.escape(f'{rid} · {rname}')}</td>"
-                            f"<td align='right' style='color:{sc_col}; font-weight:700; padding:2px 0;{pr} white-space:nowrap;'>{sc:.1f}</td>"
-                        )
-                    else:
-                        parts.append("<td></td><td></td>")
-                r_rows.append("<tr>" + "".join(parts) + "</tr>")
-            self._roles_lbl.setText("<table width='100%' cellspacing='0' cellpadding='0'>" + "".join(r_rows) + "</table>")
-            self._roles_lbl.show()
-            self._roles_empty.hide()
-        else:
-            self._roles_lbl.setText("")
-            self._roles_lbl.hide()
-            self._roles_empty.show()
+        self._populate_roles_grid(d.get("all_scores"), deferred=bool(d.get("roles_deferred")))

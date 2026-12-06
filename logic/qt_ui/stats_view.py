@@ -31,6 +31,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPixmap,
     QPolygonF,
@@ -56,6 +57,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableView,
     QToolTip,
     QVBoxLayout,
@@ -77,10 +81,17 @@ from qt_ui.theme import (
     club_badge_pixmap,
     club_cell_fg_color,
     club_row_bg_color,
+    hide_tooltip_if_left,
+    hide_tooltip_now,
     install_scrollable_combo,
+    loan_badge_colors,
+    loan_cell_tint_color,
     masked_stat_color,
+    paint_name_with_loan_badge,
     stat_color,
 )
+
+ROLE_STATS_ON_LOAN = int(Qt.ItemDataRole.UserRole) + 16
 import stats_engine as se
 
 _SCATTER_AXIS_EXCLUDED_ATTRS = frozenset({"pace", "acc", "sta", "jmp"})
@@ -411,12 +422,12 @@ class RadarChartWidget(QWidget):
                 lines.append(f"Average: {html.escape(self._avg_raw[best_i])}")
             if not self._p2_name and best_i < len(self._best_raw):
                 lines.append(f"<span style='color:{best_hex}'>●</span> Best: {html.escape(self._best_raw[best_i])}")
-            QToolTip.showText(event.globalPosition().toPoint(), "<br>".join(lines), self)
+            QToolTip.showText(event.globalPosition().toPoint() + QPoint(14, 14), "<br>".join(lines), self)
         else:
-            QToolTip.hideText()
+            hide_tooltip_now()
 
     def leaveEvent(self, event: QEvent) -> None:
-        QToolTip.hideText()
+        hide_tooltip_if_left(self)
         if self._hover_idx != -1:
             self._hover_idx = -1
             self.update()
@@ -2696,9 +2707,13 @@ class ScatterPlotWidget(QWidget):
         self._eur_rate: float = 1.18
         self._hover_idx: int = -1
         self._hover_brief: tuple[int, dict[str, Any] | None] = (-1, None)
+        self._loan_uids: set[int] = set()
 
     def set_state(self, state: Any) -> None:
         self._state = state
+
+    def set_loan_uids(self, loan_uids: set[int]) -> None:
+        self._loan_uids = set(loan_uids)
 
     def clear(self) -> None:
         self._buf = b""
@@ -2712,7 +2727,7 @@ class ScatterPlotWidget(QWidget):
         self._hover_idx = -1
         self._hover_brief = (-1, None)
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        QToolTip.hideText()
+        hide_tooltip_now()
         self.update()
 
     def set_rust_buffer(
@@ -2736,7 +2751,7 @@ class ScatterPlotWidget(QWidget):
         self._hover_idx = -1
         self._hover_brief = (-1, None)
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        QToolTip.hideText()
+        hide_tooltip_now()
 
         if len(buf) < 36:
             self.clear()
@@ -2880,20 +2895,22 @@ class ScatterPlotWidget(QWidget):
             yv_s = se.format_stat_value(self._y_key, fy, currency=self._currency, eur_rate=self._eur_rate)
             gold_hex = _gold_color(self._palette).name()
             sl_badge = f" <span style='color:{gold_hex}'>★ Shortlisted</span>" if uid in self._sl_uids else ""
+            loan_fg_hex = loan_badge_colors(self._palette)[0].name()
+            loan_badge = f" <span style='color:{loan_fg_hex}; font-weight:700;'>[LOAN]</span>" if uid in self._loan_uids else ""
             age_s = r.get("age") if r.get("age") is not None else "—"
             tip = (
-                f"<b>{html.escape(str(r.get('name', '')))}</b>{sl_badge}<br>"
+                f"<b>{html.escape(str(r.get('name', '')))}</b>{loan_badge}{sl_badge}<br>"
                 f"{html.escape(str(r.get('club') or 'Free Agent'))} · Age {age_s} · {html.escape(str(r.get('positions') or '—'))}<br>"
                 f"{html.escape(xl)}: <b>{html.escape(xv_s)}</b><br>"
                 f"{html.escape(yl)}: <b>{html.escape(yv_s)}</b><br>"
                 f"Minutes: {int(r.get('minutes') or 0):,}"
             )
-            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+            QToolTip.showText(event.globalPosition().toPoint() + QPoint(14, 14), tip, self)
         else:
-            QToolTip.hideText()
+            hide_tooltip_now()
 
     def leaveEvent(self, event: QEvent) -> None:
-        QToolTip.hideText()
+        hide_tooltip_if_left(self)
         self.setCursor(Qt.CursorShape.ArrowCursor)
         if self._hover_idx != -1:
             self._hover_idx = -1
@@ -3231,6 +3248,7 @@ class _StatsTableModel(QAbstractTableModel):
         self._heatmap: bool = False
         self._percentiles: bool = False
         self._sl_uids: set[int] = set()
+        self._loan_uids: set[int] = set()
         self._palette: dict[str, Any] = {}
         self._currency: str = "EUR"
         self._eur_rate: float = 1.18
@@ -3242,6 +3260,11 @@ class _StatsTableModel(QAbstractTableModel):
         self._club_colors_by_name = dict(by_name or {})
         if self._n_rows > 0:
             self.dataChanged.emit(self.index(0, 1), self.index(self._n_rows - 1, 1))
+
+    def set_loan_uids(self, loan_uids: set[int]) -> None:
+        self._loan_uids = set(loan_uids)
+        if self._n_rows > 0:
+            self.dataChanged.emit(self.index(0, 0), self.index(self._n_rows - 1, 0))
 
     def clear(self) -> None:
         self.beginResetModel()
@@ -3416,6 +3439,9 @@ class _StatsTableModel(QAbstractTableModel):
             return None
         uid = int(self._uids[r])
 
+        if role == ROLE_STATS_ON_LOAN:
+            return c == 0 and uid in self._loan_uids
+
         if role == Qt.ItemDataRole.DisplayRole:
             if c == 0:
                 star = "★ " if uid in self._sl_uids else ""
@@ -3507,8 +3533,58 @@ class _StatsTableModel(QAbstractTableModel):
                     pct_s = f" ({_format_percentile_ordinal(float(pb))} pct)" if pb != 255 else ""
                     return f"{self.row_name(r)} — {sd.label if sd else k}: {raw_s}{pct_s}"
             if c == 0:
-                return "Left-click: Player Stats Modal · Ctrl+click: Add/remove Shortlist · Right-click: Actions"
+                loan_pfx = "On Loan · " if uid in self._loan_uids else ""
+                return f"{loan_pfx}Left-click: Player Stats Modal · Ctrl+click: Add/remove Shortlist · Right-click: Actions"
         return None
+
+
+class _StatsNameDelegate(QStyledItemDelegate):
+    """Paints a crisp [LOAN] badge right beside loaned player names in the Statistics table."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._palette: dict[str, Any] = {}
+
+    def set_palette(self, palette: dict[str, Any]) -> None:
+        self._palette = palette
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        if not index.data(ROLE_STATS_ON_LOAN):
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        tr = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, opt.widget)
+        hm = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, opt, opt.widget) + 1
+        if tr.isValid() and tr.width() > hm * 2:
+            tr = tr.adjusted(hm, 0, -hm, 0)
+        else:
+            tr = option.rect.adjusted(6, 0, -6, 0)
+        opt.text = ""
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        is_sel = bool(opt.state & QStyle.StateFlag.State_Selected)
+        if not is_sel:
+            painter.fillRect(option.rect, loan_cell_tint_color(self._palette))
+        if is_sel:
+            fg_col = opt.palette.color(QPalette.ColorRole.HighlightedText)
+        else:
+            fg_brush = index.data(Qt.ItemDataRole.ForegroundRole)
+            fg_col = fg_brush.color() if isinstance(fg_brush, QBrush) else opt.palette.color(QPalette.ColorRole.Text)
+        painter.save()
+        painter.setClipRect(option.rect)
+        paint_name_with_loan_badge(
+            painter,
+            tr,
+            text,
+            opt.font,
+            fg_col,
+            self._palette,
+            is_on_loan=True,
+            selected=is_sel,
+        )
+        painter.restore()
 
 
 class _StatsTableView(QTableView):
@@ -3518,6 +3594,9 @@ class _StatsTableView(QTableView):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self._last_tip_cell: tuple[int, int] = (-1, -1)
         self.setAlternatingRowColors(True)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -3530,7 +3609,25 @@ class _StatsTableView(QTableView):
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
 
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        cell = (idx.row(), idx.column()) if idx.isValid() else (-1, -1)
+        if cell != self._last_tip_cell:
+            self._last_tip_cell = cell
+            hide_tooltip_now()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._last_tip_cell = (-1, -1)
+        hide_tooltip_if_left(self)
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event: Any) -> None:
+        hide_tooltip_now()
+        super().wheelEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        hide_tooltip_now()
         idx = self.indexAt(event.position().toPoint())
         if idx.isValid():
             row = idx.row()
@@ -3578,6 +3675,7 @@ class StatisticsWorkspace(QWidget):
         self._currency: str = "EUR"
         self._eur_rate: float = 1.18
         self._sl_uids: set[int] = set()
+        self._loan_uids: set[int] = set()
         self._skills_catalog: list[dict[str, Any]] = []
         self._height_unit: str = "cm"
         self._zoom_pct: int = 100
@@ -3642,6 +3740,11 @@ class StatisticsWorkspace(QWidget):
         self._total_count = 0
         self._pending_club_search = False
         self._club_colors_by_name.clear()
+        self._loan_uids.clear()
+        if hasattr(self, "table_model"):
+            self.table_model.set_loan_uids(set())
+        if hasattr(self, "scatter_widget"):
+            self.scatter_widget.set_loan_uids(set())
         self._reset_filter_widgets()
         self._sync_season_combo()
         self.clear_view_buffers()
@@ -3947,6 +4050,8 @@ class StatisticsWorkspace(QWidget):
         # Page 1: Virtualized Stats Table
         self.table_model = _StatsTableModel(self)
         self.table_view = _StatsTableView(self.stack)
+        self._name_delegate = _StatsNameDelegate(self.table_view)
+        self.table_view.setItemDelegateForColumn(0, self._name_delegate)
         self.table_view.setModel(self.table_model)
         self.table_view.horizontalHeader().sectionClicked.connect(self._on_table_header_clicked)
         self.table_view.rowClicked.connect(self._on_table_row_clicked)
@@ -4066,6 +4171,8 @@ class StatisticsWorkspace(QWidget):
         hu_changed = new_hu != prev_hu
         zoom_changed = zoom_pct is not None and max(50, min(200, int(zoom_pct))) != self._zoom_pct
         self._palette = palette
+        if hasattr(self, "_name_delegate"):
+            self._name_delegate.set_palette(palette)
         self._currency = currency
         self._eur_rate = eur_rate
         self._privacy = new_priv
@@ -4253,12 +4360,24 @@ class StatisticsWorkspace(QWidget):
         if not ready:
             self._last_save_key = ""
             self._club_colors_by_name.clear()
+            self._loan_uids.clear()
+            self.table_model.set_loan_uids(set())
+            self.scatter_widget.set_loan_uids(set())
             self.clear_view_buffers()
             self._sync_season_combo()
             self._sync_toolbar_state()
             self.show_loading("No Save Loaded", "Open an FM27 .fm save to analyze match statistics, radars, and scatter plots.")
             return
         self._last_save_key = skey
+        if self._state is not None and hasattr(self._state, "on_loan_uids"):
+            try:
+                self._loan_uids = set(self._state.on_loan_uids())
+            except Exception:
+                self._loan_uids = set()
+        else:
+            self._loan_uids = set()
+        self.table_model.set_loan_uids(self._loan_uids)
+        self.scatter_widget.set_loan_uids(self._loan_uids)
         if self._state is not None and hasattr(self._state, "club_colors"):
             try:
                 _by_uid, by_name = self._state.club_colors()
@@ -4699,9 +4818,11 @@ class StatisticsWorkspace(QWidget):
             meas = fm_b if use_bold else fm
             ws: list[int] = []
             for r in range(sample_n):
-                txt = str(self.table_model.data(self.table_model.index(r, col_idx), Qt.ItemDataRole.DisplayRole) or "")
+                idx_rc = self.table_model.index(r, col_idx)
+                txt = str(self.table_model.data(idx_rc, Qt.ItemDataRole.DisplayRole) or "")
                 if txt and txt != "—":
-                    ws.append(meas.horizontalAdvance(txt) + extra_px)
+                    loan_pad = round(48 * scale) if (col_idx == 0 and self.table_model.data(idx_rc, ROLE_STATS_ON_LOAN)) else 0
+                    ws.append(meas.horizontalAdvance(txt) + extra_px + loan_pad)
             if ws:
                 ws.sort()
                 p92 = ws[min(len(ws) - 1, int(len(ws) * 0.92))]

@@ -6,9 +6,10 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from PySide6.QtCore import QByteArray, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPixmap
+from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 THEMES: dict[str, dict[str, str]] = {
     "oled": {
@@ -1168,3 +1169,204 @@ def install_scrollable_combo(cb: Any, *, max_visible: int = 16) -> None:
         sb.setProperty("comboArrow", True)
         view.setVerticalScrollBar(sb)
         view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+
+def hide_tooltip_now() -> None:
+    """Dismiss any active Qt tooltip immediately (0 ms), bypassing Qt6's ~300 ms hideTip grace timer."""
+    if not QToolTip.isVisible():
+        return
+    QToolTip.hideText()
+    app = QApplication.instance()
+    if app is None:
+        return
+    for tl in QApplication.topLevelWidgets():
+        try:
+            if tl.isVisible() and tl.metaObject().className() == "QTipLabel":
+                tl.hide()
+        except RuntimeError:
+            pass
+
+
+def hide_tooltip_if_left(widget: QWidget) -> None:
+    """Dismiss active tooltip in 0 ms unless cursor is still over a QTipLabel clamped atop widget."""
+    if not QToolTip.isVisible():
+        return
+    try:
+        gpos = QCursor.pos()
+        if widget.isVisible() and widget.rect().contains(widget.mapFromGlobal(gpos)):
+            w_under = QApplication.widgetAt(gpos)
+            if w_under is not None and w_under.metaObject().className() == "QTipLabel":
+                return
+    except RuntimeError:
+        pass
+    hide_tooltip_now()
+
+
+_REACTIVE_TIP_DISMISS_EVENTS = frozenset((
+    QEvent.Type.Leave,
+    QEvent.Type.Wheel,
+    QEvent.Type.MouseButtonPress,
+    QEvent.Type.WindowDeactivate,
+    QEvent.Type.ApplicationDeactivate,
+))
+
+
+class ReactiveTooltipFilter(QObject):
+    """App-wide O(1) event filter making every hover tooltip dismiss instantaneously on mouse leave/scroll/click."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        et = event.type()
+        if et not in _REACTIVE_TIP_DISMISS_EVENTS:
+            return False
+        if not QToolTip.isVisible():
+            return False
+        if et != QEvent.Type.Leave:
+            hide_tooltip_now()
+            return False
+        if not isinstance(obj, QWidget):
+            return False
+        try:
+            cls_name = obj.metaObject().className()
+        except RuntimeError:
+            return False
+        if cls_name == "QTipLabel":
+            hide_tooltip_now()
+            return False
+        gpos = QCursor.pos()
+        w_under = QApplication.widgetAt(gpos)
+        # Keep tooltip alive ONLY if it spawned/clamped directly under cursor while still inside obj
+        try:
+            if obj.isVisible() and obj.rect().contains(obj.mapFromGlobal(gpos)):
+                if w_under is not None and (w_under is obj or w_under.metaObject().className() == "QTipLabel"):
+                    return False
+        except RuntimeError:
+            return False
+        if w_under is not None and w_under is not obj:
+            try:
+                if w_under.metaObject().className() != "QTipLabel":
+                    # Preserve tooltip when moving between a parent frame that owns a tooltip and its tooltip-less child
+                    if obj.isAncestorOf(w_under) and not w_under.toolTip():
+                        return False
+                    if w_under.isAncestorOf(obj) and bool(w_under.toolTip()):
+                        return False
+            except RuntimeError:
+                pass
+        hide_tooltip_now()
+        return False
+
+
+def install_reactive_tooltip_filter(app: QApplication | None) -> ReactiveTooltipFilter | None:
+    """Install ReactiveTooltipFilter once on QApplication (idempotent, zero idle cost)."""
+    if app is None:
+        return None
+    existing = getattr(app, "_fm27_reactive_tip_filter", None)
+    if isinstance(existing, ReactiveTooltipFilter):
+        return existing
+    flt = ReactiveTooltipFilter(app)
+    app.installEventFilter(flt)
+    setattr(app, "_fm27_reactive_tip_filter", flt)
+    return flt
+
+
+def loan_cell_tint_color(pal: dict[str, Any] | None) -> QColor:
+    """Return a very slight, matte, non-shiny background wash applied ONLY to the player's Name cell."""
+    is_light = bool(pal) and str(pal.get("key") or "").lower() == "daylight"
+    if is_light:
+        return QColor(59, 114, 168, 22)
+    return QColor(102, 146, 188, 24)
+
+
+def loan_badge_colors(pal: dict[str, Any] | None, *, selected: bool = False) -> tuple[QColor, QColor, QColor]:
+    """Return (fg, bg, border) QColors for a subtle, flat, non-shiny Loan indicator adapted to light, dark, and selected rows."""
+    is_light = bool(pal) and str(pal.get("key") or "").lower() == "daylight"
+    if selected:
+        if is_light:
+            return QColor("#153352"), QColor(255, 255, 255, 165), QColor(0, 0, 0, 0)
+        return QColor("#cfe4f7"), QColor(15, 28, 44, 150), QColor(0, 0, 0, 0)
+    if is_light:
+        return QColor("#36587a"), QColor(59, 114, 168, 24), QColor(0, 0, 0, 0)
+    return QColor("#93b3d1"), QColor(102, 146, 188, 24), QColor(0, 0, 0, 0)
+
+
+def paint_name_with_loan_badge(
+    painter: QPainter,
+    rect: QRect,
+    text: str,
+    name_font: QFont,
+    name_color: QColor,
+    pal: dict[str, Any] | None,
+    *,
+    is_on_loan: bool,
+    selected: bool = False,
+    align: int = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+) -> None:
+    """Paint a player name (elided right) with a subtle, flat, non-shiny Loan indicator right beside it."""
+    if rect.width() <= 0 or rect.height() <= 0:
+        return
+    painter.save()
+    try:
+        painter.setClipRect(rect)
+        if not is_on_loan or rect.width() < 30:
+            painter.setFont(name_font)
+            fm = QFontMetrics(name_font)
+            painter.setPen(name_color)
+            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
+            painter.drawText(rect, int(align), elided)
+            return
+
+        f_badge = QFont(name_font)
+        f_badge.setWeight(QFont.Weight.DemiBold)
+        px = f_badge.pixelSize()
+        if px > 0:
+            f_badge.setPixelSize(max(8, int(round(px * 0.72))))
+        else:
+            pt = f_badge.pointSize()
+            f_badge.setPointSize(max(7, int(round((pt if pt > 0 else 10) * 0.72))))
+        fm_b = QFontMetrics(f_badge)
+
+        badge_txt = "Loan"
+        gap = 6
+        bw = fm_b.horizontalAdvance(badge_txt) + 8
+        if rect.width() < bw + gap + 28:
+            badge_txt = "L"
+            gap = 4
+            bw = fm_b.horizontalAdvance(badge_txt) + 6
+            if rect.width() < bw + gap + 12:
+                painter.setFont(name_font)
+                fm = QFontMetrics(name_font)
+                painter.setPen(name_color)
+                elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
+                painter.drawText(rect, int(align), elided)
+                return
+
+        max_name_w = max(1, rect.width() - bw - gap)
+        painter.setFont(name_font)
+        fm_n = QFontMetrics(name_font)
+        painter.setPen(name_color)
+        elided = fm_n.elidedText(text, Qt.TextElideMode.ElideRight, max_name_w)
+        name_rect = QRect(rect.x(), rect.y(), max_name_w, rect.height())
+        # Force left-alignment when placing the badge immediately to the right of the name so badge never overlaps centered text
+        name_align = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        painter.drawText(name_rect, name_align, elided)
+
+        drawn_w = min(max_name_w, fm_n.horizontalAdvance(elided)) if elided else 0
+        bh = min(rect.height(), max(10, min(max(12, rect.height() - 3), fm_b.height() + 2)))
+        max_bx = rect.x() + rect.width() - bw
+        bx = rect.x() if drawn_w <= 0 else min(max_bx, rect.x() + drawn_w + gap)
+        by = rect.y() + (rect.height() - bh) * 0.5
+        pill = QRectF(float(bx), float(by), float(bw), float(bh))
+
+        fg_c, bg_c, bd_c = loan_badge_colors(pal, selected=selected)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(bg_c)
+        if bd_c.alpha() == 0:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(pill, 3.0, 3.0)
+        else:
+            painter.setPen(QPen(bd_c, 1.0))
+            painter.drawRoundedRect(pill.adjusted(0.5, 0.5, -0.5, -0.5), 3.0, 3.0)
+        painter.setFont(f_badge)
+        painter.setPen(fg_c)
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, badge_txt)
+    finally:
+        painter.restore()

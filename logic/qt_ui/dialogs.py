@@ -71,6 +71,7 @@ from qt_ui.columns import (
     is_col_hidden_by_privacy,
     is_col_masked_by_privacy,
 )
+from qt_ui.theme import hide_tooltip_if_left, hide_tooltip_now
 from setup_helper import (
     DEFAULT_EXPORTS_REL,
     SLIDES_DIR,
@@ -429,18 +430,22 @@ class InstantTipListWidget(QListWidget):
             if tip:
                 QToolTip.showText(global_pos + QPoint(14, 14), tip, self)
                 return
-        QToolTip.hideText()
+        hide_tooltip_now()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self._show_instant_tip(event.position().toPoint(), event.globalPosition().toPoint())
         super().mouseMoveEvent(event)
+
+    def wheelEvent(self, event: Any) -> None:
+        hide_tooltip_now()
+        super().wheelEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         old_row = self._hover_row
         self._hover_row = -1
         if old_row != -1:
             self._on_hover_row_changed(old_row, -1)
-        QToolTip.hideText()
+        hide_tooltip_if_left(self)
         super().leaveEvent(event)
 
 
@@ -1053,13 +1058,14 @@ class MiniPitchWidget(QWidget):
             if hit is not None:
                 self._show_pos_tooltip(hit, event.globalPosition().toPoint())
             else:
-                QToolTip.hideText()
+                hide_tooltip_now()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         if self._hover_pos is not None:
             self._hover_pos = None
             self.update()
+        hide_tooltip_if_left(self)
         super().leaveEvent(event)
 
     def _show_pos_tooltip(self, pos_label: str, gpos: QPoint) -> None:
@@ -1082,7 +1088,7 @@ class MiniPitchWidget(QWidget):
                 f"{pos_label} — Not filtered",
                 "Left-click: select Natural (18+)\nClick again to cycle: Accomplished (15+) → Competent (12+) → Unconvincing (9+) → Awkward (5+) → Makeshift (2+) → Off",
             )
-        QToolTip.showText(gpos, tip, self)
+        QToolTip.showText(gpos + QPoint(14, 14), tip, self)
 
     def paintEvent(self, _event: Any) -> None:
         p = QPainter(self)

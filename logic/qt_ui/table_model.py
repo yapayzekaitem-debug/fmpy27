@@ -65,7 +65,11 @@ from qt_ui.theme import (
     club_cell_fg_color,
     club_row_bg_color,
     flag_strip_pixmap,
+    hide_tooltip_if_left,
+    hide_tooltip_now,
+    loan_cell_tint_color,
     masked_stat_color,
+    paint_name_with_loan_badge,
     score_color,
     stat_color,
 )
@@ -74,6 +78,7 @@ ROLE_CELL_KIND = int(Qt.ItemDataRole.UserRole) + 1
 ROLE_TAG_TEXT = int(Qt.ItemDataRole.UserRole) + 2
 ROLE_SCORE_TEXT = int(Qt.ItemDataRole.UserRole) + 3
 ROLE_SHORTLISTED = int(Qt.ItemDataRole.UserRole) + 15
+ROLE_ON_LOAN = int(Qt.ItemDataRole.UserRole) + 16
 ROLE_FLAG_KEYS = int(Qt.ItemDataRole.UserRole) + 4
 ROLE_ROW_DICT = int(Qt.ItemDataRole.UserRole) + 5
 ROLE_COL_KEY = int(Qt.ItemDataRole.UserRole) + 6
@@ -491,6 +496,8 @@ class PlayerTableModel(QAbstractTableModel):
                 return uid is not None and not isinstance(uid, bool) and int(uid) in self.shortlist_uids
             except (TypeError, ValueError):
                 return False
+        if role == ROLE_ON_LOAN:
+            return bool(row.get("on_loan"))
 
         if role == Qt.ItemDataRole.BackgroundRole:
             if self.active_uid is not None and row.get("uid") == self.active_uid:
@@ -553,6 +560,14 @@ class PlayerTableModel(QAbstractTableModel):
 
         # Tooltips
         if role == Qt.ItemDataRole.ToolTipRole:
+            if k == "name" and row.get("on_loan"):
+                pname = str(row.get("name") or "")
+                lp_club = str(row.get("loan_parent_club") or "").strip()
+                is_light = str(pal.get("key") or "").lower() == "daylight"
+                tip_col = "#0369a1" if is_light else "#38bdf8"
+                body = f"On loan from {lp_club}" if lp_club else "Currently playing on loan"
+                ttl = f"{pname} — On Loan" if pname else "On Loan"
+                return format_tooltip_html(ttl, body, title_color=tip_col)
             if k == "skill_count":
                 skills = row.get("skills") or []
                 pname = str(row.get("name") or "")
@@ -830,6 +845,9 @@ class PlayerCellDelegate(QStyledItemDelegate):
             painter.fillRect(option.rect, bg)
         else:
             painter.fillRect(option.rect, self._c_row_alt if (index.row() % 2 == 1) else self._c_bg)
+            # Very slight, flat matte wash ONLY on the Name cell for loaned players (never highlights whole row)
+            if kind == "name" and index.data(ROLE_ON_LOAN):
+                painter.fillRect(option.rect, loan_cell_tint_color(pal))
 
         # Subtle cell bottom border
         painter.setPen(self._pen_line_soft)
@@ -991,21 +1009,39 @@ class PlayerCellDelegate(QStyledItemDelegate):
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         fg_brush = index.data(Qt.ItemDataRole.ForegroundRole)
         color = fg_brush.color() if isinstance(fg_brush, QBrush) else self._c_text
-        if text in ("—", "--", "-"):
+        if kind != "name" and text in ("—", "--", "-"):
             align = int(Qt.AlignmentFlag.AlignCenter)
         else:
             align = index.data(Qt.ItemDataRole.TextAlignmentRole) or int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        if kind == "name" and index.data(ROLE_SHORTLISTED):
-            f_star = QFont(option.font)
-            f_star.setBold(True)
-            painter.setFont(f_star)
-            is_light = pal.get("key") == "daylight"
-            painter.setPen(QColor("#d97706" if is_light else "#f59e0b"))
-            sw = QFontMetrics(f_star).horizontalAdvance("★ ")
-            painter.drawText(r, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), "★")
-            r = r.adjusted(sw, 0, 0, 0)
+        if kind == "name":
+            painter.setClipRect(option.rect)
+            if index.data(ROLE_SHORTLISTED):
+                f_star = QFont(option.font)
+                f_star.setBold(True)
+                painter.setFont(f_star)
+                is_light = pal.get("key") == "daylight"
+                painter.setPen(QColor("#d97706" if is_light else "#f59e0b"))
+                sw = QFontMetrics(f_star).horizontalAdvance("★ ")
+                painter.drawText(r, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), "★")
+                r = r.adjusted(sw, 0, 0, 0)
+            if r.width() > 0:
+                f = QFont(option.font)
+                f.setBold(True)
+                paint_name_with_loan_badge(
+                    painter,
+                    r,
+                    text,
+                    f,
+                    color,
+                    pal,
+                    is_on_loan=bool(index.data(ROLE_ON_LOAN)),
+                    selected=bool(bg is not None),
+                    align=int(align),
+                )
+            painter.restore()
+            return
 
-        if kind in ("name", "stat", "score", "skill") or pal.get("high_contrast"):
+        if kind in ("stat", "score", "skill") or pal.get("high_contrast"):
             f = QFont(option.font)
             f.setBold(True)
             painter.setFont(f)
@@ -1140,6 +1176,7 @@ class ScoutHeaderView(QHeaderView):
         return str(val or "")
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        hide_tooltip_now()
         pos = event.position().toPoint()
         logical = self.logicalIndexAt(pos)
         mods = event.modifiers()
@@ -1167,7 +1204,7 @@ class ScoutHeaderView(QHeaderView):
         if self._press_pos is not None:
             if (event.position().toPoint() - self._press_pos).manhattanLength() > 6:
                 self._dragging = True
-                QToolTip.hideText()
+                hide_tooltip_now()
         elif not self._dragging:
             logical = self.logicalIndexAt(event.position().toPoint())
             if logical != self._hover_sec:
@@ -1176,16 +1213,16 @@ class ScoutHeaderView(QHeaderView):
                 if mdl is not None and 0 <= logical < mdl.columnCount():
                     tip = mdl.headerData(logical, Qt.Orientation.Horizontal, Qt.ItemDataRole.ToolTipRole)
                     if tip:
-                        QToolTip.showText(event.globalPosition().toPoint(), str(tip), self)
+                        QToolTip.showText(event.globalPosition().toPoint() + QPoint(14, 14), str(tip), self)
                     else:
-                        QToolTip.hideText()
+                        hide_tooltip_now()
                 else:
-                    QToolTip.hideText()
+                    hide_tooltip_now()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         self._hover_sec = -1
-        QToolTip.hideText()
+        hide_tooltip_if_left(self)
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -1683,7 +1720,9 @@ class _ScoutTableView(QTableView):
                 self.rowHovered.emit(-1)
             if self._last_tip_cell != (-1, -1):
                 self._last_tip_cell = (-1, -1)
-                QToolTip.hideText()
+            hide_tooltip_if_left(self.viewport())
+        elif et == QEvent.Type.Wheel:
+            hide_tooltip_now()
         return super().viewportEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
@@ -1705,9 +1744,9 @@ class _ScoutTableView(QTableView):
                         self.visualRect(idx),
                     )
                 else:
-                    QToolTip.hideText()
+                    hide_tooltip_now()
             else:
-                QToolTip.hideText()
+                hide_tooltip_now()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
@@ -1716,10 +1755,11 @@ class _ScoutTableView(QTableView):
             self.rowHovered.emit(-1)
         if self._last_tip_cell != (-1, -1):
             self._last_tip_cell = (-1, -1)
-            QToolTip.hideText()
+        hide_tooltip_if_left(self)
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        hide_tooltip_now()
         idx = self.indexAt(event.position().toPoint())
         if idx.isValid():
             if event.button() == Qt.MouseButton.RightButton:
@@ -1922,7 +1962,7 @@ class PlayerTableWidget(QWidget):
         self.table._last_tip_cell = (-1, -1)
         self.frozen._last_hover_row = -1
         self.frozen._last_tip_cell = (-1, -1)
-        QToolTip.hideText()
+        hide_tooltip_now()
 
     def _on_row_hovered(self, row: int) -> None:
         if row == -1:

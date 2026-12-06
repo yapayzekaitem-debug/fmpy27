@@ -71,7 +71,14 @@ from qt_ui.drawer import PlayerDrawer
 from qt_ui.settings_dialog import SettingsDialog
 from qt_ui.stats_view import PlayerStatsModal, StatisticsWorkspace
 from qt_ui.table_model import PlayerTableWidget
-from qt_ui.theme import build_qpalette, build_qss, flag_pixmap, resolve_palette
+from qt_ui.theme import (
+    build_qpalette,
+    build_qss,
+    flag_pixmap,
+    hide_tooltip_now,
+    install_reactive_tooltip_filter,
+    resolve_palette,
+)
 from setup_helper import resolve_exports_dir, resolve_games_dir
 from updater import spawn_library_upgrade_and_restart, spawn_restarted_app
 
@@ -486,11 +493,15 @@ class _UpdateNoticeBanner(QFrame):
 class ScoutMainWindow(QMainWindow):
     _exportsChangedSignal = Signal()
     _updatesChangedSignal = Signal(object)
+    _facepackReadySignal = Signal()
 
     def __init__(self, state: Any, app: QApplication) -> None:
         super().__init__()
         self.state = state
         self.app = app
+        install_reactive_tooltip_filter(app)
+        self._facepackReadySignal.connect(self._on_facepack_index_ready, Qt.ConnectionType.QueuedConnection)
+        self._drawer_open_gen: int = 0
         self.setWindowTitle("FMPY27")
         self.resize(1420, 860)
         self.setMinimumSize(920, 580)
@@ -2174,6 +2185,7 @@ class ScoutMainWindow(QMainWindow):
             self._show_toast("A save load is already in progress.")
             return
         self._stats_req_id += 1
+        self._drawer_open_gen += 1
         self._pending_stats_modal_uid = None
         self._adv_stats_dataset = None
         self._stats_buffers_cleared = False
@@ -2409,24 +2421,75 @@ class ScoutMainWindow(QMainWindow):
             return
         self._open_player_drawer(uid)
 
+    def _emit_facepack_ready(self) -> None:
+        if self._closing:
+            return
+        try:
+            self._facepackReadySignal.emit()
+        except RuntimeError:
+            pass
+
+    def _on_facepack_index_ready(self) -> None:
+        if self._closing or not self.drawer.isVisible():
+            return
+        uid = self._active_drawer_uid
+        if uid is None:
+            return
+        fp, _pending = self.state.resolve_face_nonblocking(int(uid))
+        if fp is not None:
+            self.drawer.set_face_path(int(uid), fp)
+
+    def _fill_deferred_drawer_roles(self, gen: int, uid: int, raw_mode: bool) -> None:
+        if self._closing or gen != self._drawer_open_gen:
+            return
+        if not self.drawer.isVisible() or self._active_drawer_uid != uid:
+            return
+        if self.drawer_raw_mode != raw_mode:
+            return
+        scores = self.state.player_drawer_roles(int(uid), raw_mode=raw_mode)
+        if gen == self._drawer_open_gen and self.drawer.isVisible() and self._active_drawer_uid == uid:
+            self.drawer.set_roles_scores(int(uid), scores)
+
     def _open_player_drawer(self, uid: int) -> None:
+        hide_tooltip_now()
+        was_hidden = not self.drawer.isVisible()
+        defer_roles = was_hidden and hasattr(self.state, "needs_cold_drawer_role_engine") and self.state.needs_cold_drawer_role_engine()
         detail = self.state.player_detail(
             uid,
             drawer="raw" if self.drawer_raw_mode else "drawer",
             use_export=(self._active_tab != "players" or self.scope != "my_club"),
+            face_on_ready=self._emit_facepack_ready,
+            include_roles=not defer_roles,
         )
         if detail is None:
             return
-        was_hidden = not self.drawer.isVisible()
+        self._drawer_open_gen += 1
+        open_gen = self._drawer_open_gen
         self._active_drawer_uid = uid
         self.table_widget.model.set_active_uid(uid)
-        face_path = self.state.resolve_face(uid) if detail.get("has_face") else None
-        self.drawer.show_player(detail, face_path, raw_mode=self.drawer_raw_mode)
-        self.drawer.set_shortlisted(int(uid) in self._shortlist_uids)
+        raw_fp = str(detail.get("face_path") or "").strip()
+        face_path = Path(raw_fp) if raw_fp else None
         if was_hidden:
             total = max(900, self.splitter.width())
             drawer_w = min(580, max(525, int(total * 0.42)))
-            self.splitter.setSizes([max(320, total - drawer_w), drawer_w])
+            self.drawer.setUpdatesEnabled(False)
+            try:
+                # Set drawer visible + final width BEFORE populating so Qt lays out ONCE instead of twice!
+                self.drawer.show()
+                self.splitter.setSizes([max(320, total - drawer_w), drawer_w])
+                self.drawer.show_player(detail, face_path, raw_mode=self.drawer_raw_mode)
+                self.drawer.set_shortlisted(int(uid) in self._shortlist_uids)
+            finally:
+                self.drawer.setUpdatesEnabled(True)
+        else:
+            self.drawer.show_player(detail, face_path, raw_mode=self.drawer_raw_mode)
+            self.drawer.set_shortlisted(int(uid) in self._shortlist_uids)
+        if defer_roles and detail.get("roles_deferred"):
+            raw_mode_snap = bool(self.drawer_raw_mode)
+            QTimer.singleShot(
+                16,
+                lambda g=open_gen, u=int(uid), rm=raw_mode_snap: self._fill_deferred_drawer_roles(g, u, rm),
+            )
 
     def _on_drawer_raw_toggled(self, checked: bool) -> None:
         self.drawer_raw_mode = checked
@@ -2440,11 +2503,11 @@ class ScoutMainWindow(QMainWindow):
         self._show_toast(f"Drawer wage set to {labels.get(saved, saved)}")
 
     def _on_drawer_closed(self) -> None:
+        self._drawer_open_gen += 1
         self._active_drawer_uid = None
         self.table_widget.model.set_active_uid(None)
         self.table_widget.table.clearSelection()
         self.table_widget.table.setFocus(Qt.FocusReason.OtherFocusReason)
-        QPixmapCache.clear()
         self._schedule_mem_trim()
 
     def _close_drawer(self) -> None:
@@ -3602,6 +3665,10 @@ class ScoutMainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
+        self._drawer_open_gen += 1
+        if hasattr(self.state, "clear_facepack_callbacks"):
+            self.state.clear_facepack_callbacks()
+        hide_tooltip_now()
         self._mem_trim_timer.stop()
         self._cancel_bg_trim()
         app_inst = QApplication.instance()

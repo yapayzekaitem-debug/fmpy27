@@ -20,7 +20,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QMouseEvent
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QMouseEvent, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -39,6 +39,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -56,12 +59,95 @@ from qt_ui.theme import (
     club_cell_fg_color,
     club_row_bg_color,
     flag_pixmap,
+    hide_tooltip_if_left,
+    hide_tooltip_now,
     install_scrollable_combo,
+    loan_cell_tint_color,
+    paint_name_with_loan_badge,
     resolve_club_rgb_pair,
     resolve_palette,
     score_color,
     stat_color,
 )
+
+ROLE_SQUAD_ON_LOAN = int(Qt.ItemDataRole.UserRole) + 16
+
+
+class _SquadNameDelegate(QStyledItemDelegate):
+    """Paints a crisp [LOAN] badge right beside loaned player names in the Club Squad roster."""
+
+    def __init__(self, palette: dict[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._palette = palette
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        if not index.data(ROLE_SQUAD_ON_LOAN):
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        tr = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, opt.widget)
+        hm = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, opt, opt.widget) + 1
+        if tr.isValid() and tr.width() > hm * 2:
+            tr = tr.adjusted(hm, 0, -hm, 0)
+        else:
+            tr = option.rect.adjusted(6, 0, -6, 0)
+        opt.text = ""
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        is_sel = bool(opt.state & QStyle.StateFlag.State_Selected)
+        if not is_sel:
+            painter.fillRect(option.rect, loan_cell_tint_color(self._palette))
+        if is_sel:
+            fg_col = opt.palette.color(QPalette.ColorRole.HighlightedText)
+        else:
+            fg_brush = index.data(Qt.ItemDataRole.ForegroundRole)
+            fg_col = fg_brush.color() if isinstance(fg_brush, QBrush) else opt.palette.color(QPalette.ColorRole.Text)
+        painter.save()
+        painter.setClipRect(option.rect)
+        paint_name_with_loan_badge(
+            painter,
+            tr,
+            text,
+            opt.font,
+            fg_col,
+            self._palette,
+            is_on_loan=True,
+            selected=is_sel,
+        )
+        painter.restore()
+
+
+class _SquadTableWidget(QTableWidget):
+    """QTableWidget with instant 0 ms tooltip dismissal on cell change, mouse leave, scroll, and click."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self._last_tip_cell: tuple[int, int] = (-1, -1)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        cell = (idx.row(), idx.column()) if idx.isValid() else (-1, -1)
+        if cell != self._last_tip_cell:
+            self._last_tip_cell = cell
+            hide_tooltip_now()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._last_tip_cell = (-1, -1)
+        hide_tooltip_if_left(self)
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event: Any) -> None:
+        hide_tooltip_now()
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        hide_tooltip_now()
+        super().mousePressEvent(event)
 
 _CLUB_REC_STRUCT = struct.Struct("<6q3i3I8f3hH4B2I")
 _CLUB_REC_SIZE = _CLUB_REC_STRUCT.size  # 124 bytes
@@ -595,6 +681,9 @@ class _ClubsTableView(QTableView):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self._last_tip_cell: tuple[int, int] = (-1, -1)
         self.setAlternatingRowColors(False)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -609,7 +698,25 @@ class _ClubsTableView(QTableView):
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
 
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        cell = (idx.row(), idx.column()) if idx.isValid() else (-1, -1)
+        if cell != self._last_tip_cell:
+            self._last_tip_cell = cell
+            hide_tooltip_now()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._last_tip_cell = (-1, -1)
+        hide_tooltip_if_left(self)
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event: Any) -> None:
+        hide_tooltip_now()
+        super().wheelEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        hide_tooltip_now()
         idx = self.indexAt(event.position().toPoint())
         if idx.isValid():
             row = idx.row()
@@ -891,7 +998,9 @@ class ClubDetailDialog(QDialog):
         sq_hdr.addWidget(lbl_sq_hint)
         blay.addLayout(sq_hdr)
 
-        self.tbl_squad = QTableWidget(body)
+        self.tbl_squad = _SquadTableWidget(body)
+        self._squad_name_delegate = _SquadNameDelegate(self._palette, self.tbl_squad)
+        self.tbl_squad.setItemDelegate(self._squad_name_delegate)
         self.tbl_squad.setAlternatingRowColors(True)
         self.tbl_squad.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_squad.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -1016,6 +1125,9 @@ class ClubDetailDialog(QDialog):
                     if ck == "name":
                         txt = str(val or "")
                         fg = strong_col
+                        if pr.get("on_loan"):
+                            lp = str(pr.get("loan_parent_club") or "").strip()
+                            tip = f"On loan from {lp}" if lp else "Currently playing on loan"
                     elif ck == "nation":
                         nkeys = [str(k) for k in (pr.get("nation_keys") or []) if k and str(k).upper() != "XX"]
                         if nkeys:
@@ -1098,6 +1210,8 @@ class ClubDetailDialog(QDialog):
                         f = it.font()
                         f.setBold(True)
                         it.setFont(f)
+                        if pr.get("on_loan"):
+                            it.setData(ROLE_SQUAD_ON_LOAN, True)
                     self.tbl_squad.setItem(ri, ci, it)
 
             scale = max(0.75, min(1.8, self._zoom_pct / 100.0))
@@ -1125,7 +1239,8 @@ class ClubDetailDialog(QDialog):
                         if item_c is not None:
                             t_c = item_c.text()
                             if t_c and t_c != "—":
-                                ws.append(meas.horizontalAdvance(t_c) + extra)
+                                loan_pad = round(48 * scale) if (ck == "name" and item_c.data(ROLE_SQUAD_ON_LOAN)) else 0
+                                ws.append(meas.horizontalAdvance(t_c) + extra + loan_pad)
                     if ws:
                         ws.sort()
                         p95 = ws[min(len(ws) - 1, int(len(ws) * 0.95))]

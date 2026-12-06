@@ -56,12 +56,135 @@ class FacepackResolver:
         self._dir_key: str = ""
         self._xml_index: dict[int, str] | None = None
         self._xml_built: bool = False
+        self._xml_building: bool = False
+        self._xml_done_ev: threading.Event | None = None
+        self._gen: int = 0
+        self._ready_cbs: list[Any] = []
+
+    def clear_ready_callbacks(self) -> None:
+        with self._lock:
+            self._ready_cbs.clear()
 
     def clear(self) -> None:
         with self._lock:
+            self._gen += 1
             self._dir_key = ""
             self._xml_index = None
             self._xml_built = False
+            self._xml_building = False
+            ev = self._xml_done_ev
+            self._xml_done_ev = None
+            self._ready_cbs.clear()
+        if ev is not None:
+            ev.set()
+
+    @staticmethod
+    def _resolve_from_index(root: Path, idx: dict[int, str] | None, uid: int) -> Path | None:
+        if not idx:
+            return None
+        rel = idx.get(uid)
+        if not rel:
+            return None
+        try:
+            root_res = root.resolve()
+        except OSError:
+            return None
+        cand = root / rel
+        try:
+            cand_res = cand.resolve()
+            if root_res != cand_res and root_res not in cand_res.parents:
+                return None
+        except OSError:
+            return None
+        if cand.is_file():
+            return cand
+        for ext in FACE_EXTS:
+            with_ext = root / f"{rel}{ext}"
+            try:
+                we_res = with_ext.resolve()
+                if root_res != we_res and root_res not in we_res.parents:
+                    continue
+            except OSError:
+                continue
+            if with_ext.is_file():
+                return with_ext
+        return None
+
+    def _start_xml_build_locked(self, root: Path, key: str) -> threading.Event:
+        self._gen += 1
+        gen = self._gen
+        ev = threading.Event()
+        self._xml_building = True
+        self._xml_done_ev = ev
+
+        def _worker() -> None:
+            idx: dict[int, str] = {}
+            try:
+                idx = self._build_xml_index(root)
+            except Exception:
+                idx = {}
+            cbs: list[Any] = []
+            with self._lock:
+                if self._gen == gen and self._dir_key == key:
+                    self._xml_index = idx
+                    self._xml_built = True
+                    self._xml_building = False
+                    cbs = list(self._ready_cbs)
+                    self._ready_cbs.clear()
+            ev.set()
+            for cb in cbs:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True, name="fm27-facepack-xml").start()
+        return ev
+
+    def resolve_nonblocking(
+        self,
+        raw_dir: str | None,
+        uid: int,
+        on_ready: Any = None,
+    ) -> tuple[Path | None, bool]:
+        """Resolve a player face without ever blocking the GUI thread on config.xml parsing.
+
+        Returns (path_or_none, pending_xml_build). When pending_xml_build is True, a single
+        daemon thread is building the Tier-2 config.xml index and will invoke on_ready() once done.
+        """
+        text = str(raw_dir or "").strip()
+        if not text or uid <= 0:
+            return None, False
+        root = resolve_app_path(text)
+        if not root.is_dir():
+            return None, False
+        direct = self._probe_direct(root, uid)
+        if direct is not None:
+            return direct, False
+        key = str(root).lower()
+        with self._lock:
+            if self._dir_key != key:
+                self._gen += 1
+                self._dir_key = key
+                self._xml_index = None
+                self._xml_built = False
+                self._xml_building = False
+                prev_ev = self._xml_done_ev
+                self._xml_done_ev = None
+                self._ready_cbs.clear()
+                if prev_ev is not None:
+                    prev_ev.set()
+            if self._xml_built:
+                idx = self._xml_index
+            else:
+                if callable(on_ready) and on_ready not in self._ready_cbs:
+                    if len(self._ready_cbs) >= 8:
+                        self._ready_cbs.pop(0)
+                    self._ready_cbs.append(on_ready)
+                if not self._xml_building:
+                    self._start_xml_build_locked(root, key)
+                return None, True
+        return self._resolve_from_index(root, idx, uid), False
 
     @staticmethod
     def _probe_direct(root: Path, uid: int) -> Path | None:
@@ -133,44 +256,33 @@ class FacepackResolver:
         if direct is not None:
             return direct
         key = str(root).lower()
+        wait_ev: threading.Event | None = None
         with self._lock:
             if self._dir_key != key:
+                self._gen += 1
                 self._dir_key = key
                 self._xml_index = None
                 self._xml_built = False
-            if not self._xml_built:
+                self._xml_building = False
+                prev_ev = self._xml_done_ev
+                self._xml_done_ev = None
+                self._ready_cbs.clear()
+                if prev_ev is not None:
+                    prev_ev.set()
+            if self._xml_built:
+                idx = self._xml_index
+            elif self._xml_building and self._xml_done_ev is not None:
+                wait_ev = self._xml_done_ev
+                idx = None
+            else:
                 self._xml_index = self._build_xml_index(root)
                 self._xml_built = True
-            idx = self._xml_index
-        if not idx:
-            return None
-        rel = idx.get(uid)
-        if not rel:
-            return None
-        try:
-            root_res = root.resolve()
-        except OSError:
-            return None
-        cand = root / rel
-        try:
-            cand_res = cand.resolve()
-            if root_res != cand_res and root_res not in cand_res.parents:
-                return None
-        except OSError:
-            return None
-        if cand.is_file():
-            return cand
-        for ext in FACE_EXTS:
-            with_ext = root / f"{rel}{ext}"
-            try:
-                we_res = with_ext.resolve()
-                if root_res != we_res and root_res not in we_res.parents:
-                    continue
-            except OSError:
-                continue
-            if with_ext.is_file():
-                return with_ext
-        return None
+                idx = self._xml_index
+        if wait_ev is not None:
+            wait_ev.wait(timeout=15.0)
+            with self._lock:
+                idx = self._xml_index if (self._dir_key == key and self._xml_built) else None
+        return self._resolve_from_index(root, idx, uid)
 
 
 def detect_os_key(platform_name: str | None = None) -> str:
