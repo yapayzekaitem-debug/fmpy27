@@ -5365,13 +5365,13 @@ const SETUP_PATHS_GUIDES = {
 const SETUP_BEPINEX_GUIDES = {
   windows: `
     <ol class="setup-guide-list">
-      <li>Click <strong>Download Mod ↗</strong> above and grab the latest <code>FMViewExporter-&lt;ver&gt;-setup.exe</code> (or full <code>.zip</code>).</li>
-      <li>Run the installer pointing to your FM27 folder (or extract the zip next to <code>fm.exe</code> so <code>winhttp.dll</code> and <code>BepInEx/</code> sit beside it).</li>
-      <li>Launch FM27 once (first launch initializes BepInEx in ~1–2 min), then click <strong>Auto-Configure Exporter</strong> in Step 2 below.</li>
+      <li>Select your FM27 install folder (contains <code>fm.exe</code>) and run <strong>Auto-Setup</strong> in the FMPY27 desktop Setup Wizard (or extract the official <strong>BepInEx 6 IL2CPP + FM View Exporter</strong> bundle next to <code>fm.exe</code>).</li>
+      <li>Click <strong>Write Config</strong> to point <code>OutputFolder</code> to <code>logic/exports</code> and apply fast-scan tweaks (<code>RowsPerStep=400</code>, <code>CsvOnly</code>, <code>ScanColumns=false</code>, <code>FramesPerStep=1</code>).</li>
+      <li>Launch FM27 once (first launch initializes BepInEx in ~1–2 min), select the 1-column Unique ID view, and press <strong>F8</strong>.</li>
     </ol>`,
   linux: `
     <ol class="setup-guide-list">
-      <li>Click <strong>Download Mod ↗</strong> above, download the Windows <code>.zip</code>, and extract it next to <code>fm.exe</code> (<code>steamapps/common/Football Manager 27</code>).</li>
+      <li>Point your FM27 folder to <code>steamapps/common/Football Manager 27</code> and install <strong>BepInEx 6 IL2CPP + FM View Exporter</strong> next to <code>fm.exe</code>.</li>
       <li>In Steam → FM27 → <em>Properties → General → Launch Options</em>, paste:<br>
         <span class="setup-cmd-row"><code>WINEDLLOVERRIDES="winhttp=n,b" %command%</code> <button type="button" class="mini-btn" onclick="copySetupText('WINEDLLOVERRIDES=&quot;winhttp=n,b&quot; %command%', 'Steam launch option')">Copy</button></span>
       </li>
@@ -5379,9 +5379,9 @@ const SETUP_BEPINEX_GUIDES = {
     </ol>`,
   macos: `
     <ol class="setup-guide-list">
-      <li><strong>Full <code>.fm</code> save scouting works 100% natively on macOS</strong> without any mod.</li>
-      <li><strong>CrossOver / Whisky (Windows FM27):</strong> extract the Windows zip beside <code>fm.exe</code>, add <code>winhttp</code> override (<code>native,builtin</code>), then use Step 2 below.</li>
-      <li><strong>Native macOS FM27:</strong> use BepInEx 6 IL2CPP (<code>run_bepinex.sh</code> / <code>libdoorstop.dylib</code>) with <code>FMViewExporter.dll</code> in <code>BepInEx/plugins/FMViewExporter/</code>. Any CSV in <code>logic/exports</code> appears live in <strong>Import CSV</strong>.</li>
+      <li><strong>Full <code>.fm</code> save scouting works 100% natively on macOS</strong> (Apple Silicon &amp; Intel) without any mod.</li>
+      <li><strong>CrossOver / Whisky / Parallels (Windows FM27):</strong> point to your Windows FM27 folder containing <code>fm.exe</code>, add a <code>winhttp</code> override (<code>native,builtin</code>), then write the fast-scan config (mapped automatically to Wine's <code>Z:\\Users\\...</code>).</li>
+      <li><strong>Native macOS FM27 (<code>.app</code>):</strong> FM View Exporter depends on Windows <code>user32.dll</code> hotkeys and cannot run inside the native macOS <code>.app</code> bundle — use native <code>.fm</code> save scouting or CrossOver/Whisky for in-game <code>F8</code> exports.</li>
     </ol>`,
 };
 

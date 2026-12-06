@@ -286,6 +286,7 @@ _KEEP_QT6_DLL_STEMS = frozenset({"qt6core", "qt6gui", "qt6widgets", "qt6svg"})
 _KEEP_PLUGIN_DIRS_WIN = frozenset({"platforms", "styles", "iconengines", "imageformats"})
 _KEEP_PLUGIN_DIRS_POSIX = frozenset({
     "platforms",
+    "platforminputcontexts",
     "styles",
     "iconengines",
     "imageformats",

@@ -75,6 +75,8 @@ from setup_helper import (
     DEFAULT_EXPORTS_REL,
     SLIDES_DIR,
     VIEWS_DIR,
+    default_games_dir,
+    detect_fm_game_dir,
     has_bepinex_core,
     install_uid_view,
     open_folder_in_os,
@@ -373,8 +375,7 @@ _BEPINEX_OS_GUIDES: dict[str, str] = {
     "linux": (
         "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
         "<li><b>Auto-Setup works with Steam Proton:</b> Click <b>⚡ Auto-Setup &amp; Install BepInEx For Me</b> above (make sure your FM27 folder points to <code>steamapps/common/Football Manager 27</code>). Wine's <code>Z:\\...</code> path to <code>logic/exports</code> is configured automatically.</li>"
-        "<li><b>Required Steam Launch Option:</b> In Steam → FM27 → <i>Properties → General → Launch Options</i>, paste:<br>"
-        "<code>WINEDLLOVERRIDES=\"winhttp=n,b\" %command%</code></li>"
+        "<li><b>Required Steam Launch Option:</b> Copy the Proton launch command in the highlighted box directly below and paste it into Steam → FM27 → <i>Properties → General → Launch Options</i>.</li>"
         "<li>Launch FM27 once to initialize BepInEx (~1–2 min), then press <b>F8</b> on your filtered in-game database view to export directly into FMPY27.</li>"
         "</ol>"
     ),
@@ -3142,6 +3143,47 @@ class _BepInExSkipWarnDialog(QDialog):
         super().closeEvent(event)
 
 
+class _SmallArrowWidget(QWidget):
+    """Crisp antialiased vector arrow pointing right (or left) to draw attention to a required setup action."""
+
+    def __init__(self, parent: QWidget | None = None, *, color: str = "#fbbf24", direction: str = "right") -> None:
+        super().__init__(parent)
+        self._color = QColor(color)
+        self._direction = direction
+        self.setFixedSize(26, 18)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_color(self, color: str) -> None:
+        self._color = QColor(color)
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        mid_y = h * 0.5
+        pen = QPen(self._color, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(QBrush(self._color))
+        if self._direction == "left":
+            p.drawLine(QPointF(w - 3.0, mid_y), QPointF(8.5, mid_y))
+            poly = QPolygonF([
+                QPointF(2.5, mid_y),
+                QPointF(10.5, mid_y - 5.2),
+                QPointF(10.5, mid_y + 5.2),
+            ])
+        else:
+            p.drawLine(QPointF(3.0, mid_y), QPointF(w - 8.5, mid_y))
+            poly = QPolygonF([
+                QPointF(w - 2.5, mid_y),
+                QPointF(w - 10.5, mid_y - 5.2),
+                QPointF(w - 10.5, mid_y + 5.2),
+            ])
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(poly)
+
+
 class SetupWizardDialog(QDialog):
     setupSaved = Signal(dict)
     STEP1_READ_SECONDS: int = 3
@@ -3166,7 +3208,6 @@ class SetupWizardDialog(QDialog):
         self._slides_seen: set[int] = set()
         self._step3_done: bool = not self._first_run
         self._read_unlocked: bool = not self._first_run
-        self._auto_bep_clicked: bool = False
         self._bep_skip_warn_acknowledged: bool = False
         self._init_persisted: bool = False
         self._mutated_setup: bool = False
@@ -3190,6 +3231,16 @@ class SetupWizardDialog(QDialog):
         self._read_timer = QTimer(self)
         self._read_timer.setInterval(1000)
         self._read_timer.timeout.connect(self._tick_first_run_timer)
+
+        self._reprobe_timer = QTimer(self)
+        self._reprobe_timer.setSingleShot(True)
+        self._reprobe_timer.setInterval(250)
+        self._reprobe_timer.timeout.connect(self._reprobe_live_paths)
+
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.setInterval(2500)
+        self._copy_reset_timer.timeout.connect(self._reset_copy_proton_btn)
 
         self._build_ui()
         for _btn in self.findChildren(QPushButton):
@@ -3273,6 +3324,7 @@ class SetupWizardDialog(QDialog):
         l1.addWidget(self.lbl_games_stat)
         r1 = QHBoxLayout()
         self.le_games = QLineEdit(c1)
+        self.le_games.textEdited.connect(self._schedule_reprobe)
         self.le_games.editingFinished.connect(self._reprobe_live_paths)
         b_gb = QPushButton("Browse…", c1)
         b_gd = QPushButton("Auto-Detect", c1)
@@ -3294,6 +3346,7 @@ class SetupWizardDialog(QDialog):
         l2.addWidget(self.lbl_exp_stat)
         r2 = QHBoxLayout()
         self.le_exports = QLineEdit(c2)
+        self.le_exports.textEdited.connect(self._schedule_reprobe)
         self.le_exports.editingFinished.connect(self._reprobe_live_paths)
         b_eb = QPushButton("Browse…", c2)
         b_eo = QPushButton("Open Folder", c2)
@@ -3427,17 +3480,18 @@ class SetupWizardDialog(QDialog):
         r_game = QHBoxLayout()
         self.le_fm_game = QLineEdit(ac)
         self.le_fm_game.setPlaceholderText("FM27 Game Install Folder (contains fm.exe, e.g. Steam\\steamapps\\common\\Football Manager 27)")
+        self.le_fm_game.textEdited.connect(self._schedule_reprobe)
         self.le_fm_game.editingFinished.connect(self._reprobe_live_paths)
-        b_fmb = QPushButton("Browse…", ac)
-        b_fmd = QPushButton("Auto-Detect", ac)
+        self.btn_fm_browse = QPushButton("Browse…", ac)
+        self.btn_fm_detect = QPushButton("Auto-Detect", ac)
         b_open_fm = QPushButton("Open Folder", ac)
-        b_fmb.clicked.connect(lambda: self._browse_into(self.le_fm_game, "Select Football Manager 27 Install Folder (contains fm.exe)"))
-        b_fmd.clicked.connect(self._autodetect_fm_game_dir)
+        self.btn_fm_browse.clicked.connect(lambda: self._browse_into(self.le_fm_game, "Select Football Manager 27 Install Folder (contains fm.exe)"))
+        self.btn_fm_detect.clicked.connect(self._autodetect_fm_game_dir)
         b_open_fm.clicked.connect(self._open_fm_folder)
         r_game.addWidget(QLabel("FM27 Folder:", ac))
         r_game.addWidget(self.le_fm_game, 1)
-        r_game.addWidget(b_fmb)
-        r_game.addWidget(b_fmd)
+        r_game.addWidget(self.btn_fm_browse)
+        r_game.addWidget(self.btn_fm_detect)
         r_game.addWidget(b_open_fm)
         al.addLayout(r_game)
 
@@ -3445,6 +3499,7 @@ class SetupWizardDialog(QDialog):
         self.le_hotkey = QLineEdit(ac)
         self.le_hotkey.setMaximumWidth(95)
         self.le_hotkey.setPlaceholderText("F8")
+        self.le_hotkey.textEdited.connect(self._schedule_reprobe)
         self.le_hotkey.editingFinished.connect(self._reprobe_live_paths)
         self.btn_auto_bep = QPushButton("⚡ Auto-Setup && Install BepInEx For Me", ac)
         self.btn_auto_bep.setProperty("variant", "primary")
@@ -3452,15 +3507,11 @@ class SetupWizardDialog(QDialog):
         self.btn_auto_bep.clicked.connect(self._auto_install_bepinex)
         self.btn_write_cfg = QPushButton("Write Config Only", ac)
         self.btn_write_cfg.clicked.connect(self._write_bepinex_cfg)
-        self.btn_copy_proton = QPushButton("Copy Steam Launch Option", ac)
-        self.btn_copy_proton.clicked.connect(self._copy_proton_launch_opt)
-        self.btn_copy_proton.setVisible(self._guide_os == "linux")
         r_act.addWidget(QLabel("Export Hotkey:", ac))
         r_act.addWidget(self.le_hotkey)
         r_act.addSpacing(4)
         r_act.addWidget(self.btn_auto_bep)
         r_act.addWidget(self.btn_write_cfg)
-        r_act.addWidget(self.btn_copy_proton)
         r_act.addStretch(1)
         al.addLayout(r_act)
 
@@ -3499,7 +3550,51 @@ class SetupWizardDialog(QDialog):
         self.lbl_bep_os_guide = QLabel("", ic)
         self.lbl_bep_os_guide.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_bep_os_guide.setWordWrap(True)
+        self.lbl_bep_os_guide.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         il.addWidget(self.lbl_bep_os_guide)
+
+        # Dedicated copiable Linux Steam Proton Launch Option box (with attention arrow when BepInEx is not ready yet)
+        self.linux_cmd_box = QFrame(ic)
+        self.linux_cmd_box.setObjectName("LinuxCmdBox")
+        lcl = QVBoxLayout(self.linux_cmd_box)
+        lcl.setContentsMargins(10, 8, 10, 8)
+        lcl.setSpacing(6)
+        lrow = QHBoxLayout()
+        lrow.setSpacing(8)
+        self.lbl_linux_arrow_tag = QLabel("Required on Linux", self.linux_cmd_box)
+        self.lbl_linux_arrow_tag.setObjectName("PillWarn")
+        self.w_linux_arrow = _SmallArrowWidget(
+            self.linux_cmd_box,
+            color="#b45309" if is_light else "#fbbf24",
+            direction="right",
+        )
+        self.le_proton_cmd = QLineEdit('WINEDLLOVERRIDES="winhttp=n,b" %command%', self.linux_cmd_box)
+        self.le_proton_cmd.setReadOnly(True)
+        self.le_proton_cmd.setStyleSheet("font-family: Consolas, 'DejaVu Sans Mono', monospace; font-weight: 700;")
+        self.le_proton_cmd.setToolTip("Click to select or click 'Copy Command' to copy into Steam Launch Options")
+        self.btn_copy_proton = QPushButton("Copy Command", self.linux_cmd_box)
+        self.btn_copy_proton.clicked.connect(self._copy_proton_launch_opt)
+        self.w_linux_arrow_left = _SmallArrowWidget(
+            self.linux_cmd_box,
+            color="#b45309" if is_light else "#fbbf24",
+            direction="left",
+        )
+        lrow.addWidget(self.lbl_linux_arrow_tag)
+        lrow.addWidget(self.w_linux_arrow)
+        lrow.addWidget(self.le_proton_cmd, 1)
+        lrow.addWidget(self.btn_copy_proton)
+        lrow.addWidget(self.w_linux_arrow_left)
+        lcl.addLayout(lrow)
+
+        self.lbl_linux_cmd_hint = QLabel(
+            "Paste into Steam → Football Manager 27 → Properties → General → Launch Options.",
+            self.linux_cmd_box,
+        )
+        self.lbl_linux_cmd_hint.setObjectName("MutedLabel")
+        self.lbl_linux_cmd_hint.setWordWrap(True)
+        lcl.addWidget(self.lbl_linux_cmd_hint)
+        self.linux_cmd_box.setVisible(self._guide_os == "linux")
+        il.addWidget(self.linux_cmd_box)
         lay.addWidget(ic)
 
         # Card 3: 1-Column UID View Auto-Installer & Manual Folder
@@ -3613,8 +3708,37 @@ class SetupWizardDialog(QDialog):
         for k, b in self._os_btns.items():
             b.setChecked(k == self._guide_os)
         self.lbl_bep_os_guide.setText(_BEPINEX_OS_GUIDES[self._guide_os])
-        if hasattr(self, "btn_copy_proton"):
-            self.btn_copy_proton.setVisible(self._guide_os == "linux")
+        self._sync_linux_cmd_box()
+
+    def _sync_linux_cmd_box(self) -> None:
+        if not hasattr(self, "linux_cmd_box"):
+            return
+        is_linux = self._guide_os == "linux"
+        self.linux_cmd_box.setVisible(is_linux)
+        if not is_linux:
+            return
+        bep = self.setup.get("bepinex", {}) if isinstance(self.setup, dict) else {}
+        needs_attention = not bool(bep.get("fully_ready"))
+        is_light = self.palette().window().color().lightness() > 140
+        if needs_attention:
+            bg = "rgba(217, 119, 6, 0.10)" if is_light else "rgba(245, 158, 11, 0.12)"
+            bd = "rgba(217, 119, 6, 0.65)" if is_light else "rgba(245, 158, 11, 0.70)"
+            self.linux_cmd_box.setStyleSheet(
+                f"QFrame#LinuxCmdBox {{ background-color: {bg}; border: 1.5px solid {bd}; border-radius: 7px; }}"
+            )
+            self.btn_copy_proton.setProperty("variant", "primary")
+        else:
+            bg = "rgba(15, 23, 42, 0.04)" if is_light else "rgba(148, 163, 184, 0.06)"
+            bd = "rgba(15, 23, 42, 0.16)" if is_light else "rgba(148, 163, 184, 0.22)"
+            self.linux_cmd_box.setStyleSheet(
+                f"QFrame#LinuxCmdBox {{ background-color: {bg}; border: 1px solid {bd}; border-radius: 7px; }}"
+            )
+            self.btn_copy_proton.setProperty("variant", "")
+        self.lbl_linux_arrow_tag.setVisible(needs_attention)
+        self.w_linux_arrow.setVisible(needs_attention)
+        self.w_linux_arrow_left.setVisible(needs_attention)
+        self.btn_copy_proton.style().unpolish(self.btn_copy_proton)
+        self.btn_copy_proton.style().polish(self.btn_copy_proton)
 
     def _is_close_locked(self) -> bool:
         return bool(self._bep_installing or (self._first_run and not self._read_unlocked))
@@ -3864,7 +3988,7 @@ class SetupWizardDialog(QDialog):
             return True
         self._reprobe_live_paths()
         bep = self.setup.get("bepinex", {}) if isinstance(self.setup, dict) else {}
-        if self._auto_bep_clicked or bool(bep.get("fully_ready")):
+        if bool(bep.get("fully_ready")) or bool(bep.get("is_native_macos_app")):
             return True
         warn = _BepInExSkipWarnDialog(self, bep_status=bep)
         try:
@@ -3970,8 +4094,9 @@ class SetupWizardDialog(QDialog):
         super().reject()
 
     def done(self, r: int) -> None:
-        if hasattr(self, "_read_timer"):
-            self._read_timer.stop()
+        for tname in ("_read_timer", "_reprobe_timer", "_copy_reset_timer"):
+            if hasattr(self, tname):
+                getattr(self, tname).stop()
         self._detach_bep_worker()
         if hasattr(self, "slide_canvas"):
             self.slide_canvas.clear_pixmap()
@@ -3985,8 +4110,9 @@ class SetupWizardDialog(QDialog):
         if not self._confirm_bepinex_skip_if_needed():
             event.ignore()
             return
-        if hasattr(self, "_read_timer"):
-            self._read_timer.stop()
+        for tname in ("_read_timer", "_reprobe_timer", "_copy_reset_timer"):
+            if hasattr(self, tname):
+                getattr(self, tname).stop()
         self._detach_bep_worker()
         if self._first_run and self._read_unlocked:
             self._mark_initialized_silent()
@@ -4053,7 +4179,7 @@ class SetupWizardDialog(QDialog):
                 self.btn_auto_bep.setProperty("variant", "")
                 self.btn_write_cfg.setText("Write Config Only")
                 self.btn_write_cfg.setProperty("variant", "")
-                if self.lbl_bep_progress.isVisible() and self._bep_banner_is_auto:
+                if not self.lbl_bep_progress.isHidden() and self._bep_banner_is_auto:
                     self.lbl_bep_progress.setObjectName("PillOk")
                     self.lbl_bep_progress.setText("✓ BepInEx, FM View Exporter, Exports Path & Fast-Scan Speed Tweaks are all ready!")
                     self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
@@ -4104,15 +4230,40 @@ class SetupWizardDialog(QDialog):
         self._show_slide(self._slide_idx)
 
     def _autodetect_games_dir(self) -> None:
-        self.le_games.setText(self.setup.get("games_dir", {}).get("detected_default", ""))
-        self._reprobe_live_paths()
+        detected = str(default_games_dir() or self.setup.get("games_dir", {}).get("detected_default", "") or "").strip()
+        if detected:
+            self.le_games.setText(detected)
+            self._reprobe_live_paths()
+        else:
+            QMessageBox.information(
+                self,
+                "Auto-Detect",
+                "Could not auto-detect your FM27 saves folder.\n\nClick Browse… to select your Sports Interactive\\Football Manager 27\\games folder.",
+            )
 
     def _autodetect_fm_game_dir(self) -> None:
-        self.le_fm_game.setText(self.setup.get("bepinex", {}).get("detected_fm_game_dir", ""))
-        self._reprobe_live_paths()
+        found = detect_fm_game_dir()
+        detected = str(found) if found is not None else str(self.setup.get("bepinex", {}).get("detected_fm_game_dir", "") or "").strip()
+        if detected:
+            self.le_fm_game.setText(detected)
+            self._reprobe_live_paths()
+        else:
+            QMessageBox.information(
+                self,
+                "FM27 Folder Not Auto-Detected",
+                "Could not automatically locate your Football Manager 27 install folder.\n\n"
+                "Click Browse… and select the folder containing fm.exe (e.g. Steam\\steamapps\\common\\Football Manager 27).",
+            )
+
+    def _schedule_reprobe(self, _text: str = "") -> None:
+        if self._bep_installing or not hasattr(self, "_reprobe_timer"):
+            return
+        self._reprobe_timer.start()
 
     def _reprobe_live_paths(self) -> None:
         """Re-probe BepInEx, plugin, speed tweaks, saves & views against the currently entered folder paths."""
+        if hasattr(self, "_reprobe_timer"):
+            self._reprobe_timer.stop()
         if self._bep_installing:
             return
         try:
@@ -4122,7 +4273,7 @@ class SetupWizardDialog(QDialog):
             base_cfg["fm_game_dir"] = self.le_fm_game.text().strip()
             base_cfg["bepinex_hotkey"] = self.le_hotkey.text().strip() or "F8"
             base_cfg["facepack_dir"] = self.le_facepack.text().strip()
-            live_st = probe_setup_status(base_cfg)
+            live_st = probe_setup_status(base_cfg, prefer_cfg_hotkey=True)
             self._sync_from_setup(live_st, preserve_keys={"games", "exports", "facepack", "fm_game", "hotkey"})
         except Exception:
             pass
@@ -4142,10 +4293,7 @@ class SetupWizardDialog(QDialog):
                 cfg_tmp["games_dir"] = g
             dst = install_uid_view(cfg_tmp)
             self._mutated_setup = True
-            self._sync_from_setup(
-                self.state.setup_payload(),
-                preserve_keys={"games", "exports", "facepack", "fm_game", "hotkey"},
-            )
+            self._reprobe_live_paths()
             QMessageBox.information(self, "View Installed", f"Placed 1-column UID view into:\n{dst}\n\nIn FM27, click Views → Import View to select it.")
         except Exception as exc:
             QMessageBox.warning(self, "Install Failed", str(exc))
@@ -4165,15 +4313,30 @@ class SetupWizardDialog(QDialog):
             QMessageBox.warning(self, "Open Folder Failed", str(exc))
 
     def _copy_proton_launch_opt(self) -> None:
-        opt = 'WINEDLLOVERRIDES="winhttp=n,b" %command%'
+        opt = self.le_proton_cmd.text().strip() if hasattr(self, "le_proton_cmd") else 'WINEDLLOVERRIDES="winhttp=n,b" %command%'
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(opt)
-        QMessageBox.information(
-            self,
-            "Copied Steam Launch Option",
-            f"Copied to clipboard:\n\n{opt}\n\nPaste this into Steam → Football Manager 27 → Properties → Launch Options.",
-        )
+        if hasattr(self, "le_proton_cmd"):
+            self.le_proton_cmd.selectAll()
+        if hasattr(self, "btn_copy_proton"):
+            self.btn_copy_proton.setText("✓ Copied!")
+        if hasattr(self, "lbl_linux_cmd_hint"):
+            self.lbl_linux_cmd_hint.setObjectName("PillOk")
+            self.lbl_linux_cmd_hint.setText("✓ Copied to clipboard! Paste into Steam → Football Manager 27 → Properties → General → Launch Options.")
+            self.lbl_linux_cmd_hint.style().unpolish(self.lbl_linux_cmd_hint)
+            self.lbl_linux_cmd_hint.style().polish(self.lbl_linux_cmd_hint)
+        if hasattr(self, "_copy_reset_timer"):
+            self._copy_reset_timer.start()
+
+    def _reset_copy_proton_btn(self) -> None:
+        if hasattr(self, "btn_copy_proton"):
+            self.btn_copy_proton.setText("Copy Command")
+        if hasattr(self, "lbl_linux_cmd_hint"):
+            self.lbl_linux_cmd_hint.setObjectName("MutedLabel")
+            self.lbl_linux_cmd_hint.setText("Paste into Steam → Football Manager 27 → Properties → General → Launch Options.")
+            self.lbl_linux_cmd_hint.style().unpolish(self.lbl_linux_cmd_hint)
+            self.lbl_linux_cmd_hint.style().polish(self.lbl_linux_cmd_hint)
 
     def _set_bep_busy(self, busy: bool, msg: str = "", pct: int = 0) -> None:
         self._bep_installing = bool(busy)
@@ -4182,6 +4345,10 @@ class SetupWizardDialog(QDialog):
         self.btn_install_view.setEnabled(not busy)
         self.le_fm_game.setEnabled(not busy)
         self.le_hotkey.setEnabled(not busy)
+        if hasattr(self, "btn_fm_browse"):
+            self.btn_fm_browse.setEnabled(not busy)
+        if hasattr(self, "btn_fm_detect"):
+            self.btn_fm_detect.setEnabled(not busy)
         if busy:
             self.bep_progress.setValue(max(0, min(100, int(pct))))
             self.bep_progress.show()
@@ -4246,7 +4413,6 @@ class SetupWizardDialog(QDialog):
             "hotkey": self.le_hotkey.text().strip() or "F8",
             "force_full": force_full,
         }
-        self._auto_bep_clicked = True
         start_msg = (
             "Existing BepInEx detected — placing FMViewExporter.dll cleanly into BepInEx/plugins/…"
             if (existing_core and not force_full)
@@ -4343,6 +4509,8 @@ class SetupWizardDialog(QDialog):
             })
             self._mutated_setup = True
             self._sync_from_setup(res["setup"], preserve_keys={"games", "facepack"})
+            if self._first_run and not self._step2_done and bool(self.setup.get("bepinex", {}).get("fully_ready")):
+                self._complete_step2()
             QMessageBox.information(
                 self,
                 "BepInEx Fast-Scan Config Written",

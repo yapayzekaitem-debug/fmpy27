@@ -303,6 +303,9 @@ def detect_fm_game_dir(os_key: str | None = None) -> Path | None:
     elif key == "macos":
         candidates.append(Path("/Applications/Football Manager 27.app"))
     for p in candidates:
+        if p.is_dir() and (_fm_dir_looks_valid(p) or (key == "macos" and p.suffix.lower() == ".app")):
+            return p
+    for p in candidates:
         if p.is_dir():
             return p
     return None
@@ -368,6 +371,17 @@ def _read_cfg_key(cfg_text: str, section: str, key: str) -> str | None:
 def write_bepinex_cfg(fm_game_dir: Path, exports_dir: Path, hotkey: str = "F8", os_key: str | None = None) -> Path:
     if not fm_game_dir.is_dir():
         raise FileNotFoundError(f"FM27 game folder not found: {fm_game_dir}")
+    if fm_game_dir.suffix.lower() == ".app":
+        raise ValueError(
+            "FM View Exporter (BepInEx plugin) uses Windows APIs (user32.dll) and cannot run inside native macOS Football Manager 27 (.app).\n\n"
+            "Select a Windows FM27 folder containing fm.exe (e.g. via CrossOver / Whisky / Parallels) to write a BepInEx config."
+        )
+    if not (_fm_dir_looks_valid(fm_game_dir) or (fm_game_dir / "BepInEx").is_dir()):
+        raise ValueError(
+            f"Selected folder does not look like a Football Manager 27 install folder:\n{fm_game_dir}\n\n"
+            "Expected fm.exe, GameAssembly.dll, fm_Data, or an existing BepInEx folder inside this directory.\n"
+            "(Make sure you selected the game install folder, NOT Documents\\Sports Interactive\\Football Manager 27\\games.)"
+        )
     exports_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = fm_game_dir / BEPINEX_CFG_REL
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -794,7 +808,12 @@ def auto_install_bepinex(
     }
 
 
-def probe_setup_status(cfg: dict[str, Any], os_key: str | None = None) -> dict[str, Any]:
+def probe_setup_status(
+    cfg: dict[str, Any],
+    os_key: str | None = None,
+    *,
+    prefer_cfg_hotkey: bool = False,
+) -> dict[str, Any]:
     key = os_key or detect_os_key()
     detected_games = default_games_dir(key)
     games_raw = str(cfg.get("games_dir") or "").strip()
@@ -838,10 +857,10 @@ def probe_setup_status(cfg: dict[str, Any], os_key: str | None = None) -> dict[s
             txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
             cfg_output = _read_cfg_key(txt, "Export", "OutputFolder") or ""
             found_hk = _read_cfg_key(txt, "Hotkeys", "Export")
-            if found_hk:
+            if found_hk and not prefer_cfg_hotkey:
                 cfg_hotkey = found_hk
-            norm_a = cfg_output.strip().rstrip("\\/").lower()
-            norm_b = expected_out.strip().rstrip("\\/").lower()
+            norm_a = cfg_output.strip().replace("/", "\\").rstrip("\\").lower()
+            norm_b = expected_out.strip().replace("/", "\\").rstrip("\\").lower()
             cfg_matches = bool(norm_a and norm_a == norm_b)
             fmt_v = str(_read_cfg_key(txt, "Export", "Formats") or "").strip().lower()
             scan_v = str(_read_cfg_key(txt, "Export", "ScanColumns") or "").strip().lower()
@@ -907,6 +926,9 @@ def probe_setup_status(cfg: dict[str, Any], os_key: str | None = None) -> dict[s
             "detected_fm_game_dir": str(detected_game) if detected_game else "",
             "fm_exists": fm_exists,
             "has_fm_exe": has_fm_exe,
+            "is_native_macos_app": bool(
+                key == "macos" and (not has_fm_exe or (fm_resolved is not None and fm_resolved.suffix.lower() == ".app"))
+            ),
             "has_bepinex": has_bepinex,
             "has_bepinex_core": has_bepinex_core,
             "has_plugin": has_plugin,

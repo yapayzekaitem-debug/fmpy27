@@ -83,7 +83,7 @@ class TestSetupWizard(unittest.TestCase):
         games_dir = fm_user_dir / "games"
         games_dir.mkdir(parents=True)
         cfg_copy = self.tmp / "config.json"
-        orig_cfg = json.loads(ui.CONFIG_PATH.read_text(encoding="utf-8"))
+        orig_cfg = ui.core_analyze.load_config(ui.CONFIG_PATH)
         orig_cfg.update(
             initialized=False,
             default_profile="",
@@ -94,6 +94,9 @@ class TestSetupWizard(unittest.TestCase):
         cfg_copy.write_text(json.dumps(orig_cfg), encoding="utf-8")
         fm_dir = self.tmp / "FM27"
         fm_dir.mkdir()
+        (fm_dir / "fm.exe").write_bytes(b"mz")
+        bogus_dir = self.tmp / "NotFM27"
+        bogus_dir.mkdir()
 
         with patch.object(ui, "CONFIG_PATH", cfg_copy):
             state = ui.AnalyzerState(prewarm=False)
@@ -135,7 +138,13 @@ class TestSetupWizard(unittest.TestCase):
                     self.assertTrue(img_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
                 self.assertEqual(req("GET", "/api/guide_slide/99")[0], 404)
 
-                # 2) Write BepInEx config works cleanly.
+                # 2) Write BepInEx config rejects non-FM27 folders and works cleanly on valid FM27 folders.
+                code_bad, _, _ = req("POST", "/api/setup/write_bepinex_cfg", {
+                    "fm_game_dir": str(bogus_dir),
+                    "exports_dir": str(self.tmp / "exports"),
+                    "hotkey": "F8",
+                })
+                self.assertEqual(code_bad, 400)
                 code, raw, _ = req("POST", "/api/setup/write_bepinex_cfg", {
                     "fm_game_dir": str(fm_dir),
                     "exports_dir": str(self.tmp / "exports"),
@@ -261,7 +270,7 @@ class TestSetupWizard(unittest.TestCase):
 
         # Verify /api/face/<uid> serves image when enabled and 404 when disabled.
         cfg_copy = self.tmp / "config_face.json"
-        orig_cfg = json.loads(ui.CONFIG_PATH.read_text(encoding="utf-8"))
+        orig_cfg = ui.core_analyze.load_config(ui.CONFIG_PATH)
         orig_cfg.update(default_profile="", facepack_dir=str(fp_dir))
         cfg_copy.write_text(json.dumps(orig_cfg), encoding="utf-8")
         with patch.object(ui, "CONFIG_PATH", cfg_copy):
@@ -463,7 +472,7 @@ class TestSetupWizard(unittest.TestCase):
         self.assertEqual(ui.EXPORTED_WEIGHINGS_DIR.parent.parent, Path(ui.__file__).resolve().parent.parent)
 
         cfg_copy = self.tmp / "config_weigh.json"
-        orig_cfg = json.loads(ui.CONFIG_PATH.read_text(encoding="utf-8"))
+        orig_cfg = ui.core_analyze.load_config(ui.CONFIG_PATH)
         orig_cfg.update(default_profile="")
         cfg_copy.write_text(json.dumps(orig_cfg), encoding="utf-8")
         weigh_dir = self.tmp / "exported_weighings"
@@ -685,7 +694,7 @@ class TestSetupWizard(unittest.TestCase):
 
         # 3) Quick Filter Filters save / list / load / rename / delete round-trip.
         cfg_copy = self.tmp / "config_qf.json"
-        orig_cfg = json.loads(ui.CONFIG_PATH.read_text(encoding="utf-8"))
+        orig_cfg = ui.core_analyze.load_config(ui.CONFIG_PATH)
         orig_cfg.update(default_profile="")
         cfg_copy.write_text(json.dumps(orig_cfg), encoding="utf-8")
         qf_dir = self.tmp / "quick_filters"
