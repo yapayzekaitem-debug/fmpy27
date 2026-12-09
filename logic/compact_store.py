@@ -735,6 +735,7 @@ class CompactPlayerStore:
             self._min_pos_rating: int = max(1, min(20, int(lib.fm_cs_get_min_pos_rating(ctypes.c_void_p(self._handle)))))
         else:
             self._min_pos_rating = 15
+        self._club_squad_agg_cache: dict[tuple[int, str], dict[int, dict[str, Any]]] = {}
 
     def _require_handle(self) -> int:
         h = getattr(self, "_handle", 0)
@@ -757,6 +758,8 @@ class CompactPlayerStore:
             self._club_colors_cache = None
             self._club_names_cache = None
             self._on_loan_uids_cache = None
+            if hasattr(self, "_club_squad_agg_cache"):
+                self._club_squad_agg_cache.clear()
             h = getattr(self, "_handle", 0)
             if h and _RLIB is not None:
                 self._handle = 0
@@ -784,6 +787,8 @@ class CompactPlayerStore:
             self._club_colors_cache = None
             self._club_names_cache = None
             self._on_loan_uids_cache = None
+            if hasattr(self, "_club_squad_agg_cache"):
+                self._club_squad_agg_cache.clear()
             if self._handle:
                 _rlib().fm_cs_release_caches(ctypes.c_void_p(self._handle))
         clear_module_caches()
@@ -1547,6 +1552,8 @@ class CompactPlayerStore:
                 if need_dev and dev_arr is not None:
                     sb = sigs["lazy_development"].encode("utf-8")
                     lib.fm_cs_set_derived_dev(h_ptr, sb, len(sb), _ptr_of(dev_arr), slab.age_known)
+                    if hasattr(self, "_club_squad_agg_cache"):
+                        self._club_squad_agg_cache.clear()
                 if dwrs_groups and sum_arr is not None:
                     roles_nul = "\x00".join(engine.valid_roles).encode("utf-8")
                     sum_ptr = _ptr_of(sum_arr)
@@ -1591,6 +1598,8 @@ class CompactPlayerStore:
                 if need_dev:
                     sb = sigs["lazy_development"].encode("utf-8")
                     lib.fm_cs_set_derived_dev(h_ptr, sb, len(sb), _ptr_of(dev_f64), slab.age_known)
+                    if hasattr(self, "_club_squad_agg_cache"):
+                        self._club_squad_agg_cache.clear()
                 if dwrs_groups:
                     roles_nul = "\x00".join(role_list).encode("utf-8")
                     for g in dwrs_groups:
@@ -1631,6 +1640,8 @@ class CompactPlayerStore:
                 _ptr_of(suids), _ptr_of(caps), _ptr_of(apps), _ptr_of(goals),
                 _ptr_of(assists), _ptr_of(avgr), bytes(avgr_ok), len(suids),
             )
+            if hasattr(self, "_club_squad_agg_cache"):
+                self._club_squad_agg_cache.clear()
             self.meta["stats_ready"] = "1"
 
     # ------------------------------------------------------------------
@@ -2176,12 +2187,16 @@ class CompactPlayerStore:
         with self._handle_lock:
             if not self._handle:
                 return -1
+            if hasattr(self, "_club_squad_agg_cache"):
+                self._club_squad_agg_cache.clear()
             return int(_rlib().fm_cs_clubs_attach_meta(
                 ctypes.c_void_p(self._handle), blob, len(blob)
             ))
 
     def release_clubs_cache(self) -> None:
         with self._handle_lock:
+            if hasattr(self, "_club_squad_agg_cache"):
+                self._club_squad_agg_cache.clear()
             if self._handle:
                 _rlib().fm_cs_clubs_release_cache(ctypes.c_void_p(self._handle))
 
@@ -2280,6 +2295,263 @@ class CompactPlayerStore:
             off += ll
             leagues.append((lg, int(cnt)))
         return nations, leagues
+
+    def clubs_facets_rich(
+        self,
+        *,
+        gender: int = 0,
+        min_squad: int = 1,
+        privacy_flags: int = 0,
+    ) -> tuple[list[tuple[int, str, str, int]], list[dict[str, Any]]]:
+        """Return (nations, rich_leagues) where each league carries dominant nation_key/name, avg_rep & is_loaded."""
+        hide_rep = bool(int(privacy_flags) & 16)
+        with self._handle_lock:
+            nations, base_leagues = self.clubs_facets(gender=gender, min_squad=min_squad)
+            buf = self.clubs_query(
+                gender=gender,
+                min_squad=min_squad,
+                sort_col=10 if not hide_rep else 0,
+                sort_desc=not hide_rep,
+                privacy_flags=int(privacy_flags) & 0xFF,
+            )
+        if len(buf) < 16:
+            return nations, [
+                {"name": lg, "count": cnt, "nation_key": "", "nation_name": "", "avg_rep": 0.0, "is_loaded": False}
+                for lg, cnt in base_leagues
+            ]
+        try:
+            _tot, n_m, _n_ld, _pad = struct.unpack_from("<IIII", buf, 0)
+            rec_sz = struct.Struct("<6q3i3I8f3hH4B2I").size
+            off = 16
+            if off + n_m * rec_sz > len(buf):
+                raise ValueError("truncated records")
+            rec_start = off
+            off += n_m * rec_sz
+            mv = memoryview(buf)
+            arenas: list[tuple[memoryview, memoryview]] = []
+            for _ in range(6):
+                need_o = (n_m + 1) * 4
+                if off + need_o + 4 > len(buf):
+                    raise ValueError("truncated arena offsets")
+                offs_mv = mv[off : off + need_o].cast("I")
+                off += need_o
+                slen = struct.unpack_from("<I", buf, off)[0]
+                off += 4
+                if off + slen > len(buf):
+                    raise ValueError("truncated arena bytes")
+                data_mv = mv[off : off + slen]
+                off += slen
+                arenas.append((offs_mv, data_mv))
+            nat_nm_o, nat_nm_d = arenas[1]
+            nat_ky_o, nat_ky_d = arenas[2]
+            lg_o, lg_d = arenas[3]
+            len_nat_nm = len(nat_nm_d)
+            len_nat_ky = len(nat_ky_d)
+            len_lg = len(lg_d)
+
+            agg: dict[str, dict[str, Any]] = {}
+            for r in range(int(n_m)):
+                ls = int(lg_o[r]); le = int(lg_o[r + 1])
+                if ls < 0 or le < ls or le > len_lg:
+                    raise ValueError("out-of-bounds league arena slice")
+                if le == ls:
+                    continue
+                lg_name = bytes(lg_d[ls:le]).decode("utf-8", errors="replace")
+                if not lg_name.strip():
+                    continue
+                # Extract reputation (offset 48, i32) and flags (offset 115, u8) directly without full tuple unpack
+                ro = rec_start + r * rec_sz
+                rep = 0 if hide_rep else struct.unpack_from("<i", buf, ro + 48)[0]
+                flags = buf[ro + 115]
+                nks = int(nat_ky_o[r]); nke = int(nat_ky_o[r + 1])
+                if nks < 0 or nke < nks or nke > len_nat_ky:
+                    raise ValueError("out-of-bounds nation_key arena slice")
+                nk = bytes(nat_ky_d[nks:nke]).decode("utf-8", errors="replace").strip() if nke > nks else ""
+                nms = int(nat_nm_o[r]); nme = int(nat_nm_o[r + 1])
+                if nms < 0 or nme < nms or nme > len_nat_nm:
+                    raise ValueError("out-of-bounds nation_name arena slice")
+                nm = bytes(nat_nm_d[nms:nme]).decode("utf-8", errors="replace").strip() if nme > nms else ""
+                entry = agg.get(lg_name)
+                if entry is None:
+                    entry = {"name": lg_name, "count": 0, "rep_sum": 0.0, "rep_n": 0, "is_loaded": False, "nats": {}}
+                    agg[lg_name] = entry
+                entry["count"] += 1
+                if (not hide_rep) and rep > 0:
+                    entry["rep_sum"] += float(rep)
+                    entry["rep_n"] += 1
+                if flags & 2:
+                    entry["is_loaded"] = True
+                if nk and nk.upper() != "XX":
+                    pair_k = (nk, nm)
+                    entry["nats"][pair_k] = entry["nats"].get(pair_k, 0) + 1
+
+            rich_out: list[dict[str, Any]] = []
+            for e in agg.values():
+                nk_best, nm_best = ("", "")
+                if e["nats"]:
+                    (nk_best, nm_best), _ = max(e["nats"].items(), key=lambda kv: kv[1])
+                avg_rep = 0.0 if hide_rep else ((e["rep_sum"] / e["rep_n"]) if e["rep_n"] > 0 else 0.0)
+                rich_out.append({
+                    "name": e["name"],
+                    "count": int(e["count"]),
+                    "nation_key": nk_best,
+                    "nation_name": nm_best,
+                    "avg_rep": round(avg_rep, 1),
+                    "is_loaded": bool(e["is_loaded"]),
+                })
+            if hide_rep:
+                rich_out.sort(key=lambda d: (-d["count"], d["name"].lower()))
+            else:
+                rich_out.sort(key=lambda d: (-d["avg_rep"], -d["count"], d["name"].lower()))
+            return nations, rich_out
+        except Exception:
+            return nations, [
+                {"name": lg, "count": cnt, "nation_key": "", "nation_name": "", "avg_rep": 0.0, "is_loaded": False}
+                for lg, cnt in base_leagues
+            ]
+
+    def club_squad_aggregates(
+        self,
+        *,
+        gender: int = 0,
+        ref_date_iso: str = "",
+        gap_aware: bool = False,
+    ) -> dict[int, dict[str, Any]]:
+        """Fast (~20 ms) columnar single-pass per-club squad aggregates cached per (gender, ref_date, gap_aware)."""
+        with self._handle_lock:
+            if not self._handle or self.count <= 0:
+                return {}
+            cache_k = (int(gender), str(ref_date_iso or ""), bool(gap_aware))
+            cached = self._club_squad_agg_cache.get(cache_k)
+            if cached is not None:
+                return cached
+            try:
+                cidxs, _ = self._decode_col_i64(36)
+                flags, _ = self._decode_col_i64(35)
+                ages, age_none = self._decode_col_i64(2)
+                cas, ca_none = self._decode_col_i64(3)
+                pas, pa_none = self._decode_col_i64(4)
+                cends, _ = self._decode_col_i64(10)
+                heights, _ = self._decode_col_i64(11)
+                caps, _ = self._decode_col_i64(14)
+                assists, _ = self._decode_col_i64(17)
+                reps, rep_none = self._decode_col_i64(19)
+                devs, dev_none = self._decode_col_i64(25 if gap_aware else 24)
+
+                # Resolve club_idx -> club_uid once via representative non-free player hydration (~2 ms)
+                rep_pi_by_ci: dict[int, int] = {}
+                for pi, ci in enumerate(cidxs):
+                    if int(flags[pi]) & _FLAG_IS_FREE:
+                        continue
+                    if ci not in rep_pi_by_ci:
+                        rep_pi_by_ci[ci] = pi
+                ci_to_cuid: dict[int, int] = {}
+                if rep_pi_by_ci:
+                    rep_list = list(rep_pi_by_ci.values())
+                    for pi_r, row in zip(rep_list, self.hydrate_rows(rep_list, need_full_dag=False, need_skills=False)):
+                        cuid_v = row.get("club_uid")
+                        if not row.get("is_free") and cuid_v is not None and not isinstance(cuid_v, bool):
+                            cuid_i = int(cuid_v)
+                            if cuid_i >= 0:
+                                ci_to_cuid[int(cidxs[pi_r])] = cuid_i
+
+                # Always align gender filtering with Rust clubs.rs (club-level gender even when clubs meta is absent!)
+                allowed_club_uids: set[int] | None = None
+                if gender in (0, 1):
+                    cbuf = self.clubs_query(gender=gender, min_squad=1, sort_col=0, sort_desc=False, privacy_flags=0)
+                    if len(cbuf) >= 16:
+                        _ctot, cn_m, _cld, _cpad = struct.unpack_from("<IIII", cbuf, 0)
+                        rec_sz = struct.Struct("<6q3i3I8f3hH4B2I").size
+                        if 16 + cn_m * rec_sz <= len(cbuf):
+                            allowed_club_uids = {
+                                int(struct.unpack_from("<q", cbuf, 16 + r * rec_sz)[0])
+                                for r in range(int(cn_m))
+                            }
+
+                ref_u16 = _enc_iso_date_u16(ref_date_iso)
+                exp_hi = (ref_u16 + 365) if ref_u16 > 0 else 0
+
+                # Accumulators per club_uid:
+                # [max_ca, max_pa, dev_sum, dev_n, ht_sum, ht_n, loaned_in, exp12, u21, tot_ast, tot_caps, rep_sum, rep_n]
+                acc: dict[int, list[int]] = {}
+                n = self.count
+                for i in range(n):
+                    fl = int(flags[i])
+                    if fl & _FLAG_IS_FREE:
+                        continue
+                    cuid = ci_to_cuid.get(int(cidxs[i]))
+                    if cuid is None:
+                        continue
+                    if allowed_club_uids is not None:
+                        if cuid not in allowed_club_uids:
+                            continue
+                    else:
+                        g_enc = (fl >> _FLAG_GENDER_SHIFT) & 3
+                        if gender == 0 and g_enc == 2:
+                            continue
+                        if gender == 1 and g_enc != 2:
+                            continue
+                    st = acc.get(cuid)
+                    if st is None:
+                        st = [-1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                        acc[cuid] = st
+                    ca_v = int(cas[i])
+                    if ca_v != ca_none and ca_v > 0 and ca_v > st[0]:
+                        st[0] = ca_v
+                    pa_v = int(pas[i])
+                    if pa_v != pa_none and pa_v >= 0 and pa_v > st[1]:
+                        st[1] = pa_v
+                    dv = int(devs[i])
+                    if dv != dev_none:
+                        st[2] += dv
+                        st[3] += 1
+                    hv = int(heights[i])
+                    if hv > 0:
+                        st[4] += hv
+                        st[5] += 1
+                    if fl & _FLAG_ON_LOAN:
+                        st[6] += 1
+                    if exp_hi > 0:
+                        cv = int(cends[i])
+                        if ref_u16 <= cv <= exp_hi:
+                            st[7] += 1
+                    ag_v = int(ages[i])
+                    if ag_v != age_none and 0 < ag_v <= 21:
+                        st[8] += 1
+                    st[9] += int(assists[i])
+                    st[10] += int(caps[i])
+                    rv = int(reps[i])
+                    if rv != rep_none and rv >= 0:
+                        st[11] += rv
+                        st[12] += 1
+
+                out: dict[int, dict[str, Any]] = {}
+                for cuid, st in acc.items():
+                    d: dict[str, Any] = {
+                        "loaned_in": st[6],
+                        "u21_count": st[8],
+                        "total_assists": st[9],
+                        "total_caps": st[10],
+                    }
+                    if exp_hi > 0:
+                        d["expiring_12m"] = st[7]
+                    if st[0] > 0:
+                        d["max_ca"] = st[0]
+                    if st[1] >= 0:
+                        d["max_pa"] = st[1]
+                    if st[3] > 0:
+                        d["avg_dev_pct"] = round((st[2] / st[3]) * 0.01, 1)
+                    if st[5] > 0:
+                        d["avg_height"] = round(st[4] / st[5], 1)
+                    if st[12] > 0:
+                        d["avg_player_rep"] = round(st[11] / st[12], 0)
+                    out[cuid] = d
+                if len(self._club_squad_agg_cache) >= 4:
+                    self._club_squad_agg_cache.clear()
+                self._club_squad_agg_cache[cache_k] = out
+                return out
+            except Exception:
+                return {}
 
     # ------------------------------------------------------------------
     # Selective native Rust row hydration (ONLY requested rows!)

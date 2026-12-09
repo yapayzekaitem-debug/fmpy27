@@ -449,14 +449,27 @@ def _normalize_money_number_str(s: str) -> str:
         return s.replace(",", "")
     if "," in s:
         parts = s.split(",")
-        if len(parts) == 2 and len(parts[1]) != 3:
-            return parts[0] + "." + parts[1]
-        if all(len(p) == 3 for p in parts[1:]):
+        p0 = parts[0].lstrip("+-")
+        if (
+            len(parts) >= 2
+            and p0.isascii()
+            and p0.isdigit()
+            and p0 != "0"
+            and 1 <= len(p0) <= 3
+            and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:])
+        ):
             return "".join(parts)
         return s.replace(",", ".")
     if s.count(".") > 1:
         parts = s.split(".")
-        if all(len(p) == 3 for p in parts[1:]):
+        p0 = parts[0].lstrip("+-")
+        if (
+            p0.isascii()
+            and p0.isdigit()
+            and p0 != "0"
+            and 1 <= len(p0) <= 3
+            and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:])
+        ):
             return "".join(parts)
     return s
 
@@ -549,11 +562,11 @@ NATION_KEY_NAMES: dict[str, str] = {
     "ML": "Mali", "MM": "Myanmar", "MN": "Mongolia", "MO": "Macau", "MP": "Northern Mariana Islands",
     "MQ": "Martinique", "MR": "Mauritania", "MS": "Montserrat", "MT": "Malta", "MU": "Mauritius",
     "MV": "Maldives", "MW": "Malawi", "MX": "Mexico", "MY": "Malaysia", "MZ": "Mozambique",
-    "NA": "Namibia", "NC": "New Caledonia", "NE": "Niger", "NG": "Nigeria", "NL": "Netherlands",
+    "NA": "Namibia", "NC": "New Caledonia", "NE": "Niger", "NG": "Nigeria", "NI": "Nicaragua", "NL": "Netherlands",
     "NO": "Norway", "NP": "Nepal", "NZ": "New Zealand", "OM": "Oman", "PA": "Panama", "PE": "Peru",
     "PF": "Tahiti", "PG": "Papua New Guinea", "PH": "Philippines", "PK": "Pakistan", "PL": "Poland",
     "PR": "Puerto Rico", "PS": "Palestine", "PT": "Portugal", "PY": "Paraguay", "QA": "Qatar",
-    "RO": "Romania", "RS": "Serbia", "RU": "Russia", "RW": "Rwanda", "SA": "Saudi Arabia",
+    "RE": "Réunion", "RO": "Romania", "RS": "Serbia", "RU": "Russia", "RW": "Rwanda", "SA": "Saudi Arabia",
     "SB": "Solomon Islands", "SC": "Seychelles", "SD": "Sudan", "SE": "Sweden", "SG": "Singapore",
     "SI": "Slovenia", "SK": "Slovakia", "SL": "Sierra Leone", "SM": "San Marino", "SN": "Senegal",
     "SO": "Somalia", "SR": "Suriname", "SS": "South Sudan", "ST": "São Tomé & Príncipe",
@@ -564,7 +577,7 @@ NATION_KEY_NAMES: dict[str, str] = {
     "TZ-ZN": "Zanzibar", "UA": "Ukraine", "UG": "Uganda", "US": "United States", "UY": "Uruguay",
     "UZ": "Uzbekistan", "VC": "St. Vincent & Grenadines", "VE": "Venezuela",
     "VG": "British Virgin Islands", "VI": "US Virgin Islands", "VN": "Vietnam", "VU": "Vanuatu",
-    "WS": "Samoa", "XK": "Kosovo", "YE": "Yemen", "ZA": "South Africa", "ZM": "Zambia",
+    "WS": "Samoa", "XK": "Kosovo", "YE": "Yemen", "YT": "Mayotte", "ZA": "South Africa", "ZM": "Zambia",
     "ZW": "Zimbabwe",
 }
 
@@ -731,8 +744,28 @@ def qf_fields_to_col_filters(
         elif col_key == "height_cm":
             val = parse_height_bound(raw, height_unit)
         else:
+            s_num = raw.replace(" ", "").replace("\u00a0", "").replace("\u2212", "-")
+            if s_num.endswith("%"):
+                s_num = s_num[:-1].strip()
+            if "," in s_num and "." not in s_num:
+                parts = s_num.split(",")
+                p0 = parts[0].lstrip("+-")
+                if len(parts) >= 2 and p0.isascii() and p0.isdigit() and p0 != "0" and 1 <= len(p0) <= 3 and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
+                    s_num = "".join(parts)
+                else:
+                    s_num = s_num.replace(",", ".")
+            elif "," in s_num and "." in s_num:
+                if s_num.rfind(",") > s_num.rfind("."):
+                    s_num = s_num.replace(".", "").replace(",", ".")
+                else:
+                    s_num = s_num.replace(",", "")
+            elif s_num.count(".") > 1:
+                parts = s_num.split(".")
+                p0 = parts[0].lstrip("+-")
+                if p0.isascii() and p0.isdigit() and p0 != "0" and 1 <= len(p0) <= 3 and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
+                    s_num = "".join(parts)
             try:
-                fv = float(raw)
+                fv = float(s_num)
                 val = fv if math.isfinite(fv) else None
             except ValueError:
                 val = None
@@ -743,4 +776,10 @@ def qf_fields_to_col_filters(
                 merged_filters[col_key] = entry
             entry[bound] = val
             entry.pop(f"{bound}_raw", None)
+    # Normalize inverted (min > max) ranges consistently across all filter tabs
+    for spec in merged_filters.values():
+        if isinstance(spec, dict) and "min" in spec and "max" in spec:
+            lo_v, hi_v = spec["min"], spec["max"]
+            if isinstance(lo_v, (int, float)) and isinstance(hi_v, (int, float)) and lo_v > hi_v:
+                spec["min"], spec["max"] = hi_v, lo_v
     return merged_filters

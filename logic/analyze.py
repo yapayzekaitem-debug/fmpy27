@@ -7,6 +7,7 @@ import html
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import sys
@@ -14,7 +15,7 @@ import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -455,6 +456,86 @@ def matches_pos_filter(positions: list[str], pos_query: str) -> bool:
     return False
 
 
+_SHORT_POS_TO_CANON: dict[str, str] = {
+    "GK": "GK",
+    "DL": "D (L)", "DC": "D (C)", "DR": "D (R)",
+    "WBL": "WB (L)", "WBR": "WB (R)",
+    "DM": "DM",
+    "ML": "M (L)", "MC": "M (C)", "MR": "M (R)",
+    "AML": "AM (L)", "AMC": "AM (C)", "AMR": "AM (R)",
+    "ST": "ST (C)", "STC": "ST (C)",
+}
+_CANON_POS_BY_COMPACT: dict[str, str] = {
+    "GK": "GK",
+    "D(L)": "D (L)", "D(C)": "D (C)", "D(R)": "D (R)",
+    "WB(L)": "WB (L)", "WB(R)": "WB (R)",
+    "DM": "DM",
+    "M(L)": "M (L)", "M(C)": "M (C)", "M(R)": "M (R)",
+    "AM(L)": "AM (L)", "AM(C)": "AM (C)", "AM(R)": "AM (R)",
+    "ST(C)": "ST (C)",
+}
+_BASE_GROUP_TO_CANON: dict[str, tuple[str, ...]] = {
+    "D": ("D (L)", "D (C)", "D (R)"),
+    "WB": ("WB (L)", "WB (R)"),
+    "M": ("M (L)", "M (C)", "M (R)"),
+    "AM": ("AM (L)", "AM (C)", "AM (R)"),
+}
+_MULTI_POS_COMPACT_RE = re.compile(r"^(D|WB|M|AM|ST)\(([RLC]+)\)$")
+
+
+def parse_position_specs(raw: str | Iterable[str], *, default_min: int = 15) -> dict[str, int]:
+    """Parse canonical, shorthand, compact, or FM multi-position specs into {canonical_pos: min_rating}.
+
+    Supports e.g. 'D (C):18', 'd (c):18', 'D(C):15', 'DC', 'STC', 'D (RL)', 'AM (RLC):15', 'WB (RL)'.
+    Rejects invalid ':rating' suffixes (<1, >20, or non-integer) consistently. Merges duplicates via min().
+    """
+    if isinstance(raw, str):
+        tokens = raw.split(",")
+    else:
+        tokens = list(raw or ())
+    def_mv = max(1, min(20, int(default_min)))
+    out: dict[str, int] = {}
+    for raw_tok in tokens:
+        tok = str(raw_tok or "").strip()
+        if not tok:
+            continue
+        mv = def_mv
+        lbl = tok
+        if ":" in tok:
+            left, right = tok.rsplit(":", 1)
+            r_s = right.strip()
+            try:
+                parsed_v = int(r_s)
+            except ValueError:
+                continue
+            if not (1 <= parsed_v <= 20):
+                continue
+            lbl = left.strip()
+            mv = parsed_v
+        if not lbl:
+            continue
+        compact = re.sub(r"\s+", "", lbl).upper()
+        matched: list[str] = []
+        if compact in _CANON_POS_BY_COMPACT:
+            matched.append(_CANON_POS_BY_COMPACT[compact])
+        elif compact in _SHORT_POS_TO_CANON:
+            matched.append(_SHORT_POS_TO_CANON[compact])
+        elif compact in _BASE_GROUP_TO_CANON:
+            matched.extend(_BASE_GROUP_TO_CANON[compact])
+        else:
+            m = _MULTI_POS_COMPACT_RE.match(compact)
+            if m:
+                grp, sides = m.group(1), m.group(2)
+                for side in ("L", "C", "R"):
+                    if side in sides:
+                        ck = f"{grp}({side})"
+                        if ck in _CANON_POS_BY_COMPACT:
+                            matched.append(_CANON_POS_BY_COMPACT[ck])
+        for canon in matched:
+            out[canon] = min(out[canon], mv) if canon in out else mv
+    return out
+
+
 NATION_CODES: dict[int, str] = {
     0: "ALG", 1: "ANG", 2: "BEN", 3: "BOT", 4: "BFA", 5: "BDI", 6: "CMR", 7: "CPV", 8: "CTA",
     9: "CHA", 10: "DJI", 11: "EGY", 12: "EQG", 13: "ETH", 14: "GAB", 15: "GAM", 16: "GHA", 17: "GUI",
@@ -466,9 +547,9 @@ NATION_CODES: dict[int, str] = {
     65: "KUW", 66: "KGZ", 67: "LAO", 68: "LBN", 69: "MAC", 70: "MAS", 71: "MDV", 72: "MYA", 73: "NEP", 74: "PRK",
     75: "OMA", 76: "PAK", 77: "QAT", 78: "KSA", 79: "SGP", 80: "KOR", 81: "SRI",
     82: "SYR", 83: "TPE", 84: "TJK", 85: "THA", 86: "PHI", 87: "TKM", 88: "UAE", 89: "UZB",
-    90: "FRA", 91: "YEM", 92: "ATG", 93: "ARU", 94: "BRB", 95: "BLZ", 96: "BER", 97: "CAN", 98: "CAY", 99: "CRC",
+    90: "VIE", 91: "YEM", 92: "ATG", 93: "ARU", 94: "BRB", 95: "BLZ", 96: "BER", 97: "CAN", 98: "CAY", 99: "CRC",
     100: "CUB", 101: "DMA", 102: "SLV", 103: "GRN", 104: "GUA", 105: "GUY", 106: "HAI",
-    107: "HON", 108: "JAM", 109: "MEX", 110: "CUW", 111: "ESP", 112: "PAN", 113: "PUR",
+    107: "HON", 108: "JAM", 109: "MEX", 110: "CUW", 111: "NCA", 112: "PAN", 113: "PUR",
     114: "LCA", 115: "SKN", 116: "VIN", 117: "SUR", 118: "BAH", 119: "TRI", 120: "USA",
     126: "ALB", 127: "AND", 128: "ARM", 129: "AUT", 130: "AZE", 131: "BEL", 132: "BLR", 133: "BIH", 134: "BUL",
     135: "CRO", 136: "CYP", 137: "CZE", 138: "DEN", 139: "ENG", 140: "EST", 141: "FRO", 142: "FIN",
@@ -483,8 +564,8 @@ NATION_CODES: dict[int, str] = {
     195: "URU", 196: "VEN", 197: "PLE", 200: "BSQ",
     201: "ASA", 202: "MNG", 203: "GUM", 204: "ERI", 205: "AIA", 206: "VGB", 207: "MSR", 208: "VIR", 209: "TCA",
     210: "NCL", 211: "BHU", 212: "DOM", 216: "GIB", 217: "BOE",
-    219: "KOS", 225: "GUF", 226: "GLP", 227: "MTQ", 228: "SXM", 229: "SMN", 230: "FRA",
-    231: "FRA", 234: "COM", 236: "TLS", 238: "MON", 239: "ZAN", 240: "SSD", 243: "NMI", 244: "TUV", 247: "MNE",
+    219: "KOS", 225: "GUF", 226: "GLP", 227: "MTQ", 228: "SXM", 229: "SMN", 230: "REU",
+    231: "MYT", 234: "COM", 236: "TLS", 238: "MON", 239: "ZAN", 240: "SSD", 243: "NMI", 244: "TUV", 247: "MNE",
 }
 
 
@@ -497,7 +578,7 @@ FIFA_TO_ISO2: dict[str, str] = {
     "AFG": "AF", "BHR": "BH", "BAN": "BD", "BRU": "BN", "CHN": "CN", "HKG": "HK", "IND": "IN", "IDN": "ID", "IRN": "IR", "IRQ": "IQ", "JPN": "JP",
     "JOR": "JO", "CAM": "KH", "KAZ": "KZ", "KUW": "KW", "KGZ": "KG", "LAO": "LA", "LBN": "LB", "MAC": "MO", "MAS": "MY", "MDV": "MV", "MYA": "MM", "NEP": "NP", "PRK": "KP",
     "OMA": "OM", "PAK": "PK", "QAT": "QA", "KSA": "SA", "SGP": "SG", "KOR": "KR", "SRI": "LK", "SYR": "SY", "TPE": "TW", "TJK": "TJ", "THA": "TH", "PHI": "PH", "TKM": "TM", "UAE": "AE", "UZB": "UZ",
-    "FRA": "FR", "YEM": "YE", "ATG": "AG", "ARU": "AW", "BRB": "BB", "BLZ": "BZ", "BER": "BM", "CAN": "CA", "CAY": "KY", "CRC": "CR", "CUB": "CU", "DMA": "DM",
+    "FRA": "FR", "VIE": "VN", "NCA": "NI", "REU": "RE", "MYT": "YT", "YEM": "YE", "ATG": "AG", "ARU": "AW", "BRB": "BB", "BLZ": "BZ", "BER": "BM", "CAN": "CA", "CAY": "KY", "CRC": "CR", "CUB": "CU", "DMA": "DM",
     "SLV": "SV", "GRN": "GD", "GUA": "GT", "GUY": "GY", "HAI": "HT", "HON": "HN",
     "JAM": "JM", "MEX": "MX", "CUW": "CW", "ESP": "ES", "PAN": "PA", "PUR": "PR", "LCA": "LC", "SKN": "KN", "VIN": "VC", "SUR": "SR", "BAH": "BS", "TRI": "TT", "USA": "US",
     "ALB": "AL", "AND": "AD", "ARM": "AM", "AUT": "AT", "AZE": "AZ", "BEL": "BE", "BLR": "BY", "BIH": "BA",

@@ -46,6 +46,7 @@ from qt_ui.columns import (
     col_tooltip_parts,
     format_tooltip_html,
     is_col_hidden_by_privacy,
+    is_col_masked_by_privacy,
     nation_display_name,
     parse_height_bound,
     parse_money_bound,
@@ -1761,9 +1762,25 @@ class ScoutMainWindow(QMainWindow):
         else:
             self.btn_roles.setText(f"Roles ({len(self.target_roles)}) ▾")
 
-        qf_cnt = len(self.qf_fields) + sum(
+        priv = self._privacy()
+        eff_scope = "shortlist" if self._active_tab == "shortlist" else self.scope
+        parsed_qf_cols = qf_fields_to_col_filters(
+            self.qf_fields,
+            currency=self.currency,
+            eur_rate=self._eur_rate(),
+            height_unit=self._height_unit(),
+        )
+        qf_pair_cnt = sum(
+            1 for ck in parsed_qf_cols
+            if not is_col_hidden_by_privacy(ck, priv) and not is_col_masked_by_privacy(ck, priv, eff_scope)
+        )
+        foot_blocked = is_col_masked_by_privacy("left_foot", priv, eff_scope)
+        qf_cnt = qf_pair_cnt + sum(
             1 for k, v in self.adv_filters.items()
-            if v and not (k == "gender_mode" and v == "exclude_women") and k != "skill_mode"
+            if v
+            and not (k == "gender_mode" and v == "exclude_women")
+            and k != "skill_mode"
+            and not (k == "foot_mode" and foot_blocked)
         )
         self.btn_filters.setText(f"Filters ({qf_cnt})" if qf_cnt else "Filters")
         self.btn_filters.setProperty("variant", "active" if qf_cnt else "")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import html
+import json
 import math
 import struct
 from pathlib import Path
@@ -17,6 +18,7 @@ from PySide6.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QSettings,
     QSize,
     Qt,
     QTimer,
@@ -66,6 +68,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import analyze as core_analyze
 from dwrs import decode_pos_mask
 from qt_ui.columns import (
     ATTR_GROUPS_GK,
@@ -92,9 +95,17 @@ from qt_ui.theme import (
     masked_stat_color,
     paint_name_with_loan_badge,
     stat_color,
+    stats_columns_icon,
 )
 
 ROLE_STATS_ON_LOAN = int(Qt.ItemDataRole.UserRole) + 16
+ROLE_STATS_IS_SORTED = int(Qt.ItemDataRole.UserRole) + 17
+ROLE_STATS_SORT_IND = int(Qt.ItemDataRole.UserRole) + 18
+ROLE_STATS_BASE_LABEL = int(Qt.ItemDataRole.UserRole) + 19
+
+_STATS_QSETTINGS_ORG = "FMPY27"
+_STATS_QSETTINGS_APP = "FMPY27"
+_STATS_COLS_PREF_KEY = "stats_table/custom_cols_v1"
 import stats_engine as se
 
 _SCATTER_AXIS_EXCLUDED_ATTRS = frozenset({"pace", "acc", "sta", "jmp"})
@@ -235,7 +246,7 @@ def _stat_allowed(key: str, privacy: dict[str, Any] | None) -> bool:
         return False
     if key == "dev_pct" and privacy.get("hide_dev_pct"):
         return False
-    if privacy.get("attribute_masking_mode", "off") != "off":
+    if str(privacy.get("attribute_masking_mode") or "off").strip().lower() != "off":
         if key in ("pace", "acc", "sta", "jmp"):
             return False
         if privacy.get("mask_hide_unscouted_ratings") and key in ("best_ip_score", "best_oop_score"):
@@ -3246,6 +3257,126 @@ def _unpack_stats_table_buf(buf: bytes) -> tuple[Any, ...] | None:
         return None
 
 
+_POS_PRIMARY_ORDER_BITS: tuple[int, ...] = (13, 11, 12, 10, 7, 6, 9, 8, 5, 4, 3, 2, 1, 0)
+
+
+def _primary_pos_from_mask(pm: int) -> int:
+    """Resolve primary tactical position bit (0=GK .. 13=ST, 7=MC fallback) matching Rust StatsSoaCache."""
+    if pm <= 0:
+        return 7
+    if pm == 1:
+        return 0
+    for bit in _POS_PRIMARY_ORDER_BITS:
+        if pm & (1 << bit):
+            return bit
+    return 7
+
+
+def _compute_stats_row_order(
+    parsed: tuple[Any, ...],
+    sort_specs: list[tuple[int, bool]],
+    *,
+    percentiles: bool,
+) -> list[int] | None:
+    """Compute a stable hierarchical multi-sort row permutation for a Rust stats table buffer.
+
+    Returns None when single-column sorting is already satisfied by Rust; otherwise returns
+    a list mapping visual row -> raw buffer row with missing/NaN values always sunk last.
+    """
+    if len(sort_specs) <= 1:
+        return None
+    (
+        _tm, n_m, n_cols, _uids_mv, ages_mv, pos_mv,
+        vals_mv, pcts_mv, name_offs_mv, names_mv, club_offs_mv, clubs_mv,
+    ) = parsed
+    n_rows = int(n_m)
+    if n_rows <= 1:
+        return None
+    order = list(range(n_rows))
+    for col_idx, desc in reversed(sort_specs):
+        present: list[tuple[Any, int]] = []
+        missing: list[int] = []
+        if col_idx == 0:
+            for rr in order:
+                s = int(name_offs_mv[rr])
+                e = int(name_offs_mv[rr + 1])
+                txt = bytes(names_mv[s:e]).decode("utf-8", errors="replace").strip().casefold()
+                if txt:
+                    present.append((txt, rr))
+                else:
+                    missing.append(rr)
+        elif col_idx == 1:
+            for rr in order:
+                s = int(club_offs_mv[rr])
+                e = int(club_offs_mv[rr + 1])
+                txt = bytes(clubs_mv[s:e]).decode("utf-8", errors="replace").strip().casefold()
+                if txt:
+                    present.append((txt, rr))
+                else:
+                    missing.append(rr)
+        elif col_idx == 2:
+            for rr in order:
+                ag = int(ages_mv[rr])
+                if ag == 0xFF:
+                    missing.append(rr)
+                else:
+                    present.append((ag, rr))
+        elif col_idx == 3:
+            for rr in order:
+                present.append((_primary_pos_from_mask(int(pos_mv[rr])), rr))
+        else:
+            si = col_idx - 4
+            if not (0 <= si < n_cols):
+                continue
+            if percentiles:
+                for rr in order:
+                    pb = int(pcts_mv[rr * n_cols + si])
+                    if pb == 255:
+                        missing.append(rr)
+                    else:
+                        present.append((pb, rr))
+            else:
+                for rr in order:
+                    fv = float(vals_mv[rr * n_cols + si])
+                    if math.isfinite(fv):
+                        present.append((fv, rr))
+                    else:
+                        missing.append(rr)
+        present.sort(key=lambda it: it[0], reverse=bool(desc))
+        order = [rr for _, rr in present] + missing
+    return order
+
+
+def _load_stats_col_prefs() -> dict[str, list[str]]:
+    qs = QSettings(_STATS_QSETTINGS_ORG, _STATS_QSETTINGS_APP)
+    raw = qs.value(_STATS_COLS_PREF_KEY, "")
+    out: dict[str, list[str]] = {}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for cat, cols in parsed.items():
+                    if str(cat) in se.TABLE_PRESET_COLS and isinstance(cols, list):
+                        clean = list(dict.fromkeys(str(k) for k in cols if str(k) in se.STAT_BY_KEY))
+                        if clean and tuple(clean) != tuple(se.TABLE_PRESET_COLS.get(str(cat), ())):
+                            out[str(cat)] = clean
+        except Exception:
+            pass
+    return out
+
+
+def _save_stats_col_prefs(custom_map: dict[str, list[str]]) -> None:
+    qs = QSettings(_STATS_QSETTINGS_ORG, _STATS_QSETTINGS_APP)
+    clean_out: dict[str, list[str]] = {}
+    for cat, cols in custom_map.items():
+        if cat in se.TABLE_PRESET_COLS and isinstance(cols, list):
+            clean = list(dict.fromkeys(str(k) for k in cols if str(k) in se.STAT_BY_KEY))
+            if clean and tuple(clean) != tuple(se.TABLE_PRESET_COLS.get(cat, ())):
+                clean_out[cat] = clean
+    qs.setValue(_STATS_COLS_PREF_KEY, json.dumps(clean_out, separators=(",", ":")))
+    qs.sync()
+
+
 class _StatsTableModel(QAbstractTableModel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -3261,6 +3392,7 @@ class _StatsTableModel(QAbstractTableModel):
         self._names_buf: memoryview | None = None
         self._club_offs: memoryview | None = None
         self._clubs_buf: memoryview | None = None
+        self._row_order: list[int] | None = None
 
         self._stat_keys: list[str] = list(se.TABLE_PRESET_COLS["Attacking"])
         self._heatmap: bool = False
@@ -3274,7 +3406,13 @@ class _StatsTableModel(QAbstractTableModel):
         self._eur_rate: float = 1.18
         self._sort_col: int = 5
         self._sort_desc: bool = True
+        self._sort_specs: list[tuple[int, bool]] = [(5, True)]
         self._club_colors_by_name: dict[str, tuple[int, int]] = {}
+
+    def _raw_row(self, row: int) -> int:
+        if self._row_order is not None and 0 <= row < len(self._row_order):
+            return self._row_order[row]
+        return row
 
     def set_club_colors(self, by_name: dict[str, tuple[int, int]] | None) -> None:
         self._club_colors_by_name = dict(by_name or {})
@@ -3309,7 +3447,7 @@ class _StatsTableModel(QAbstractTableModel):
     def loan_tooltip_html(self, row: int) -> str:
         if not (0 <= row < self._n_rows) or self._uids is None:
             return ""
-        uid = int(self._uids[row])
+        uid = self.row_uid(row)
         if uid not in self._loan_uids:
             return ""
         lp = self.loan_parent_club_for_uid(uid)
@@ -3329,6 +3467,7 @@ class _StatsTableModel(QAbstractTableModel):
         self._names_buf = None
         self._club_offs = None
         self._clubs_buf = None
+        self._row_order = None
         self._club_colors_by_name = {}
         self._loan_parent_cache.clear()
         self.endResetModel()
@@ -3346,9 +3485,12 @@ class _StatsTableModel(QAbstractTableModel):
         eur_rate: float,
         sort_col: int,
         sort_desc: bool,
+        sort_specs: list[tuple[int, bool]] | None = None,
     ) -> tuple[int, int]:
         # Parse & validate buffer BEFORE beginResetModel so a bad/truncated buffer can never wedge Qt's model state!
         parsed = _unpack_stats_table_buf(buf)
+        eff_specs = list(sort_specs) if sort_specs else [(sort_col, sort_desc)]
+        row_order = _compute_stats_row_order(parsed, eff_specs, percentiles=percentiles) if parsed is not None else None
 
         self.beginResetModel()
         try:
@@ -3359,8 +3501,10 @@ class _StatsTableModel(QAbstractTableModel):
             self._palette = palette
             self._currency = currency
             self._eur_rate = eur_rate
-            self._sort_col = sort_col
-            self._sort_desc = sort_desc
+            self._sort_specs = eff_specs
+            self._sort_col = eff_specs[0][0] if eff_specs else sort_col
+            self._sort_desc = eff_specs[0][1] if eff_specs else sort_desc
+            self._row_order = row_order
 
             if parsed is None:
                 self._buf = b""
@@ -3368,6 +3512,7 @@ class _StatsTableModel(QAbstractTableModel):
                 self._n_cols = 0
                 self._uids = self._ages = self._pos_masks = self._vals = self._pcts = None
                 self._name_offs = self._names_buf = self._club_offs = self._clubs_buf = None
+                self._row_order = None
                 return 0, 0
 
             (
@@ -3403,6 +3548,8 @@ class _StatsTableModel(QAbstractTableModel):
         self._palette = palette
         self._currency = currency
         self._eur_rate = eur_rate
+        if self.columnCount() > 0:
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, self.columnCount() - 1)
         if self._n_rows > 0 and self.columnCount() > 0:
             self.dataChanged.emit(
                 self.index(0, 0),
@@ -3416,37 +3563,39 @@ class _StatsTableModel(QAbstractTableModel):
 
     def row_uid(self, row: int) -> int:
         if 0 <= row < self._n_rows and self._uids is not None:
-            return int(self._uids[row])
+            return int(self._uids[self._raw_row(row)])
         return 0
 
     def row_name(self, row: int) -> str:
         if 0 <= row < self._n_rows and self._name_offs is not None and self._names_buf is not None:
-            s = int(self._name_offs[row])
-            e = int(self._name_offs[row + 1])
+            rr = self._raw_row(row)
+            s = int(self._name_offs[rr])
+            e = int(self._name_offs[rr + 1])
             return bytes(self._names_buf[s:e]).decode("utf-8", errors="replace")
         return ""
 
     def row_club(self, row: int) -> str:
         if 0 <= row < self._n_rows and self._club_offs is not None and self._clubs_buf is not None:
-            s = int(self._club_offs[row])
-            e = int(self._club_offs[row + 1])
+            rr = self._raw_row(row)
+            s = int(self._club_offs[rr])
+            e = int(self._club_offs[rr + 1])
             return bytes(self._clubs_buf[s:e]).decode("utf-8", errors="replace") or "Free Agent"
         return "Free Agent"
 
     def row_age(self, row: int) -> int | None:
         if 0 <= row < self._n_rows and self._ages is not None:
-            a = int(self._ages[row])
+            a = int(self._ages[self._raw_row(row)])
             return None if a == 0xFF else a
         return None
 
     def row_positions(self, row: int) -> str:
         if 0 <= row < self._n_rows and self._pos_masks is not None:
-            return decode_pos_mask(int(self._pos_masks[row])) or "—"
+            return decode_pos_mask(int(self._pos_masks[self._raw_row(row)])) or "—"
         return "—"
 
     def row_stat_val(self, row: int, stat_idx: int) -> float | None:
         if 0 <= row < self._n_rows and 0 <= stat_idx < self._n_cols and self._vals is not None:
-            v = float(self._vals[row * self._n_cols + stat_idx])
+            v = float(self._vals[self._raw_row(row) * self._n_cols + stat_idx])
             return None if math.isnan(v) else v
         return None
 
@@ -3456,26 +3605,48 @@ class _StatsTableModel(QAbstractTableModel):
     def columnCount(self, _parent: QModelIndex = QModelIndex()) -> int:
         return 0 if _parent.isValid() else (4 + len(self._stat_keys))
 
+    def _sort_indicator_for_section(self, section: int) -> str:
+        for idx_s, (sc, sdesc) in enumerate(self._sort_specs):
+            if sc == section:
+                arrow = "▼" if sdesc else "▲"
+                return f"{arrow}{idx_s + 1}" if len(self._sort_specs) > 1 else arrow
+        return ""
+
+    def _base_header_label(self, section: int) -> str:
+        fixed_h = ("Player", "Club", "Age", "Pos")
+        if section < 4:
+            return fixed_h[section]
+        k = self._stat_keys[section - 4]
+        sd = se.STAT_BY_KEY.get(k)
+        return sd.short if sd else k
+
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if orientation != Qt.Orientation.Horizontal:
             return None
         if section < 0 or section >= 4 + len(self._stat_keys):
             return None
+        base = self._base_header_label(section)
+        ind = self._sort_indicator_for_section(section)
+        if role == ROLE_STATS_BASE_LABEL:
+            return base
+        if role == ROLE_STATS_SORT_IND:
+            return ind
+        if role == ROLE_STATS_IS_SORTED:
+            return bool(ind)
         if role == Qt.ItemDataRole.DisplayRole:
-            fixed_h = ("Player", "Club", "Age", "Pos")
-            if section < 4:
-                base = fixed_h[section]
-            else:
+            return f"{base} {ind}" if ind else base
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if ind:
+                return QBrush(QColor(self._palette.get("accent", "#60a5fa")))
+            return None
+        if role == Qt.ItemDataRole.ToolTipRole:
+            hint = "Click: Sort · Ctrl+Click: Multi-Sort · Ctrl+Right-Click: Remove Sort · Right-Click: Edit Stats Columns"
+            if section >= 4:
                 k = self._stat_keys[section - 4]
                 sd = se.STAT_BY_KEY.get(k)
-                base = sd.short if sd else k
-            if section == self._sort_col:
-                return f"{base} {'▼' if self._sort_desc else '▲'}"
-            return base
-        if role == Qt.ItemDataRole.ToolTipRole and section >= 4:
-            k = self._stat_keys[section - 4]
-            sd = se.STAT_BY_KEY.get(k)
-            return sd.label if sd else k
+                title = sd.label if sd else k
+                return f"{title}\n{hint}"
+            return f"{base}\n{hint}"
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter) if section in (0, 1, 3) else int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
@@ -3487,7 +3658,8 @@ class _StatsTableModel(QAbstractTableModel):
         c = index.column()
         if r < 0 or r >= self._n_rows or self._uids is None:
             return None
-        uid = int(self._uids[r])
+        rr = self._raw_row(r)
+        uid = int(self._uids[rr])
 
         if role == ROLE_STATS_ON_LOAN:
             return c == 0 and uid in self._loan_uids
@@ -3507,7 +3679,7 @@ class _StatsTableModel(QAbstractTableModel):
             if si < 0 or si >= self._n_cols or si >= len(self._stat_keys):
                 return "—"
             if self._percentiles and self._pcts is not None:
-                pb = int(self._pcts[r * self._n_cols + si])
+                pb = int(self._pcts[rr * self._n_cols + si])
                 return _format_percentile_ordinal(float(pb)) if pb != 255 else "—"
             return se.format_stat_value(
                 self._stat_keys[si],
@@ -3567,7 +3739,7 @@ class _StatsTableModel(QAbstractTableModel):
             if self._heatmap and c >= 4:
                 si = c - 4
                 if 0 <= si < self._n_cols and self._pcts is not None:
-                    pb = int(self._pcts[r * self._n_cols + si])
+                    pb = int(self._pcts[rr * self._n_cols + si])
                     if pb != 255:
                         return QBrush(_heatmap_bg_color(float(pb), _is_light(self._palette)))
             return None
@@ -3579,7 +3751,7 @@ class _StatsTableModel(QAbstractTableModel):
                     k = self._stat_keys[si]
                     sd = se.STAT_BY_KEY.get(k)
                     raw_s = se.format_stat_value(k, self.row_stat_val(r, si), currency=self._currency, eur_rate=self._eur_rate)
-                    pb = int(self._pcts[r * self._n_cols + si]) if self._pcts is not None else 255
+                    pb = int(self._pcts[rr * self._n_cols + si]) if self._pcts is not None else 255
                     pct_s = f" ({_format_percentile_ordinal(float(pb))} pct)" if pb != 255 else ""
                     return f"{self.row_name(r)} — {sd.label if sd else k}: {raw_s}{pct_s}"
             if c == 0:
@@ -3659,6 +3831,157 @@ class _StatsNameDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _StatsHeaderView(QHeaderView):
+    """Multi-sort & right-click customizable horizontal header for the Statistics table."""
+
+    sortRequested = Signal(int, bool)       # (logical_col, is_ctrl)
+    sortRemoveRequested = Signal(int)       # (logical_col) on Ctrl+Right-Click
+    headerContextRequested = Signal(int, QPoint)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setSectionsClickable(True)
+        self.setHighlightSections(False)
+        self.setStretchLastSection(False)
+        self.setMouseTracking(True)
+        self.palette_dict: dict[str, Any] = {}
+        self._press_pos: QPoint | None = None
+        self._press_logical: int = -1
+        self._dragging: bool = False
+
+    def paintSection(self, painter: QPainter, rect: QRect, logicalIndex: int) -> None:
+        mdl = self.model()
+        if mdl is None or logicalIndex < 0 or logicalIndex >= mdl.columnCount():
+            super().paintSection(painter, rect, logicalIndex)
+            return
+        is_sorted = bool(mdl.headerData(logicalIndex, Qt.Orientation.Horizontal, ROLE_STATS_IS_SORTED))
+        if not is_sorted:
+            super().paintSection(painter, rect, logicalIndex)
+            return
+        pal = self.palette_dict
+        is_light = _is_light(pal)
+        accent = QColor(pal.get("accent", "#60a5fa"))
+        bg = QColor("#dbeafe") if is_light else QColor("#153152")
+        fg = QColor("#1d4ed8") if is_light else QColor("#ffffff")
+
+        painter.save()
+        painter.setClipRect(rect)
+        painter.fillRect(rect, bg)
+        painter.setPen(QColor(pal.get("line", "#1f2937")))
+        painter.drawLine(rect.topRight(), rect.bottomRight())
+        painter.fillRect(QRect(rect.left(), rect.bottom() - 2, rect.width(), 3), accent)
+
+        base_lbl = str(mdl.headerData(logicalIndex, Qt.Orientation.Horizontal, ROLE_STATS_BASE_LABEL) or "")
+        sort_ind = str(mdl.headerData(logicalIndex, Qt.Orientation.Horizontal, ROLE_STATS_SORT_IND) or "")
+        align = mdl.headerData(logicalIndex, Qt.Orientation.Horizontal, Qt.ItemDataRole.TextAlignmentRole) or int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        f = QFont(self.font())
+        f.setBold(True)
+        if f.pixelSize() > 0:
+            f.setPixelSize(max(11, f.pixelSize() - 1))
+        elif f.pointSizeF() > 0:
+            f.setPointSizeF(max(8.0, f.pointSizeF() - 0.5))
+        txt_rect = rect.adjusted(4, 2, -4, -2)
+        f_ind = QFont(f)
+        if f.pixelSize() > 0:
+            f_ind.setPixelSize(max(10, f.pixelSize() - 1))
+        elif f.pointSizeF() > 0:
+            f_ind.setPointSizeF(max(7.5, f.pointSizeF() - 0.75))
+        fm_ind = QFontMetrics(f_ind)
+        ind_w = fm_ind.horizontalAdvance(sort_ind) + 2
+        gap = 3
+        avail_w = txt_rect.width() - ind_w - gap
+        fm_lbl = QFontMetrics(f)
+        elided = fm_lbl.elidedText(base_lbl, Qt.TextElideMode.ElideRight, avail_w) if avail_w >= 6 else ""
+        if avail_w < 6 or not elided:
+            painter.setFont(f_ind)
+            painter.setPen(accent if not is_light else fg)
+            painter.drawText(txt_rect, int(Qt.AlignmentFlag.AlignCenter), sort_ind)
+        else:
+            lbl_w = min(avail_w, fm_lbl.horizontalAdvance(elided))
+            total_w = lbl_w + gap + ind_w
+
+            if int(align) & int(Qt.AlignmentFlag.AlignRight):
+                sx = max(txt_rect.left(), txt_rect.right() - total_w + 1)
+            elif int(align) & int(Qt.AlignmentFlag.AlignHCenter):
+                sx = txt_rect.left() + max(0, (txt_rect.width() - total_w) // 2)
+            else:
+                sx = txt_rect.left()
+
+            painter.setFont(f)
+            painter.setPen(fg)
+            painter.drawText(QRect(sx, txt_rect.top(), lbl_w, txt_rect.height()), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), elided)
+            painter.setFont(f_ind)
+            painter.setPen(accent if not is_light else fg)
+            painter.drawText(QRect(sx + lbl_w + gap, txt_rect.top(), ind_w, txt_rect.height()), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), sort_ind)
+        painter.restore()
+
+    def _is_near_resize_edge(self, pos: QPoint, logical: int) -> bool:
+        if logical < 0:
+            return True
+        visual = self.visualIndex(logical)
+        sec_pos = self.sectionViewportPosition(logical)
+        sec_w = self.sectionSize(logical)
+        return (abs(pos.x() - (sec_pos + sec_w)) <= 5) or (visual > 0 and abs(pos.x() - sec_pos) <= 5)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        hide_tooltip_now()
+        pos = event.position().toPoint()
+        logical = self.logicalIndexAt(pos)
+        mods = event.modifiers()
+        if event.button() == Qt.MouseButton.RightButton:
+            if logical >= 0:
+                if mods & Qt.KeyboardModifier.ControlModifier:
+                    self.sortRemoveRequested.emit(logical)
+                else:
+                    self.headerContextRequested.emit(logical, event.globalPosition().toPoint())
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            near_edge = self._is_near_resize_edge(pos, logical)
+            self._press_pos = pos
+            self._press_logical = -1 if near_edge else logical
+            self._dragging = False
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        hide_tooltip_now()
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            logical = self.logicalIndexAt(pos)
+            if logical >= 0 and not self._is_near_resize_edge(pos, logical):
+                self._press_pos = pos
+                self._press_logical = logical
+                self._dragging = False
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._press_pos is not None:
+            if (event.position().toPoint() - self._press_pos).manhattanLength() > 6:
+                self._dragging = True
+                hide_tooltip_now()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        pos = event.position().toPoint()
+        was_click = (
+            event.button() == Qt.MouseButton.LeftButton
+            and not self._dragging
+            and self._press_logical >= 0
+            and self.rect().contains(pos)
+        )
+        logical = self._press_logical
+        self._press_pos = None
+        self._press_logical = -1
+        self._dragging = False
+        super().mouseReleaseEvent(event)
+        if was_click:
+            is_ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self.sortRequested.emit(logical, is_ctrl)
+
+
 class _StatsTableView(QTableView):
     rowClicked = Signal(int)
     rowCtrlClicked = Signal(int)
@@ -3677,8 +4000,8 @@ class _StatsTableView(QTableView):
         self.setShowGrid(False)
         self.verticalHeader().setVisible(False)
         self.verticalHeader().setDefaultSectionSize(31)
-        self.horizontalHeader().setHighlightSections(False)
-        self.horizontalHeader().setStretchLastSection(False)
+        self.stats_header = _StatsHeaderView(self)
+        self.setHorizontalHeader(self.stats_header)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
 
@@ -3810,16 +4133,24 @@ class StatisticsWorkspace(QWidget):
         self._vs_same_pos: bool = True
         self._sl_only: bool = False
         self._selected_pos: set[str] = set()
-        self._qf_adv_filters: dict[str, Any] = {"gender_mode": "exclude_women"}
+        self._qf_adv_filters: dict[str, Any] = {"gender_mode": "all"}
         self._qf_fields: dict[str, str] = {}
+        self._qf_stat_filters: dict[str, dict[str, str]] = {}
+        self._qf_stat_pct_filters: dict[str, dict[str, str]] = {}
+        self._qf_club_text: str = ""
+        self._qf_nation_codes: list[str] = []
         self._qf_scope: str = "all"
         self._qf_pos_str: str = ""
         self._qf_allowed_uids: list[int] | None = None
         self._qf_cache_dirty: bool = True
+        self._qf_cache_sig: tuple[Any, ...] | None = None
         self._pending_club_search: bool = False
         self._sort_col: int = 5
         self._sort_key: str = "goals_p90"
         self._sort_desc: bool = True
+        self._sort_keys: list[str] = ["goals_p90"]
+        self._sort_dirs: dict[str, bool] = {"goals_p90": True}
+        self._custom_cat_cols: dict[str, list[str]] = _load_stats_col_prefs()
         self._last_save_key: str = ""
         self._last_col_sig: tuple[str, ...] = ()
 
@@ -3881,6 +4212,7 @@ class StatisticsWorkspace(QWidget):
         if hasattr(self, "btn_sl_only"):
             self.btn_sl_only.blockSignals(True)
             self.btn_sl_only.setChecked(False)
+            self.btn_sl_only.setStyleSheet("")
             self.btn_sl_only.blockSignals(False)
         self._sl_only = False
         self._selected_pos.clear()
@@ -3895,12 +4227,18 @@ class StatisticsWorkspace(QWidget):
             le = getattr(self, attr_name, None)
             if le is not None:
                 le.clear()
-        self._qf_adv_filters = {"gender_mode": "exclude_women"}
+        self._qf_adv_filters = {"gender_mode": "all"}
         self._qf_fields = {}
+        self._qf_stat_filters = {}
+        self._qf_stat_pct_filters = {}
+        self._qf_club_text = ""
+        self._qf_nation_codes = []
         self._qf_scope = "all"
         self._qf_pos_str = ""
         self._qf_allowed_uids = None
         self._qf_cache_dirty = True
+        self._qf_cache_sig = None
+        self._sync_quick_filter_badge()
 
     def set_skills_catalog(self, skills: list[dict[str, Any]]) -> None:
         self._skills_catalog = list(skills or [])
@@ -3962,6 +4300,14 @@ class StatisticsWorkspace(QWidget):
         self.btn_vs_pos.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_vs_pos.toggled.connect(self._on_display_toggles_changed)
 
+        self.btn_edit_stats_cols = QPushButton("Edit Stats Columns", row1_frame)
+        self.btn_edit_stats_cols.setIcon(stats_columns_icon(self._palette, 15))
+        self.btn_edit_stats_cols.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_edit_stats_cols.setToolTip(
+            "Customize Statistics table columns — add, remove & reorder any of the 85 match/scouting stats (also right-click any column header)"
+        )
+        self.btn_edit_stats_cols.clicked.connect(self._open_edit_stats_columns)
+
         self.btn_mode_table = QPushButton("Table", row1_frame)
         self.btn_mode_table.setCheckable(True)
         self.btn_mode_table.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3979,6 +4325,7 @@ class StatisticsWorkspace(QWidget):
         r1.addWidget(self.btn_heatmap)
         r1.addWidget(self.btn_pct)
         r1.addWidget(self.btn_vs_pos)
+        r1.addWidget(self.btn_edit_stats_cols)
         r1.addSpacing(6)
         r1.addWidget(self.btn_mode_table)
         r1.addWidget(self.btn_mode_scatter)
@@ -4005,10 +4352,10 @@ class StatisticsWorkspace(QWidget):
         self.btn_sl_only.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_sl_only.toggled.connect(self._on_sl_only_toggled)
 
-        self.btn_quick_filters = QPushButton("Filters", row2_frame)
+        self.btn_quick_filters = QPushButton("Expanded Statistics Filters", row2_frame)
         self.btn_quick_filters.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_quick_filters.setToolTip(
-            "Quick & Advanced Filters (attributes, release clause, value, wage, contract, foot, skills…)"
+            "Expanded Statistics Filters — filter by any match stat (raw values & percentiles), scouting presets, club, nation, positions, attributes, contract, loan, foot & skills"
         )
         self.btn_quick_filters.clicked.connect(self._open_quick_filters)
 
@@ -4177,7 +4524,9 @@ class StatisticsWorkspace(QWidget):
         self._name_delegate = _StatsNameDelegate(self.table_view)
         self.table_view.setItemDelegateForColumn(0, self._name_delegate)
         self.table_view.setModel(self.table_model)
-        self.table_view.horizontalHeader().sectionClicked.connect(self._on_table_header_clicked)
+        self.table_view.stats_header.sortRequested.connect(self._on_table_header_sort)
+        self.table_view.stats_header.sortRemoveRequested.connect(self._on_table_header_sort_remove)
+        self.table_view.stats_header.headerContextRequested.connect(self._on_table_header_context)
         self.table_view.rowClicked.connect(self._on_table_row_clicked)
         self.table_view.rowCtrlClicked.connect(self._on_table_row_ctrl_clicked)
         self.table_view.rowRightClicked.connect(self._on_table_row_right_clicked)
@@ -4288,15 +4637,20 @@ class StatisticsWorkspace(QWidget):
         prev_priv = dict(self._privacy)
         prev_cur = (self._currency, self._eur_rate)
         prev_hu = self._height_unit
+        prev_font_pt = int(self._palette.get("font_pt", 11))
         new_priv = dict(privacy or {})
         new_hu = ("ft" if str(height_unit).lower() == "ft" else "cm") if height_unit is not None else self._height_unit
         priv_changed = new_priv != prev_priv
         cur_changed = (currency, eur_rate) != prev_cur
         hu_changed = new_hu != prev_hu
         zoom_changed = zoom_pct is not None and max(50, min(200, int(zoom_pct))) != self._zoom_pct
+        font_metrics_changed = zoom_changed or (int(palette.get("font_pt", 11)) != prev_font_pt)
         self._palette = palette
         if hasattr(self, "_name_delegate"):
             self._name_delegate.set_palette(palette)
+        if hasattr(self, "table_view") and hasattr(self.table_view, "stats_header"):
+            self.table_view.stats_header.palette_dict = palette
+            self.table_view.stats_header.viewport().update()
         self._currency = currency
         self._eur_rate = eur_rate
         self._privacy = new_priv
@@ -4311,6 +4665,8 @@ class StatisticsWorkspace(QWidget):
         if priv_changed:
             self._prune_qf_for_privacy()
             self._populate_axis_combos()
+        if font_metrics_changed:
+            self._last_col_sig = ()
         self._sync_toolbar_state()
         if not (self._ready and self.isVisible()):
             return
@@ -4329,8 +4685,9 @@ class StatisticsWorkspace(QWidget):
                 self._refresh_scatter_only()
                 return
         self.table_model.set_visual_context(palette=palette, currency=currency, eur_rate=eur_rate)
-        if zoom_changed and self._view_mode == "table":
+        if font_metrics_changed and self._view_mode == "table":
             self._autosize_table_cols()
+            self._last_col_sig = tuple(self.table_model._stat_keys)
         self.scatter_widget.update_visual_context(palette=palette, currency=currency, eur_rate=eur_rate)
 
     def set_shortlist_uids(self, uids: set[int], *, recompute: bool = True) -> None:
@@ -4347,6 +4704,25 @@ class StatisticsWorkspace(QWidget):
 
     _FIXED_SORT_KEYS: tuple[str, ...] = ("_name", "_club", "_age", "_pos")
 
+    def _active_cols_for_cat(self, grp: str | None = None) -> list[str]:
+        cat = grp or self._active_cat
+        eff_priv = self._eff_privacy()
+        raw = self._custom_cat_cols.get(cat) or se.TABLE_PRESET_COLS.get(cat, ())
+        cols = [k for k in raw if k in se.STAT_BY_KEY and _stat_allowed(k, eff_priv)]
+        if not cols:
+            cols = [k for k in se.TABLE_PRESET_COLS.get(cat, ()) if k in se.STAT_BY_KEY and _stat_allowed(k, eff_priv)]
+        if not cols:
+            cols = [sd.key for sd in se.STAT_DEFS if _stat_allowed(sd.key, eff_priv)][:8]
+        return cols
+
+    def _default_dir_for_key(self, key: str) -> bool:
+        if key in self._FIXED_SORT_KEYS:
+            return False
+        if self._percentiles:
+            return True
+        sd = se.STAT_BY_KEY.get(key)
+        return True if (sd is None or (sd.higher_is_better and key != "age")) else False
+
     def _default_sort_for_cols(self, grp: str, cols: list[str]) -> tuple[int, str, bool]:
         if not cols:
             return 0, "_name", False
@@ -4356,26 +4732,42 @@ class StatisticsWorkspace(QWidget):
                     return 4 + cols.index(pref), pref, True
         idx = 1 if (len(cols) > 1 and cols[0] == "minutes") else 0
         k = cols[idx]
-        sd = se.STAT_BY_KEY.get(k)
-        if self._percentiles:
-            desc = True
-        else:
-            desc = True if (sd is None or (sd.higher_is_better and k != "age")) else False
-        return 4 + idx, k, desc
+        return 4 + idx, k, self._default_dir_for_key(k)
+
+    def _set_single_sort(self, col_idx: int, key: str, desc: bool) -> None:
+        self._sort_col = col_idx
+        self._sort_key = key
+        self._sort_desc = desc
+        self._sort_keys = [key]
+        self._sort_dirs = {key: desc}
+
+    def _resolve_sort_specs_for_cols(self, cols: list[str]) -> list[tuple[int, bool]]:
+        valid_keys: list[str] = []
+        specs: list[tuple[int, bool]] = []
+        for sk in self._sort_keys:
+            if sk in valid_keys:
+                continue
+            if sk in self._FIXED_SORT_KEYS:
+                ci = self._FIXED_SORT_KEYS.index(sk)
+                valid_keys.append(sk)
+                specs.append((ci, bool(self._sort_dirs.get(sk, False))))
+            elif sk in cols:
+                ci = 4 + cols.index(sk)
+                valid_keys.append(sk)
+                specs.append((ci, bool(self._sort_dirs.get(sk, self._default_dir_for_key(sk)))))
+        if not specs:
+            sc, new_k, sd_flag = self._default_sort_for_cols(self._active_cat, cols)
+            self._set_single_sort(sc, new_k, sd_flag)
+            return [(sc, sd_flag)]
+        self._sort_keys = valid_keys
+        self._sort_dirs = {k: bool(self._sort_dirs.get(k, d)) for k, (_c, d) in zip(valid_keys, specs)}
+        self._sort_col, self._sort_desc = specs[0]
+        self._sort_key = valid_keys[0]
+        return specs
 
     def _resolve_sort_for_cols(self, cols: list[str]) -> tuple[int, bool]:
-        sk = self._sort_key
-        if sk in self._FIXED_SORT_KEYS:
-            self._sort_col = self._FIXED_SORT_KEYS.index(sk)
-            return self._sort_col, self._sort_desc
-        if sk in cols:
-            self._sort_col = 4 + cols.index(sk)
-            return self._sort_col, self._sort_desc
-        sc, new_k, sd_flag = self._default_sort_for_cols(self._active_cat, cols)
-        self._sort_col = sc
-        self._sort_key = new_k
-        self._sort_desc = sd_flag
-        return sc, sd_flag
+        specs = self._resolve_sort_specs_for_cols(cols)
+        return specs[0]
 
     def _pick_default_axes(self, has_ms: bool) -> tuple[str, str]:
         if has_ms:
@@ -4527,8 +4919,9 @@ class StatisticsWorkspace(QWidget):
                 self.sp_min_mins.setValue(270 if has_ms else 0)
                 self.sp_min_mins.blockSignals(False)
             self._active_cat = "Attacking" if has_ms else "Scouting"
-            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, eff_priv)]
-            self._sort_col, self._sort_key, self._sort_desc = self._default_sort_for_cols(self._active_cat, cols)
+            cols = self._active_cols_for_cat(self._active_cat)
+            sc, sk, sd_f = self._default_sort_for_cols(self._active_cat, cols)
+            self._set_single_sort(sc, sk, sd_f)
             xk, yk = self._pick_default_axes(has_ms)
             self.cb_x.blockSignals(True)
             self.cb_y.blockSignals(True)
@@ -4576,6 +4969,13 @@ class StatisticsWorkspace(QWidget):
         self.btn_heatmap.setVisible(self._view_mode == "table")
         self.btn_pct.setVisible(self._view_mode == "table")
         self.btn_vs_pos.setVisible(self._view_mode == "table")
+        if hasattr(self, "btn_edit_stats_cols"):
+            self.btn_edit_stats_cols.setVisible(self._view_mode == "table")
+            is_cust = self._active_cat in self._custom_cat_cols
+            self.btn_edit_stats_cols.setIcon(stats_columns_icon(pal, 15, on_active=is_cust))
+            self.btn_edit_stats_cols.setProperty("variant", "active" if is_cust else "")
+            self.btn_edit_stats_cols.style().unpolish(self.btn_edit_stats_cols)
+            self.btn_edit_stats_cols.style().polish(self.btn_edit_stats_cols)
         self.scatter_bar.setVisible(self._view_mode == "scatter")
 
         if self._sl_only:
@@ -4596,7 +4996,7 @@ class StatisticsWorkspace(QWidget):
             self.stack.setCurrentIndex(1 if self._view_mode == "table" else 2)
 
     def _prune_qf_for_privacy(self) -> None:
-        """Strip Quick Filter keys now blocked by privacy/Fog-of-War so badge & backend stay in sync."""
+        """Strip Expanded Filter keys now blocked by privacy/Fog-of-War so badge & backend stay in sync."""
         from qt_ui.columns import _QF_FIELD_MAP
 
         priv = self._privacy
@@ -4616,17 +5016,93 @@ class StatisticsWorkspace(QWidget):
         self._qf_fields = pruned
         if is_col_masked_by_privacy("left_foot", priv, scope=sc) and "foot_mode" in self._qf_adv_filters:
             self._qf_adv_filters = {k: v for k, v in self._qf_adv_filters.items() if k != "foot_mode"}
+        # Prune permanent privacy-blocked stats (preserve archive-only pressure filters non-destructively across season switches).
+        # Note: stats_query_table enforces Fog-of-War globally (no own-club bypass for full-cohort stat percentiles).
+        perm_priv = dict(priv or {})
+        perm_priv.pop("_hide_pressures", None)
+        def _non_empty_bound(val: Any) -> str:
+            return "" if (val is None or isinstance(val, bool)) else str(val).strip()
+        def _clean_stat_map(raw_map: dict[str, Any], *, is_pct: bool) -> dict[str, dict[str, str]]:
+            out_m: dict[str, dict[str, str]] = {}
+            for k, v in raw_map.items():
+                if k not in se.STAT_BY_KEY or not _stat_allowed(k, perm_priv) or not isinstance(v, dict):
+                    continue
+                lo_s = _non_empty_bound(v.get("min"))
+                hi_s = _non_empty_bound(v.get("max"))
+                lo_ok = lo_s if (lo_s and self._parse_stat_bound_text(lo_s, k, is_pct=is_pct) is not None) else ""
+                hi_ok = hi_s if (hi_s and self._parse_stat_bound_text(hi_s, k, is_pct=is_pct) is not None) else ""
+                if lo_ok or hi_ok:
+                    out_m[k] = {"min": lo_ok, "max": hi_ok}
+            return out_m
+        self._qf_stat_filters = _clean_stat_map(self._qf_stat_filters, is_pct=False)
+        self._qf_stat_pct_filters = _clean_stat_map(self._qf_stat_pct_filters, is_pct=True)
         self._qf_cache_dirty = True
+        self._qf_cache_sig = None
+
+    def _active_stat_filter_maps(self) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+        """Return (raw_map, pct_map) filtered to currently allowed stats with at least one parseable bound."""
+        eff = dict(self._eff_privacy() or {})
+        raw_ok: dict[str, dict[str, str]] = {}
+        for k, v in self._qf_stat_filters.items():
+            if k not in se.STAT_BY_KEY or not _stat_allowed(k, eff) or not isinstance(v, dict):
+                continue
+            lo = self._parse_stat_bound_text(v.get("min", ""), k, is_pct=False)
+            hi = self._parse_stat_bound_text(v.get("max", ""), k, is_pct=False)
+            if lo is not None or hi is not None:
+                raw_ok[k] = v
+        pct_ok: dict[str, dict[str, str]] = {}
+        for k, v in self._qf_stat_pct_filters.items():
+            if k not in se.STAT_BY_KEY or not _stat_allowed(k, eff) or not isinstance(v, dict):
+                continue
+            lo = self._parse_stat_bound_text(v.get("min", ""), k, is_pct=True)
+            hi = self._parse_stat_bound_text(v.get("max", ""), k, is_pct=True)
+            if lo is not None or hi is not None:
+                pct_ok[k] = v
+        return raw_ok, pct_ok
+
+    def _parsed_qf_col_filters(self) -> dict[str, Any]:
+        if not self._qf_fields:
+            return {}
+        return qf_fields_to_col_filters(
+            self._qf_fields,
+            currency=self._currency,
+            eur_rate=self._eur_rate,
+            height_unit=self._height_unit,
+        )
+
+    def _has_non_stat_qf(self) -> bool:
+        if self._parsed_qf_col_filters():
+            return True
+        if any(
+            v and not (k == "gender_mode" and v == "all") and k != "skill_mode"
+            for k, v in self._qf_adv_filters.items()
+        ):
+            return True
+        if self._qf_scope == "my_club":
+            return True
+        if self._qf_pos_str.strip() and core_analyze.parse_position_specs(self._qf_pos_str):
+            return True
+        if self._qf_club_text.strip():
+            return True
+        if self._qf_nation_codes:
+            return True
+        return False
 
     def _qf_active_count(self) -> int:
-        cnt = len(self._qf_fields)
+        raw_ok, pct_ok = self._active_stat_filter_maps()
+        # Count only actually parseable profile/attr column filter pairs so badge == dialog footer == query semantics
+        cnt = len(self._parsed_qf_col_filters()) + len(raw_ok) + len(pct_ok)
         cnt += sum(
             1 for k, v in self._qf_adv_filters.items()
-            if v and not (k == "gender_mode" and v == "exclude_women") and k != "skill_mode"
+            if v and not (k == "gender_mode" and v == "all") and k != "skill_mode"
         )
         if self._qf_scope == "my_club":
             cnt += 1
-        if self._qf_pos_str.strip():
+        if self._qf_pos_str.strip() and core_analyze.parse_position_specs(self._qf_pos_str):
+            cnt += 1
+        if self._qf_club_text.strip():
+            cnt += 1
+        if self._qf_nation_codes:
             cnt += 1
         return cnt
 
@@ -4634,77 +5110,300 @@ class StatisticsWorkspace(QWidget):
         if not hasattr(self, "btn_quick_filters"):
             return
         cnt = self._qf_active_count()
-        self.btn_quick_filters.setText(f"Filters ({cnt})" if cnt else "Filters")
+        self.btn_quick_filters.setText(
+            f"Expanded Statistics Filters ({cnt})" if cnt else "Expanded Statistics Filters"
+        )
         self.btn_quick_filters.setProperty("variant", "active" if cnt else "")
         self.btn_quick_filters.style().unpolish(self.btn_quick_filters)
         self.btn_quick_filters.style().polish(self.btn_quick_filters)
 
+    def _parse_stat_bound_text(self, raw: Any, stat_key: str, *, is_pct: bool) -> float | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        s = str(raw).strip()
+        if not s:
+            return None
+        if not is_pct:
+            sd = se.STAT_BY_KEY.get(stat_key)
+            if sd is not None and sd.fmt == "money":
+                return parse_money_bound(s, self._currency, self._eur_rate)
+        s = s.replace(" ", "").replace("\u00a0", "").replace("\u2212", "-")
+        if s.endswith("%"):
+            s = s[:-1].strip()
+        if is_pct and len(s) > 2 and s[-2:].lower() in ("st", "nd", "rd", "th"):
+            s = s[:-2].strip()
+        if "," in s:
+            if "." in s:
+                if s.rfind(",") > s.rfind("."):
+                    s = s.replace(".", "").replace(",", ".")
+                else:
+                    s = s.replace(",", "")
+            else:
+                parts = s.split(",")
+                p0 = parts[0].lstrip("+-")
+                if len(parts) >= 2 and p0.isascii() and p0.isdigit() and p0 != "0" and 1 <= len(p0) <= 3 and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
+                    s = "".join(parts)
+                else:
+                    s = s.replace(",", ".")
+        elif s.count(".") > 1:
+            parts = s.split(".")
+            p0 = parts[0].lstrip("+-")
+            if p0.isascii() and p0.isdigit() and p0 != "0" and 1 <= len(p0) <= 3 and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
+                s = "".join(parts)
+        try:
+            fv = float(s)
+            if not math.isfinite(fv):
+                return None
+            if is_pct:
+                return max(0.0, min(100.0, fv))
+            return fv
+        except ValueError:
+            return None
+
     def _resolve_allowed_uids(self) -> list[int] | None:
         if self._qf_active_count() == 0 or self._state is None:
             return None
-        if self._qf_cache_dirty:
-            col_filters = qf_fields_to_col_filters(
-                self._qf_fields,
-                currency=self._currency,
-                eur_rate=self._eur_rate,
-                height_unit=self._height_unit,
+        min_m = int(self.sp_min_mins.value()) if hasattr(self, "sp_min_mins") else 0
+        eff_priv = self._eff_privacy()
+        cur_sig = (
+            self._season_key,
+            min_m,
+            bool(self._vs_same_pos),
+            bool(eff_priv.get("_hide_pressures")),
+        )
+        if self._qf_cache_dirty or self._qf_cache_sig != cur_sig:
+            base_uids: list[int] | None = None
+            if self._has_non_stat_qf():
+                col_filters = qf_fields_to_col_filters(
+                    self._qf_fields,
+                    currency=self._currency,
+                    eur_rate=self._eur_rate,
+                    height_unit=self._height_unit,
+                )
+                if self._qf_club_text.strip():
+                    col_filters["club"] = {"text": self._qf_club_text.strip()}
+                if self._qf_nation_codes:
+                    col_filters["nation"] = {"codes": list(self._qf_nation_codes)}
+                params: dict[str, Any] = {
+                    "scope": self._qf_scope if self._qf_scope in ("my_club", "all") else "all",
+                    "pos": self._qf_pos_str,
+                    "col_filters": col_filters,
+                    "adv_filters": dict(self._qf_adv_filters),
+                    "use_export": False,
+                }
+                base_uids = self._state.resolve_quick_filter_uids(params)
+                if not base_uids:
+                    self._qf_allowed_uids = []
+                    self._qf_cache_dirty = False
+                    self._qf_cache_sig = cur_sig
+                    return self._qf_allowed_uids
+
+            raw_ok, pct_ok = self._active_stat_filter_maps()
+            parsed_raw: dict[str, tuple[float | None, float | None]] = {}
+            for skey, spec in raw_ok.items():
+                lo, hi = self._norm_bounds(
+                    self._parse_stat_bound_text(spec.get("min", ""), skey, is_pct=False),
+                    self._parse_stat_bound_text(spec.get("max", ""), skey, is_pct=False),
+                )
+                if lo is not None or hi is not None:
+                    parsed_raw[skey] = (lo, hi)
+            parsed_pct: dict[str, tuple[float | None, float | None]] = {}
+            for skey, spec in pct_ok.items():
+                lo, hi = self._norm_bounds(
+                    self._parse_stat_bound_text(spec.get("min", ""), skey, is_pct=True),
+                    self._parse_stat_bound_text(spec.get("max", ""), skey, is_pct=True),
+                )
+                if lo is not None or hi is not None:
+                    parsed_pct[skey] = (lo, hi)
+
+            if not parsed_raw and not parsed_pct:
+                self._qf_allowed_uids = base_uids
+                self._qf_cache_dirty = False
+                self._qf_cache_sig = cur_sig
+                return self._qf_allowed_uids
+
+            stat_keys = list(dict.fromkeys((*parsed_raw.keys(), *parsed_pct.keys())))
+            stat_ids = [se.STAT_ID_BY_KEY[k] for k in stat_keys]
+            # Evaluate against full cohort when ANY percentile filter is active so percentiles reflect true cohort rank
+            query_allowed = None if parsed_pct else base_uids
+            buf = self._state.stats_query_table(
+                min_mins=min_m,
+                shortlist_uids=self._sl_uids,
+                shortlist_only=False,
+                pos_mask_filter=0,
+                query="",
+                stat_ids=stat_ids,
+                sort_col=-4,
+                sort_desc=True,
+                sort_by_pct=False,
+                vs_same_pos=self._vs_same_pos,
+                allowed_uids=query_allowed,
             )
-            params: dict[str, Any] = {
-                "scope": self._qf_scope if self._qf_scope in ("my_club", "all") else "all",
-                "pos": self._qf_pos_str,
-                "col_filters": col_filters,
-                "adv_filters": dict(self._qf_adv_filters),
-                "use_export": False,
-            }
-            self._qf_allowed_uids = self._state.resolve_quick_filter_uids(params)
+            parsed_buf = _unpack_stats_table_buf(buf)
+            if parsed_buf is None:
+                self._qf_allowed_uids = []
+                self._qf_cache_dirty = False
+                self._qf_cache_sig = cur_sig
+                return self._qf_allowed_uids
+
+            _tm, n_m, n_cols, uids_mv, _ages, _pos, vals_mv, pcts_mv, *_rest = parsed_buf
+            base_set = set(base_uids) if (parsed_pct and base_uids is not None) else None
+            raw_checks: list[tuple[int, float | None, float | None, float]] = []
+            pct_checks: list[tuple[int, float | None, float | None]] = []
+            for ci, skey in enumerate(stat_keys):
+                if skey in parsed_raw:
+                    lo, hi = parsed_raw[skey]
+                    sd = se.STAT_BY_KEY.get(skey)
+                    eps = 0.0 if (sd is not None and sd.fmt == "int") else 1e-5
+                    raw_checks.append((ci, lo, hi, eps))
+                if skey in parsed_pct:
+                    lo_p, hi_p = parsed_pct[skey]
+                    pct_checks.append((ci, lo_p, hi_p))
+
+            matched: list[int] = []
+            for r in range(n_m):
+                uid = int(uids_mv[r])
+                if base_set is not None and uid not in base_set:
+                    continue
+                base = r * n_cols
+                ok = True
+                for ci, lo, hi, eps in raw_checks:
+                    fv = float(vals_mv[base + ci])
+                    if not math.isfinite(fv):
+                        ok = False
+                        break
+                    if lo is not None and fv < (lo - eps):
+                        ok = False
+                        break
+                    if hi is not None and fv > (hi + eps):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                for ci, lo_p, hi_p in pct_checks:
+                    pb = int(pcts_mv[base + ci])
+                    if pb == 255:
+                        ok = False
+                        break
+                    if lo_p is not None and pb < lo_p:
+                        ok = False
+                        break
+                    if hi_p is not None and pb > hi_p:
+                        ok = False
+                        break
+                if ok:
+                    matched.append(uid)
+
+            self._qf_allowed_uids = matched
             self._qf_cache_dirty = False
+            self._qf_cache_sig = cur_sig
         return self._qf_allowed_uids
 
     def _open_quick_filters(self) -> None:
         if self._state is None:
             return
-        from qt_ui.dialogs import QuickFiltersDialog
+        from qt_ui.dialogs import ExpandedStatisticsFiltersDialog
 
-        dlg = QuickFiltersDialog(
+        dlg = ExpandedStatisticsFiltersDialog(
             self._state,
             adv_filters=dict(self._qf_adv_filters),
             qf_fields=dict(self._qf_fields),
+            stat_filters={k: dict(v) for k, v in self._qf_stat_filters.items()},
+            stat_pct_filters={k: dict(v) for k, v in self._qf_stat_pct_filters.items()},
             scope=self._qf_scope,
             pos_str=self._qf_pos_str,
+            club_text=self._qf_club_text,
+            nation_codes=list(self._qf_nation_codes),
             skills_catalog=self._skills_catalog,
-            privacy=self._privacy,
+            privacy=self._eff_privacy(),
             currency=self._currency,
             height_unit=self._height_unit,
+            season_label=self._season_label,
+            min_mins=int(self.sp_min_mins.value()),
+            vs_same_pos=self._vs_same_pos,
+            has_match_stats=self._has_match_stats,
             parent=self,
         )
         try:
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 res = dlg.result_payload()
                 if res is not None:
-                    self._qf_adv_filters = dict(res.get("adv_filters") or {"gender_mode": "exclude_women"})
+                    self._qf_adv_filters = dict(res.get("adv_filters") or {"gender_mode": "all"})
                     self._qf_fields = dict(res.get("fields") or {})
+                    self._qf_stat_filters = {
+                        str(k): dict(v) for k, v in (res.get("stat_filters") or {}).items()
+                        if isinstance(v, dict)
+                    }
+                    self._qf_stat_pct_filters = {
+                        str(k): dict(v) for k, v in (res.get("stat_pct_filters") or {}).items()
+                        if isinstance(v, dict)
+                    }
+                    self._qf_club_text = str(res.get("club_text") or "").strip()
+                    self._qf_nation_codes = [
+                        str(x).strip().upper() for x in (res.get("nation_codes") or []) if str(x).strip()
+                    ]
                     sc = res.get("scope")
                     self._qf_scope = str(sc) if sc in ("my_club", "all") else "all"
                     if "pos" in res:
                         self._qf_pos_str = str(res.get("pos") or "").strip()
+                    if "vs_same_pos" in res:
+                        want_vs = bool(res["vs_same_pos"])
+                        if want_vs != self._vs_same_pos:
+                            self._vs_same_pos = want_vs
+                            self.btn_vs_pos.blockSignals(True)
+                            self.btn_vs_pos.setChecked(want_vs)
+                            self.btn_vs_pos.blockSignals(False)
+                    mins_spec = self._qf_stat_filters.get("minutes")
+                    if isinstance(mins_spec, dict):
+                        m_lo, m_hi = self._norm_bounds(
+                            self._parse_stat_bound_text(mins_spec.get("min", ""), "minutes", is_pct=False),
+                            self._parse_stat_bound_text(mins_spec.get("max", ""), "minutes", is_pct=False),
+                        )
+                        cur_floor = int(self.sp_min_mins.value())
+                        if m_lo is not None and int(m_lo) < cur_floor:
+                            self.sp_min_mins.blockSignals(True)
+                            self.sp_min_mins.setValue(max(0, int(m_lo)))
+                            self.sp_min_mins.blockSignals(False)
+                        elif m_lo is None and m_hi is not None and int(m_hi) < cur_floor:
+                            self.sp_min_mins.blockSignals(True)
+                            self.sp_min_mins.setValue(0)
+                            self.sp_min_mins.blockSignals(False)
                     self._prune_qf_for_privacy()
                     self._qf_cache_dirty = True
-                    self._sync_quick_filter_badge()
+                    self._qf_cache_sig = None
+                    self._sync_toolbar_state()
                     self._recompute_view()
         finally:
             dlg.hide()
             dlg.deleteLater()
 
+    def _has_low_minutes_filter(self) -> bool:
+        mins_spec = self._qf_stat_filters.get("minutes")
+        if not isinstance(mins_spec, dict):
+            return False
+        m_lo, m_hi = self._norm_bounds(
+            self._parse_stat_bound_text(mins_spec.get("min", ""), "minutes", is_pct=False),
+            self._parse_stat_bound_text(mins_spec.get("max", ""), "minutes", is_pct=False),
+        )
+        return (m_lo is not None and m_lo < 270) or (m_hi is not None and m_hi < 270)
+
     def _set_category(self, grp: str) -> None:
         prev_cat = self._active_cat
         self._active_cat = grp
-        cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, self._eff_privacy())]
-        self._sort_col, self._sort_key, self._sort_desc = self._default_sort_for_cols(grp, cols)
+        cols = self._active_cols_for_cat(self._active_cat)
+        sc, sk, sd_f = self._default_sort_for_cols(grp, cols)
+        self._set_single_sort(sc, sk, sd_f)
         if grp == "Scouting" and self.sp_min_mins.value() > 0:
             self.sp_min_mins.blockSignals(True)
             self.sp_min_mins.setValue(0)
             self.sp_min_mins.blockSignals(False)
-        elif prev_cat == "Scouting" and grp != "Scouting" and self._has_match_stats and self.sp_min_mins.value() == 0:
+        elif (
+            prev_cat == "Scouting"
+            and grp != "Scouting"
+            and self._has_match_stats
+            and self.sp_min_mins.value() == 0
+            and not self._has_low_minutes_filter()
+        ):
             self.sp_min_mins.blockSignals(True)
             self.sp_min_mins.setValue(270)
             self.sp_min_mins.blockSignals(False)
@@ -4757,15 +5456,28 @@ class StatisticsWorkspace(QWidget):
         self._heatmap = self.btn_heatmap.isChecked()
         self._percentiles = self.btn_pct.isChecked()
         self._vs_same_pos = self.btn_vs_pos.isChecked()
-        if self._percentiles != prev_pct and self._sort_key not in self._FIXED_SORT_KEYS:
-            sd = se.STAT_BY_KEY.get(self._sort_key)
-            if sd is not None and (not sd.higher_is_better or self._sort_key == "age"):
-                self._sort_desc = not self._sort_desc
+        if self._percentiles != prev_pct:
+            for sk in list(self._sort_keys):
+                if sk not in self._FIXED_SORT_KEYS:
+                    sd = se.STAT_BY_KEY.get(sk)
+                    if sd is not None and (not sd.higher_is_better or sk == "age"):
+                        self._sort_dirs[sk] = not bool(self._sort_dirs.get(sk, True))
+            if self._sort_keys:
+                self._sort_desc = bool(self._sort_dirs.get(self._sort_keys[0], self._sort_desc))
         self._sync_toolbar_state()
+        if self._vs_same_pos != prev_vs and self._qf_stat_pct_filters:
+            self._qf_cache_dirty = True
+            self._qf_cache_sig = None
+        any_stat_sort = any(sk not in self._FIXED_SORT_KEYS for sk in self._sort_keys)
         need_recompute = (
             self._ready
-            and self._view_mode == "table"
-            and (self._vs_same_pos != prev_vs or (self._percentiles != prev_pct and self._sort_key not in self._FIXED_SORT_KEYS))
+            and (
+                (self._vs_same_pos != prev_vs and bool(self._qf_stat_pct_filters))
+                or (
+                    self._view_mode == "table"
+                    and (self._vs_same_pos != prev_vs or (self._percentiles != prev_pct and any_stat_sort))
+                )
+            )
         )
         if need_recompute:
             self._recompute_view()
@@ -4834,32 +5546,7 @@ class StatisticsWorkspace(QWidget):
         self._refresh_scatter_only()
 
     def _parse_axis_bound(self, le: QLineEdit, stat_key: str) -> float | None:
-        raw = le.text().strip()
-        if not raw:
-            return None
-        sd = se.STAT_BY_KEY.get(stat_key)
-        if sd is not None and sd.fmt == "money":
-            return parse_money_bound(raw, self._currency, self._eur_rate)
-        s = raw.replace(" ", "")
-        if s.endswith("%"):
-            s = s[:-1].strip()
-        if "," in s:
-            if "." in s:
-                # e.g. 1,234.50 -> thousands comma
-                s = s.replace(",", "")
-            else:
-                parts = s.split(",")
-                # Distinguish thousands grouping (10,000 / 1,250,000) from European decimal (0,5 / 7,25)
-                p0 = parts[0].lstrip("+-")
-                if len(parts) >= 2 and p0.isascii() and p0.isdigit() and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
-                    s = "".join(parts)
-                else:
-                    s = s.replace(",", ".")
-        try:
-            v = float(s)
-            return v if math.isfinite(v) else None
-        except ValueError:
-            return None
+        return self._parse_stat_bound_text(le.text(), stat_key, is_pct=False)
 
     @staticmethod
     def _norm_bounds(lo: float | None, hi: float | None) -> tuple[float | None, float | None]:
@@ -4882,9 +5569,10 @@ class StatisticsWorkspace(QWidget):
         pmask = self._pos_mask_filter()
 
         if self._view_mode == "table":
-            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, self._eff_privacy())]
+            cols = self._active_cols_for_cat(self._active_cat)
             stat_ids = [se.STAT_ID_BY_KEY[k] for k in cols if k in se.STAT_ID_BY_KEY]
-            sort_col, sort_desc = self._resolve_sort_for_cols(cols)
+            sort_specs = self._resolve_sort_specs_for_cols(cols)
+            sort_col, sort_desc = sort_specs[0]
             rust_sort = sort_col - 4  # -4=name, -3=club, -2=age, -1=pos, 0..n_cols-1=stat col
             allowed_uids = self._resolve_allowed_uids()
             buf = self._state.stats_query_table(
@@ -4913,6 +5601,7 @@ class StatisticsWorkspace(QWidget):
                 eur_rate=self._eur_rate,
                 sort_col=sort_col,
                 sort_desc=sort_desc,
+                sort_specs=sort_specs,
             )
             self._shown_count = shown
             self._total_count = total
@@ -4940,8 +5629,12 @@ class StatisticsWorkspace(QWidget):
         sample_n = min(self.table_model.rowCount(), 120)
 
         def _fit_text_col(col_idx: int, min_w: int, max_w: int, extra_px: int, use_bold: bool = False) -> int:
-            h_txt = str(self.table_model.headerData(col_idx, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
-            w_hdr = fm_b.horizontalAdvance(f"{h_txt} ▼") + 16
+            h_txt = str(
+                self.table_model.headerData(col_idx, Qt.Orientation.Horizontal, ROLE_STATS_BASE_LABEL)
+                or self.table_model.headerData(col_idx, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
+                or ""
+            )
+            w_hdr = fm_b.horizontalAdvance(f"{h_txt} ▼1") + 16
             meas = fm_b if use_bold else fm
             ws: list[int] = []
             for r in range(sample_n):
@@ -5002,31 +5695,165 @@ class StatisticsWorkspace(QWidget):
         self.lbl_count.setText(f"{shown:,} players")
         self.countChanged.emit(shown, total)
 
-    def _on_table_header_clicked(self, col: int) -> None:
+    def _col_key_for_table_section(self, col: int) -> str | None:
         if col < 0 or col >= self.table_model.columnCount():
-            return
+            return None
         if col < 4:
-            clicked_key = self._FIXED_SORT_KEYS[col]
-        else:
-            si = col - 4
-            cols = self.table_model._stat_keys
-            if not (0 <= si < len(cols)):
-                return
-            clicked_key = cols[si]
-        if clicked_key == self._sort_key:
-            self._sort_desc = not self._sort_desc
-        else:
-            self._sort_key = clicked_key
-            self._sort_col = col
-            if col < 4:
-                self._sort_desc = False
+            return self._FIXED_SORT_KEYS[col]
+        si = col - 4
+        cols = self.table_model._stat_keys
+        if 0 <= si < len(cols):
+            return cols[si]
+        return None
+
+    def _on_table_header_clicked(self, col: int) -> None:
+        self._on_table_header_sort(col, False)
+
+    def _on_table_header_sort(self, col: int, is_ctrl: bool) -> None:
+        clicked_key = self._col_key_for_table_section(col)
+        if not clicked_key:
+            return
+        if is_ctrl:
+            if clicked_key in self._sort_keys:
+                self._sort_dirs[clicked_key] = not bool(self._sort_dirs.get(clicked_key, self._default_dir_for_key(clicked_key)))
             else:
-                sd = se.STAT_BY_KEY.get(clicked_key)
-                if self._percentiles:
-                    self._sort_desc = True
-                else:
-                    self._sort_desc = True if (sd is None or (sd.higher_is_better and clicked_key != "age")) else False
+                self._sort_keys.append(clicked_key)
+                self._sort_dirs[clicked_key] = self._default_dir_for_key(clicked_key)
+            if self._sort_keys:
+                self._sort_key = self._sort_keys[0]
+                self._sort_desc = bool(self._sort_dirs.get(self._sort_key, True))
+        else:
+            if len(self._sort_keys) == 1 and self._sort_keys[0] == clicked_key:
+                new_desc = not bool(self._sort_dirs.get(clicked_key, True))
+            else:
+                new_desc = self._default_dir_for_key(clicked_key)
+            self._set_single_sort(col, clicked_key, new_desc)
         self._recompute_view()
+
+    def _on_table_header_sort_remove(self, col: int) -> None:
+        clicked_key = self._col_key_for_table_section(col)
+        if not clicked_key or clicked_key not in self._sort_keys:
+            return
+        if len(self._sort_keys) <= 1:
+            return
+        self._sort_keys = [k for k in self._sort_keys if k != clicked_key]
+        self._sort_dirs.pop(clicked_key, None)
+        if self._sort_keys:
+            self._sort_key = self._sort_keys[0]
+            self._sort_desc = bool(self._sort_dirs.get(self._sort_key, True))
+        self._recompute_view()
+
+    def _open_edit_stats_columns(self) -> None:
+        from qt_ui.dialogs import EditStatsColumnsDialog
+
+        eff_priv = self._eff_privacy()
+        cur_cols = self._active_cols_for_cat(self._active_cat)
+        catalog: list[tuple[str, str, str, str]] = []
+        for sd in se.STAT_DEFS:
+            if not _stat_allowed(sd.key, eff_priv):
+                continue
+            catalog.append((sd.key, f"{sd.label}  ({sd.short})", sd.group, f"{sd.label} [{sd.group}]"))
+        presets: list[tuple[str, list[str]]] = []
+        def_cat = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, eff_priv)]
+        if def_cat:
+            presets.append((f"Default ({self._active_cat})", def_cat))
+        for g in se.STAT_GROUPS:
+            gcols = [k for k in se.TABLE_PRESET_COLS.get(g, ()) if _stat_allowed(k, eff_priv)]
+            if gcols and g != self._active_cat:
+                presets.append((g, gcols))
+        dlg = EditStatsColumnsDialog(
+            catalog=catalog,
+            visible_keys=cur_cols,
+            presets=presets,
+            category_label=self._active_cat,
+            palette=self._palette,
+            parent=self.window() or self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                chosen = [k for k in dlg.result_columns() if k in se.STAT_BY_KEY and _stat_allowed(k, eff_priv)]
+                if chosen:
+                    self._set_custom_cols_for_active_cat(chosen)
+        finally:
+            dlg.hide()
+            dlg.deleteLater()
+
+    def _set_custom_cols_for_active_cat(self, cols: list[str]) -> None:
+        eff_priv = self._eff_privacy()
+        clean = list(dict.fromkeys(k for k in cols if k in se.STAT_BY_KEY))
+        if not clean:
+            return
+        full_default = list(se.TABLE_PRESET_COLS.get(self._active_cat, ()))
+        # Always preserve currently privacy-/archive-hidden columns from prior config BEFORE comparing against
+        # full_default so temporary masking or archived-season edits never wipe saved pressure/CA/PA columns.
+        prev_raw = list(self._custom_cat_cols.get(self._active_cat) or full_default)
+        merged = list(clean)
+        for idx_h, hk in enumerate(prev_raw):
+            if hk in se.STAT_BY_KEY and not _stat_allowed(hk, eff_priv) and hk not in merged:
+                merged.insert(min(idx_h, len(merged)), hk)
+        if merged == full_default:
+            self._custom_cat_cols.pop(self._active_cat, None)
+        else:
+            self._custom_cat_cols[self._active_cat] = merged
+        _save_stats_col_prefs(self._custom_cat_cols)
+        self._last_col_sig = ()
+        self._sync_toolbar_state()
+        if self._ready and self._view_mode == "table":
+            self._recompute_view()
+
+    def _reset_active_cat_cols(self) -> None:
+        self._custom_cat_cols.pop(self._active_cat, None)
+        _save_stats_col_prefs(self._custom_cat_cols)
+        self._last_col_sig = ()
+        self._sync_toolbar_state()
+        if self._ready and self._view_mode == "table":
+            self._recompute_view()
+
+    def _on_table_header_context(self, col: int, gpos: QPoint) -> None:
+        clicked_key = self._col_key_for_table_section(col)
+        col_lbl = str(self.table_model._base_header_label(col)) if 0 <= col < self.table_model.columnCount() else ""
+        cur_cols = self._active_cols_for_cat(self._active_cat)
+        menu = QMenu(self)
+        try:
+            a_edit = menu.addAction(stats_columns_icon(self._palette, 15), "Edit Statistics Columns…")
+            a_rem_sort = None
+            a_clear_ms = None
+            if len(self._sort_keys) > 1:
+                menu.addSeparator()
+                if clicked_key and clicked_key in self._sort_keys:
+                    a_rem_sort = menu.addAction(f"Remove '{col_lbl}' from Multi-Sort")
+                a_clear_ms = menu.addAction("Clear Multi-Sort (Keep Primary)")
+            a_hide = None
+            if col >= 4 and clicked_key in cur_cols and len(cur_cols) > 1:
+                menu.addSeparator()
+                a_hide = menu.addAction(f"Hide '{col_lbl}' Column")
+            menu.addSeparator()
+            a_fit = menu.addAction("Auto-Fit Column Widths")
+            a_reset = None
+            if self._active_cat in self._custom_cat_cols:
+                a_reset = menu.addAction(f"Reset '{self._active_cat}' Columns to Default")
+            chosen = menu.exec(gpos)
+            if chosen == a_edit:
+                self._open_edit_stats_columns()
+            elif a_rem_sort is not None and chosen == a_rem_sort:
+                self._on_table_header_sort_remove(col)
+            elif a_clear_ms is not None and chosen == a_clear_ms:
+                pk = self._sort_keys[0]
+                pdesc = bool(self._sort_dirs.get(pk, True))
+                self._sort_keys = [pk]
+                self._sort_dirs = {pk: pdesc}
+                self._sort_key = pk
+                self._sort_desc = pdesc
+                self._recompute_view()
+            elif a_hide is not None and chosen == a_hide and clicked_key:
+                self._set_custom_cols_for_active_cat([k for k in cur_cols if k != clicked_key])
+            elif chosen == a_fit:
+                self._autosize_table_cols()
+            elif a_reset is not None and chosen == a_reset:
+                self._reset_active_cat_cols()
+        finally:
+            menu.hide()
+            menu.deleteLater()
 
     def _on_table_row_clicked(self, row: int) -> None:
         uid = self.table_model.row_uid(row)
@@ -5100,6 +5927,7 @@ class StatisticsWorkspace(QWidget):
         )
         if not dest:
             return
+        sort_specs_exp: list[tuple[int, bool]] = []
         if is_scatter:
             cols = [k for k in dict.fromkeys((xk, yk, "minutes")) if _stat_allowed(k, eff_priv)]
             eff_sort_col = 0
@@ -5117,8 +5945,9 @@ class StatisticsWorkspace(QWidget):
                     return v
             xmin, xmax, ymin, ymax = _q32(xmin), _q32(xmax), _q32(ymin), _q32(ymax)
         else:
-            cols = [k for k in se.TABLE_PRESET_COLS.get(self._active_cat, ()) if _stat_allowed(k, eff_priv)]
-            sc, sd_flag = self._resolve_sort_for_cols(cols)
+            cols = self._active_cols_for_cat(self._active_cat)
+            sort_specs_exp = self._resolve_sort_specs_for_cols(cols)
+            sc, sd_flag = sort_specs_exp[0]
             eff_sort_col = sc - 4
             eff_sort_desc = sd_flag
             eff_by_pct = self._percentiles
@@ -5147,6 +5976,11 @@ class StatisticsWorkspace(QWidget):
             _tm, n_m, n_cols, uids_mv, ages_mv, pos_mv,
             vals_mv, pcts_mv, name_offs, names_mv, club_offs, clubs_mv,
         ) = parsed
+        exp_order = (
+            _compute_stats_row_order(parsed, sort_specs_exp, percentiles=self._percentiles)
+            if (not is_scatter and len(sort_specs_exp) > 1)
+            else None
+        )
 
         use_pct_export = (not is_scatter) and self._percentiles
         col_headers = []
@@ -5163,7 +5997,8 @@ class StatisticsWorkspace(QWidget):
         y_ci = cols.index(yk) if (is_scatter and yk in cols) else -1
         out_rows: list[list[Any]] = []
         try:
-            for r in range(n_m):
+            row_iter = exp_order if exp_order is not None else range(n_m)
+            for r in row_iter:
                 base = r * n_cols
                 if is_scatter and x_ci >= 0 and y_ci >= 0:
                     fx = float(vals_mv[base + x_ci])

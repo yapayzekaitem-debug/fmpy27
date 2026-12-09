@@ -2076,51 +2076,154 @@ def ensure_season_stats_db(conn: sqlite3.Connection, meta: dict[str, str], parse
     conn.execute("UPDATE meta SET value='1' WHERE key='stats_ready'")
 
 
-# Well-known FM editor database IDs -> official league names (for loaded domestic leagues)
+# Verified FM27 editor database IDs -> official league names (both loaded & unloaded domestic leagues)
 COMPETITION_DB_NAMES: dict[int, str] = {
-    1: "Belgian Pro League",
-    2: "Challenger Pro League",
-    7: "Austrian Bundesliga",
-    10: "Danish Superliga",
+    # England
     11: "Premier League",
     12: "EFL Championship",
     13: "EFL League One",
     14: "EFL League Two",
-    15: "National League",
+    109201: "National League",
+    5123055: "National League South",
+    # Spain
+    67: "La Liga",
+    68: "La Liga 2",
+    2000048844: "Primera Federación Gr. 1",
+    2000048846: "Primera Federación Gr. 2",
+    2000099903: "Segunda Federación Gr. 1",
+    2000099906: "Segunda Federación Gr. 4",
+    # Italy
+    32: "Serie A",
+    33: "Serie B",
+    43127172: "Serie C Girone A",
+    43127173: "Serie C Girone B",
+    43127174: "Serie C Girone C",
+    # Germany
+    22: "Bundesliga",
+    23: "2. Bundesliga",
+    35010926: "3. Liga",
+    27: "Regionalliga Südwest",
+    91107111: "Regionalliga Bayern",
+    91107110: "Regionalliga Nordost",
+    # France
     16: "Ligue 1",
     17: "Ligue 2",
     18: "Championnat National",
-    22: "Bundesliga",
-    23: "2. Bundesliga",
-    24: "3. Liga",
-    29: "Eredivisie",
-    30: "Eerste Divisie",
-    32: "Serie A",
-    33: "Serie B",
-    35: "Eliteserien",
-    40: "MLS",
-    45: "Scottish Premiership",
-    46: "Scottish Championship",
-    48: "Allsvenskan",
+    19: "National 2 Gr. A",
+    914522: "National 2 Gr. B",
+    914523: "National 2 Gr. C",
+    # Portugal
     60: "Liga Portugal",
     61: "Liga Portugal 2",
-    67: "La Liga",
-    68: "La Liga 2",
-    100: "Liga Profesional Argentina",
-    102423: "Brasileirão Série A",
-    102424: "Brasileirão Série B",
-    129550: "HNL (Croatia)",
-    129557: "Greek Super League",
-    129650: "Ekstraklasa",
-    130138: "Czech First League",
+    2000112233: "Liga 3",
+    # Netherlands
+    29: "Eredivisie",
+    30: "Eerste Divisie",
+    37059991: "Tweede Divisie",
+    # Belgium
+    1: "Belgian Pro League",
+    2: "Challenger Pro League",
+    2000370106: "Belgian National Division 1",
+    # Turkey
     130286: "Süper Lig",
-    130287: "1. Lig (Turkey)",
-    1301417: "Swiss Super League",
-    130750: "Liga MX",
-    135992: "Saudi Pro League",
+    463479: "TFF 1. Lig",
+    463485: "TFF 2. Lig (Beyaz)",
+    463486: "TFF 2. Lig (Kırmızı)",
+    # Scotland
+    45: "Scottish Premiership",
+    46: "Scottish Championship",
+    47: "Scottish League One",
+    48: "Scottish League Two",
+    # Austria, Switzerland, Greece, Denmark, Norway, Sweden
+    136543: "Austrian Bundesliga",
+    136544: "Austrian 2. Liga",
+    137889: "Swiss Super League",
+    137890: "Swiss Challenge League",
+    129650: "Super League Greece",
+    129651: "Super League Greece 2",
+    6: "Danish Superliga",
+    7: "Danish 1. Division",
+    1300397: "Eliteserien",
+    1300398: "OBOS-ligaen",
+    50: "Allsvenskan",
+    52: "Superettan",
+    # Central, Eastern & Northern Europe
+    131287: "Czech First League",
+    131288: "Czech National League",
+    129645: "Croatian HNL",
+    129646: "Prva NL (Croatia)",
+    129558: "Ekstraklasa",
+    129559: "I Liga (Poland)",
+    130486: "Russian Premier League",
+    130487: "Russian First League",
+    5314301: "Ukrainian Premier League",
+    5314302: "Ukrainian First League",
+    132321: "Serbian SuperLiga",
+    5776050: "Serbian First League",
+    7540024: "Romanian SuperLiga",
+    150913: "Liga II (Romania)",
+    7520391: "Nemzeti Bajnokság I",
+    692430: "Cypriot First Division",
+    7860000: "Israeli Premier League",
+    7500000: "Bulgarian First League",
+    7560276: "Slovak First League",
+    7580000: "Slovenian PrvaLiga",
+    129120: "Veikkausliiga",
+    7840132: "Besta deild karla",
+    8401073: "Premier League of Bosnia",
+    59006943: "Azerbaijan Premier League",
+    59126495: "Erovnuli Liga",
+    59006196: "Armenian Premier League",
+    129372: "League of Ireland Premier Division",
+    129373: "League of Ireland First Division",
+    130672: "Cymru Premier",
+    # South America
+    102423: "Brasileirão Série A",
+    107191: "Brasileirão Série B",
+    107192: "Brasileirão Série C",
+    19127222: "Brasileirão Série D",
+    102421: "Liga Profesional Argentina",
+    102422: "Primera Nacional (Argentina)",
+    5260948: "Categoría Primera A",
+    5260950: "Categoría Primera B",
+    5250792: "Campeonato Nacional (Chile)",
+    5250793: "Primera B (Chile)",
+    5512770: "Primera División (Uruguay)",
+    5512771: "Segunda División (Uruguay)",
+    80000566: "LigaPro (Ecuador)",
+    5290551: "Liga 1 (Peru)",
+    79010950: "Primera División (Paraguay)",
+    86000001: "Liga FUTVE",
+    # North & Central America
+    135973: "Liga MX",
+    2000017067: "Liga de Expansión MX",
+    40: "MLS",
+    2000132563: "NWSL",
+    20033731: "USL Championship West",
+    20033732: "USL Championship East",
+    20502998: "Canadian Premier League",
+    # Asia & Oceania
+    7920263: "Saudi Pro League",
+    102428: "J1 League",
+    115424: "J2 League",
+    791180: "J3 League",
     136407: "K League 1",
-    150000: "A-League Men",
-    230001: "J1 League",
+    66029602: "K League 2",
+    66010517: "K3 League",
+    129985: "A-League Men",
+    2000129935: "A-League Women",
+    7880000: "UAE Pro League",
+    5632126: "Qatar Stars League",
+    130931: "Chinese Super League",
+    1018789: "Persian Gulf Pro League",
+    59135038: "Uzbekistan Super League",
+    59007527: "Kazakhstan Premier League",
+    # Africa
+    12015393: "Egyptian Premier League",
+    131234: "South African Premiership",
+    131235: "Motsepe Foundation Championship",
+    12019395: "Botola Pro",
+    12019164: "Tunisian Ligue 1",
 }
 
 _CONTINENTAL_COMP_DB_IDS: frozenset[int] = frozenset({
@@ -2141,6 +2244,163 @@ _CONTINENTAL_COMP_DB_IDS: frozenset[int] = frozenset({
 _CLUB_META_REC_STRUCT = struct.Struct("<qiibhhhqqqBBhBiBBII")
 _CLUB_COLOR_NONE = 0xFF000000
 _LIVE_PTS_NONE = -32768  # i16::MIN sentinel so valid negative points deductions (-1, -5, -10) display cleanly!
+_CLUBS_META_V2_MAGIC = b"FMCX"
+
+
+def pack_clubs_meta_v2_wire(meta_blob: bytes, extras_by_uid: dict[int, dict[str, Any]]) -> bytes:
+    """Pack Rust ClubMetaBlock + zlib-compressed per-club extras sidecar into a single pipe payload."""
+    extras_raw = (
+        json.dumps(
+            {str(k): v for k, v in extras_by_uid.items() if v},
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        if extras_by_uid
+        else b"{}"
+    )
+    extras_z = zlib.compress(extras_raw, level=1)
+    return _CLUBS_META_V2_MAGIC + struct.pack("<II", len(meta_blob), len(extras_z)) + meta_blob + extras_z
+
+
+def unpack_clubs_meta_v2_wire(payload: bytes) -> tuple[bytes, dict[int, dict[str, Any]]]:
+    """Unpack a v2 wire envelope (or gracefully accept a raw v1 ClubMetaBlock; reject truncated/corrupt FMCX)."""
+    if not payload:
+        return b"", {}
+    if payload[:4] == _CLUBS_META_V2_MAGIC:
+        if len(payload) < 12:
+            return b"", {}
+        m_len, e_len = struct.unpack_from("<II", payload, 4)
+        off = 12
+        if off + m_len + e_len != len(payload):
+            return b"", {}
+        meta_blob = payload[off : off + m_len]
+        extras_z = payload[off + m_len : off + m_len + e_len]
+        extras_out: dict[int, dict[str, Any]] = {}
+        if e_len > 0:
+            try:
+                raw = json.loads(zlib.decompress(extras_z).decode("utf-8", errors="replace"))
+                if not isinstance(raw, dict):
+                    return b"", {}
+                for k, v in raw.items():
+                    if isinstance(v, dict):
+                        try:
+                            extras_out[int(k)] = v
+                        except (TypeError, ValueError):
+                            pass
+            except Exception:
+                return b"", {}
+        return meta_blob, extras_out
+    return payload, {}
+
+
+def _scan_team_divisions_and_stadiums(
+    game_db: bytes,
+    team_to_club: dict[int, tuple[int, int]],
+    uid_by_club_index: dict[int, int],
+    comp_db_by_cid: dict[int, int],
+    stad_uid_by_ord: dict[int, int],
+    st_lay: Any,
+) -> tuple[dict[int, int], dict[int, int], set[int]]:
+    """Walk FM27's Team (ClubStatus) table once by senior slot-0 team_id to extract each club's
+    exact current domestic division (+13) and direct home stadium UID (+25)."""
+    if not game_db or not team_to_club or st_lay is None:
+        return {}, {}, set()
+    buf_len = len(game_db)
+    find_b = game_db.find
+    pack_u32 = struct.Struct("<I").pack
+    pack_u32p = struct.Struct("<II").pack
+    u32 = struct.Struct("<I").unpack_from
+    u32p = struct.Struct("<II").unpack_from
+    ord_off = int(st_lay.ordinal_offset)
+    ord_lim = int(st_lay.ordinal_limit)
+    k_off = int(st_lay.kind_offset)
+    n_kind = int(st_lay.normal_kind)
+    acc_kinds = (n_kind, int(st_lay.stub_kind))
+    win = max(int(st_lay.search_window_bytes) * 2, 262144)
+    max_lead_misses = int(st_lay.maximum_leading_misses)
+    div_off_rel = int(st_lay.reputation_offset) + 2   # +13 in FM27 Team/ClubStatus normal record
+    stad_off_rel = int(st_lay.reputation_offset) + 14  # +25 in FM27 Team/ClubStatus normal record
+
+    # 1. Anchor start of the Team table using the first valid (cuid-1, cuid-1) hit
+    table_start = 0
+    found_anchor = False
+    lead_misses = 0
+    for c_i, cuid_raw in sorted(uid_by_club_index.items()):
+        if int(c_i) == 0:
+            continue
+        cuid = int(cuid_raw)
+        if cuid <= 0 or cuid > 0xFFFFFFFF:
+            continue
+        su = cuid - 1
+        pair = pack_u32p(su, su)
+        hit = find_b(pair, 0, buf_len)
+        while hit >= 0:
+            oa = hit + ord_off
+            ka = hit + k_off
+            if 0 <= oa and oa + 4 <= buf_len and 0 <= ka < buf_len:
+                ov = u32(game_db, oa)[0]
+                kv = game_db[ka]
+                if ov < ord_lim and kv in acc_kinds:
+                    table_start = max(0, oa - max(65536, int(ov) * 512))
+                    found_anchor = True
+                    break
+            hit = find_b(pair, hit + 1, buf_len)
+        if found_anchor:
+            break
+        lead_misses += 1
+        if lead_misses >= max_lead_misses:
+            return {}, {}, set()
+    if not found_anchor:
+        return {}, {}, set()
+
+    # 2. Walk every club's senior team (slot == 0) in ascending team_id order (eliminates reserve-team bleed)
+    senior_teams = sorted(
+        (int(tid), int(cuid))
+        for tid, (cuid, slot) in team_to_club.items()
+        if int(slot) == 0 and 1 <= int(tid) <= ord_lim
+    )
+    div_by_club: dict[int, int] = {}
+    stad_by_club: dict[int, int] = {}
+    stad_zero_clubs: set[int] = set()
+    cur = table_start
+    consec_miss = 0
+    for tid, cuid in senior_teams:
+        needle = pack_u32(tid - 1)
+        search_win = (win * 8) if consec_miss >= 8 else win
+        end = min(buf_len, cur + search_win)
+        oa = find_b(needle, cur, end)
+        matched = False
+        while oa >= 0:
+            hit = oa - ord_off
+            ka = hit + k_off
+            if 0 <= hit and hit + 8 <= buf_len and 0 <= ka < buf_len:
+                u1, u2 = u32p(game_db, hit)
+                kv = game_db[ka]
+                if u1 == u2 and u1 not in (0, 0xFFFFFFFF) and kv in acc_kinds:
+                    cur = ka
+                    consec_miss = 0
+                    matched = True
+                    if kv == n_kind:
+                        if comp_db_by_cid and hit + div_off_rel + 4 <= buf_len:
+                            dc = int(u32(game_db, hit + div_off_rel)[0])
+                            db_id = comp_db_by_cid.get(dc)
+                            if db_id is not None and db_id not in _CONTINENTAL_COMP_DB_IDS:
+                                div_by_club[cuid] = dc
+                        if hit + stad_off_rel + 4 <= buf_len:
+                            sv = int(u32(game_db, hit + stad_off_rel)[0])
+                            if sv != 0xFFFFFFFF:
+                                if sv == 0:
+                                    stad_zero_clubs.add(cuid)
+                                elif stad_uid_by_ord:
+                                    suid = stad_uid_by_ord.get(sv - 1)
+                                    if suid is not None:
+                                        stad_by_club[cuid] = int(suid)
+                    break
+            oa = find_b(needle, oa + 1, end)
+        if not matched:
+            consec_miss += 1
+    return div_by_club, stad_by_club, stad_zero_clubs
 
 
 def _pack_mgr_scan_layout_blob(
@@ -2219,21 +2479,21 @@ def build_fallback_clubs_meta_blob(managed_club_uid: int | None) -> bytes:
     )
 
 
-def build_clubs_meta_blob(
+def build_clubs_meta_and_extras(
     path: Path | None,
     expected_source_key: str,
     *,
     managed_club_uid: int | None = None,
     reader: Any = core_analyze.fmsave,
-) -> bytes:
-    """Extract rich club metadata (clubs, Rust-scanned senior head managers, nations, senior leagues,
-    finances & facilities) in ONE game_db decompression pass and return packed ClubMetaBlock bytes."""
+) -> tuple[bytes, dict[int, dict[str, Any]]]:
+    """Extract rich club metadata (clubs, Rust-scanned senior head managers, nations, ALL loaded &
+    unloaded domestic leagues, finances, facilities, stadiums & affiliates) in ONE game_db pass."""
     from compact_store import scan_club_colors_rust, scan_club_managers_rust
 
     if path is None or not path.is_file() or path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
-        return b""
+        return b"", {}
     if expected_source_key and source_key(path, reader) != expected_source_key:
-        return b""
+        return b"", {}
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -2252,7 +2512,9 @@ def build_clubs_meta_blob(
             fin_by_club: dict[int, tuple[int, int, int]] = {}
             fac_by_club: dict[int, tuple[int, int]] = {}
             league_by_club: dict[int, tuple[str, int, int]] = {}
+            loaded_league_clubs: set[int] = set()
             colors_by_club: dict[int, tuple[int, int]] = {}
+            extras_by_club: dict[int, dict[str, Any]] = {}
 
             try:
                 from qt_ui.columns import nation_display_name as _nat_disp_fn
@@ -2268,6 +2530,11 @@ def build_clubs_meta_blob(
 
             def _extract_all(game_db: bytes | None) -> None:
                 nonlocal clubs_list, comp_db_by_cid
+                status_div_by_club: dict[int, int] = {}
+                team_stad_by_club: dict[int, int] = {}
+                team_stad_zero_clubs: set[int] = set()
+                training_stad_by_club: dict[int, int] = {}
+                stad_uid_by_ord: dict[int, int] = {}
                 # 1. Human managed clubs
                 try:
                     for mc in save.managed_clubs():
@@ -2276,21 +2543,19 @@ def build_clubs_meta_blob(
                 except Exception:
                     pass
 
-                # 2. Club index, competition_index & Rust parallel senior head-manager scan
+                # 2. Club index, competition_index, Team divisions/stadiums & Rust parallel head-manager scan
+                # Keep each fmsave internal import isolated so a future rename never cascade-breaks sibling extractors.
+                used_ctx_clubs = False
+                club_idx = None
                 if ctx is not None and game_db is not None:
-                    from fmsave._layouts import (
-                        ContractLayout,
-                        PersonBlockLayout,
-                        StaffLayout,
-                        TeamListLayout,
-                        find_layout,
-                    )
-                    from fmsave.readers._common import GAME_DB_SECTION
-
-                    schema = info.section_schemas.get(GAME_DB_SECTION)
-                    build = info.build
-                    club_idx = ctx.club_index()
-                    clubs_list = list(club_idx.clubs)
+                    try:
+                        club_idx = ctx.club_index()
+                        clubs_list = list(club_idx.clubs)
+                        used_ctx_clubs = True
+                    except Exception:
+                        club_idx = None
+                        used_ctx_clubs = False
+                if club_idx is not None and game_db is not None:
                     try:
                         n_ctbl = int(getattr(club_idx, "table_row_count", 0) or 0)
                         if n_ctbl > 0:
@@ -2311,10 +2576,48 @@ def build_clubs_meta_blob(
                     except Exception:
                         comp_db_by_cid = {}
                     try:
-                        staff_lay = find_layout(StaffLayout, GAME_DB_SECTION, schema, build).layout
-                        contract_lay = find_layout(ContractLayout, GAME_DB_SECTION, schema, build).layout
-                        person_lay = find_layout(PersonBlockLayout, GAME_DB_SECTION, schema, build).layout
-                        team_lay = find_layout(TeamListLayout, GAME_DB_SECTION, schema, build).layout
+                        sidx = ctx.stadium_index()
+                        stad_uid_by_ord = {int(k): int(v) for k, v in getattr(sidx, "uid_by_ordinal", {}).items()}
+                        for sp in getattr(club_idx, "record_spans", ()) or ():
+                            tso = getattr(sp, "training_stadium_ordinal", None)
+                            if tso is not None:
+                                tsuid = stad_uid_by_ord.get(int(tso))
+                                if tsuid is not None:
+                                    training_stad_by_club[int(sp.club_uid)] = int(tsuid)
+                    except Exception:
+                        stad_uid_by_ord = {}
+                    try:
+                        from fmsave.readers._common import GAME_DB_SECTION as _GDB_SEC
+                        from fmsave.readers.clubs import find_club_layouts
+
+                        schema = info.section_schemas.get(_GDB_SEC)
+                        club_lays = find_club_layouts(schema, info.build)
+                        status_div_by_club, team_stad_by_club, team_stad_zero_clubs = _scan_team_divisions_and_stadiums(
+                            game_db,
+                            club_idx.team_to_club,
+                            club_idx.uid_by_club_index,
+                            comp_db_by_cid,
+                            stad_uid_by_ord,
+                            club_lays.statuses,
+                        )
+                    except Exception:
+                        status_div_by_club, team_stad_by_club, team_stad_zero_clubs = {}, {}, set()
+                    try:
+                        from fmsave._layouts import (
+                            ContractLayout,
+                            PersonBlockLayout,
+                            StaffLayout,
+                            TeamListLayout,
+                            find_layout,
+                        )
+                        from fmsave.readers._common import GAME_DB_SECTION as _GDB_SEC
+
+                        schema = info.section_schemas.get(_GDB_SEC)
+                        build = info.build
+                        staff_lay = find_layout(StaffLayout, _GDB_SEC, schema, build).layout
+                        contract_lay = find_layout(ContractLayout, _GDB_SEC, schema, build).layout
+                        person_lay = find_layout(PersonBlockLayout, _GDB_SEC, schema, build).layout
+                        team_lay = find_layout(TeamListLayout, _GDB_SEC, schema, build).layout
                         lay_blob = _pack_mgr_scan_layout_blob(
                             staff_lay, contract_lay, person_lay, team_lay, clock_year, target_job=16
                         )
@@ -2394,10 +2697,10 @@ def build_clubs_meta_blob(
                                 managers_by_club[cuid] = (full_nm, ca, age_b, nid)
                     except Exception:
                         pass
-                else:
+                if not used_ctx_clubs:
                     clubs_list = list(save.clubs())
 
-                # 3. Finances & Facilities (loaded playable league clubs)
+                # 3. Finances, Facilities, Stadiums & Club Parent Affiliates
                 try:
                     for fin in save.finances():
                         if fin.club_uid is None:
@@ -2407,6 +2710,15 @@ def build_clubs_meta_blob(
                         tbud = int(fin.transfer_budget_remaining) if fin.transfer_budget_remaining is not None else -(1 << 63)
                         wbud = int(fin.wage_budget_weekly) if fin.wage_budget_weekly is not None else -(1 << 63)
                         fin_by_club[cu] = (bal, tbud, wbud)
+                        ex = extras_by_club.setdefault(cu, {})
+                        if fin.wage_budget_weekly is not None:
+                            ex["wage_budget_wk"] = int(fin.wage_budget_weekly)
+                        wp = getattr(fin, "wage_payroll_weekly", None)
+                        if wp is not None:
+                            ex["wage_payroll_wk"] = int(wp)
+                        nt = getattr(fin, "net_transfers", None)
+                        if nt is not None:
+                            ex["net_transfers"] = int(nt)
                 except Exception:
                     pass
 
@@ -2414,18 +2726,181 @@ def build_clubs_meta_blob(
                     for fac in save.facilities():
                         if fac.club_uid is None:
                             continue
+                        cu = int(fac.club_uid)
                         ac = getattr(getattr(fac, "academy_coaching", None), "raw", 0) or 0
                         yr = getattr(getattr(fac, "youth_recruitment", None), "raw", 0) or 0
-                        fac_by_club[int(fac.club_uid)] = (max(0, min(255, int(ac))), max(0, min(255, int(yr))))
+                        fac_by_club[cu] = (max(0, min(255, int(ac))), max(0, min(255, int(yr))))
+                        ex = extras_by_club.setdefault(cu, {})
+                        ts_uid = getattr(fac, "training_stadium_uid", None)
+                        if ts_uid is not None:
+                            training_stad_by_club[cu] = int(ts_uid)
+                        tf = getattr(fac, "training_facilities", None)
+                        yf = getattr(fac, "youth_facilities", None)
+                        cf = getattr(getattr(fac, "corporate_facilities", None), "raw", None)
+                        if tf is not None and int(tf) > 0:
+                            ex["training_fac"] = int(tf)
+                        if yf is not None and int(yf) > 0:
+                            ex["youth_fac"] = int(yf)
+                        if cf is not None and int(cf) > 0:
+                            ex["corp_fac"] = int(cf)
                 except Exception:
                     pass
 
-                # 4. Senior Active Leagues / League Tables & Fixtures (team_slot == 0 ONLY!)
-                club_nat_map: dict[int, int] = {
-                    int(c.uid): int(c.nation_id)
-                    for c in clubs_list
-                    if getattr(c, "nation_id", None) is not None
-                }
+                # Strict 3-tier stadium matching: Tier 1 = Team +25 home pointer, Tier 2 = fixture home_club_uids,
+                # Tier 3 = owner_club_uid (excluding training pitches & other clubs' home grounds).
+                try:
+                    stads_by_uid: dict[int, tuple[int, int | None, int | None, int | None]] = {}
+                    tier2_by_club: dict[int, tuple[int, int | None, int | None, int | None]] = {}
+                    tier3_by_club: dict[int, tuple[int, int | None, int | None, int | None]] = {}
+                    for st in save.stadiums():
+                        tot_cap = getattr(st, "total_capacity", None)
+                        cap_val = int(tot_cap) if (tot_cap is not None and int(tot_cap) > 0) else (
+                            int(st.capacity) if (getattr(st, "capacity", None) is not None and int(st.capacity) > 0) else 0
+                        )
+                        if cap_val <= 0:
+                            continue
+                        seated_raw = getattr(st, "seated_capacity", None)
+                        seated_v = int(seated_raw) if (seated_raw is not None and int(seated_raw) > 0) else None
+                        exp_raw = getattr(st, "expansion_capacity", None)
+                        exp_v = int(exp_raw) if (exp_raw is not None and int(exp_raw) > 0) else None
+                        built_dt = getattr(st, "built_date", None)
+                        built_yr = int(built_dt.year) if (built_dt is not None and getattr(built_dt, "year", 0) and 1800 <= int(built_dt.year) <= 2200) else None
+                        st_pack = (cap_val, seated_v, exp_v, built_yr)
+                        st_uid_raw = getattr(st, "uid", None)
+                        st_uid = int(st_uid_raw) if st_uid_raw is not None else -1
+                        if st_uid >= 0:
+                            stads_by_uid[st_uid] = st_pack
+                        home_cuids = [int(hcu) for hcu in (getattr(st, "home_club_uids", None) or ()) if hcu is not None]
+                        for hcu in home_cuids:
+                            prev = tier2_by_club.get(hcu)
+                            if prev is None or cap_val > prev[0]:
+                                tier2_by_club[hcu] = st_pack
+                        ocu = getattr(st, "owner_club_uid", None)
+                        if ocu is not None:
+                            ocu_i = int(ocu)
+                            if (
+                                ocu_i not in team_stad_zero_clubs
+                                and st_uid != training_stad_by_club.get(ocu_i, -2)
+                                and (not home_cuids or ocu_i in home_cuids)
+                            ):
+                                prev3 = tier3_by_club.get(ocu_i)
+                                if prev3 is None or cap_val > prev3[0]:
+                                    tier3_by_club[ocu_i] = st_pack
+
+                    def _set_club_stadium(ex_d: dict[str, Any], pack: tuple[int, int | None, int | None, int | None]) -> None:
+                        cap_v, s_v, e_v, b_v = pack
+                        ex_d["stadium_cap"] = cap_v
+                        if s_v is not None:
+                            ex_d["stadium_seated"] = s_v
+                        else:
+                            ex_d.pop("stadium_seated", None)
+                        if e_v is not None:
+                            ex_d["stadium_expansion"] = e_v
+                        else:
+                            ex_d.pop("stadium_expansion", None)
+                        if b_v is not None:
+                            ex_d["stadium_built"] = b_v
+                        else:
+                            ex_d.pop("stadium_built", None)
+
+                    cand_cuids = set(team_stad_by_club.keys()) | set(tier2_by_club.keys()) | set(tier3_by_club.keys())
+                    for cu_s in cand_cuids:
+                        chosen_pack = None
+                        t1_uid = team_stad_by_club.get(cu_s)
+                        if t1_uid is not None:
+                            chosen_pack = stads_by_uid.get(t1_uid)
+                        if chosen_pack is None:
+                            chosen_pack = tier2_by_club.get(cu_s)
+                        if chosen_pack is None:
+                            chosen_pack = tier3_by_club.get(cu_s)
+                        if chosen_pack is not None:
+                            _set_club_stadium(extras_by_club.setdefault(cu_s, {}), chosen_pack)
+                except Exception:
+                    pass
+
+                # 4. Senior Active + Unloaded Domestic Leagues
+                club_nat_map: dict[int, int] = {}
+                club_rep_map: dict[int, int] = {}
+                club_gender_map: dict[int, int] = {}
+                for c in clubs_list:
+                    cuid = int(c.uid)
+                    if getattr(c, "nation_id", None) is not None:
+                        club_nat_map[cuid] = int(c.nation_id)
+                    if getattr(c, "reputation", None) is not None:
+                        club_rep_map[cuid] = int(c.reputation)
+                    gv_c = _club_gender_value(c)
+                    if gv_c is not None:
+                        club_gender_map[cuid] = int(gv_c)
+                    pc_name = str(getattr(c, "parent_club_name", "") or "").strip()
+                    if pc_name:
+                        extras_by_club.setdefault(cuid, {})["parent_club"] = pc_name
+                    lp_raw = getattr(c, "last_league_position", None)
+                    if lp_raw is not None and 1 <= int(lp_raw) <= 200:
+                        extras_by_club.setdefault(cuid, {})["last_pos"] = int(lp_raw)
+
+                # Build clean reputation-ranked fallback names per (nation, is_women) so women's divisions never shift men's tiers
+                cid_members_all: dict[int, set[int]] = {}
+                for cuid_s, div_cid in status_div_by_club.items():
+                    cid_members_all.setdefault(div_cid, set()).add(cuid_s)
+
+                unnamed_cid_labels: dict[int, str] = {}
+                cid_dominant_nat: dict[int, int] = {}
+                try:
+                    nat_divs: dict[tuple[int, bool], list[tuple[float, int, int, bool]]] = {}
+                    for div_cid, mset in cid_members_all.items():
+                        if len(mset) < 4:
+                            continue
+                        db_id = comp_db_by_cid.get(div_cid)
+                        if db_id is not None and db_id in _CONTINENTAL_COMP_DB_IDS:
+                            continue
+                        nat_counts: dict[int, int] = {}
+                        reps_sum = 0
+                        reps_n = 0
+                        women_cnt = 0
+                        for mcu in mset:
+                            nid = club_nat_map.get(mcu)
+                            if nid is not None:
+                                nat_counts[nid] = nat_counts.get(nid, 0) + 1
+                            rv = club_rep_map.get(mcu)
+                            if rv is not None and rv > 0:
+                                reps_sum += rv
+                                reps_n += 1
+                            if club_gender_map.get(mcu) == 1:
+                                women_cnt += 1
+                        if not nat_counts:
+                            continue
+                        top_nid, top_cnt = max(nat_counts.items(), key=lambda kv: kv[1])
+                        if top_cnt * 2 < len(mset):
+                            continue
+                        cid_dominant_nat[div_cid] = top_nid
+                        avg_rep = (reps_sum / reps_n) if reps_n > 0 else 0.0
+                        is_named = bool(db_id is not None and db_id in COMPETITION_DB_NAMES)
+                        is_women = women_cnt * 2 > len(mset)
+                        nat_divs.setdefault((top_nid, is_women), []).append((avg_rep, len(mset), div_cid, is_named))
+                    used_unnamed_labels: set[str] = set()
+                    for (top_nid, is_women), dlist in sorted(nat_divs.items()):
+                        nat_lbl, _ = _resolve_nat_name(top_nid)
+                        if not nat_lbl:
+                            continue
+                        dlist.sort(key=lambda x: (-x[0], -x[1], x[2]))
+                        tier_i = 0
+                        for _ar, _cnt, div_cid, is_named in dlist:
+                            tier_i += 1
+                            if not is_named:
+                                while True:
+                                    cand = (
+                                        f"{nat_lbl} Women's Division {tier_i}"
+                                        if is_women
+                                        else f"{nat_lbl} Division {tier_i}"
+                                    )
+                                    if cand not in used_unnamed_labels:
+                                        used_unnamed_labels.add(cand)
+                                        unnamed_cid_labels[div_cid] = cand
+                                        break
+                                    tier_i += 1
+                except Exception:
+                    unnamed_cid_labels = {}
+
                 try:
                     def _league_label(cid: int, member_clubs: Iterable[int]) -> str | None:
                         db_id = comp_db_by_cid.get(cid)
@@ -2435,6 +2910,9 @@ def build_clubs_meta_blob(
                             known = COMPETITION_DB_NAMES.get(db_id)
                             if known:
                                 return known
+                        pre = unnamed_cid_labels.get(cid)
+                        if pre:
+                            return pre
                         nat_counts: dict[int, int] = {}
                         for mcu in member_clubs:
                             nid = club_nat_map.get(mcu)
@@ -2461,7 +2939,6 @@ def build_clubs_meta_blob(
                             sy = int(getattr(fx, "season_start_year", 0) or 0)
                             hs = getattr(fx, "home_team_slot", 0)
                             aws = getattr(fx, "away_team_slot", 0)
-                            # Skip youth/reserve matches (team_slot != 0)
                             if (hs is not None and int(hs) != 0) or (aws is not None and int(aws) != 0):
                                 continue
                             m = comp_by_season.setdefault((ci_i, sy), {})
@@ -2472,8 +2949,6 @@ def build_clubs_meta_blob(
                     except Exception:
                         pass
 
-                    # Pick one active senior domestic season per competition (>= 8 clubs and avg >= 10 games/club),
-                    # preferring latest active season sy <= clock_year so a single future-season fixture never drops current season!
                     best_season_per_comp: dict[int, tuple[tuple[int, int, int], dict[int, int]]] = {}
                     for (ci_i, sy), cmap in comp_by_season.items():
                         n_c = len(cmap)
@@ -2503,15 +2978,15 @@ def build_clubs_meta_blob(
                     for cu_i, (_gc, ci_i, lbl) in club_best_league.items():
                         league_by_club[cu_i] = (lbl, -1, _LIVE_PTS_NONE)
                         club_best_cid[cu_i] = ci_i
+                        loaded_league_clubs.add(cu_i)
 
-                    # Enrich with live league_tables positions & points (prefer most progressed/complete senior table!)
+                    # Enrich with live league_tables positions & points (loaded leagues)
                     live_table_rank: dict[int, tuple[int, int]] = {}
                     try:
                         for lt in save.league_tables():
                             rows = getattr(lt, "rows", ()) or ()
                             if len(rows) < 6:
                                 continue
-                            # Filter strictly to senior rows (team_slot == 0)
                             sr_rows = [
                                 r for r in rows
                                 if getattr(r, "club_uid", None) is not None
@@ -2521,7 +2996,6 @@ def build_clubs_meta_blob(
                                 continue
                             cid_raw = getattr(lt, "competition_id", None)
                             cid_i = int(cid_raw) if cid_raw is not None else -1
-                            # Always reject continental/international competitions even when competition_name is populated
                             if cid_i >= 0 and comp_db_by_cid.get(cid_i) in _CONTINENTAL_COMP_DB_IDS:
                                 continue
                             member_cuids = [int(r.club_uid) for r in sr_rows]
@@ -2540,7 +3014,6 @@ def build_clubs_meta_blob(
                                 pts_v = max(-32767, min(32767, int(pts_raw))) if (pos_v > 0 and pts_raw is not None) else _LIVE_PTS_NONE
                                 existing = league_by_club.get(cu_i)
                                 if existing is not None:
-                                    # Stamp/upgrade live pos/pts only when table matches the club's senior domestic league
                                     if cid_i >= 0 and club_best_cid.get(cu_i) == cid_i and pos_v > 0:
                                         prev_rk = live_table_rank.get(cu_i)
                                         if prev_rk is None or t_rank >= prev_rk:
@@ -2548,26 +3021,47 @@ def build_clubs_meta_blob(
                                             live_table_rank[cu_i] = t_rank
                                 elif len(sr_rows) >= 8:
                                     league_by_club[cu_i] = (lbl, pos_v, pts_v)
+                                    loaded_league_clubs.add(cu_i)
                                     if cid_i >= 0:
                                         club_best_cid[cu_i] = cid_i
                                     if pos_v > 0:
                                         live_table_rank[cu_i] = t_rank
                     except Exception:
                         pass
+
+                    # 4b. Fill ALL unloaded clubs' real domestic divisions from Team table + 13!
+                    for cu_i, div_cid in status_div_by_club.items():
+                        if cu_i in league_by_club:
+                            continue
+                        mset = cid_members_all.get(div_cid)
+                        if not mset or len(mset) < 4:
+                            continue
+                        dom_nid = cid_dominant_nat.get(div_cid)
+                        club_nid = club_nat_map.get(cu_i)
+                        if dom_nid is not None and club_nid is not None and club_nid != dom_nid:
+                            continue
+                        lbl = _league_label(div_cid, mset)
+                        if lbl:
+                            league_by_club[cu_i] = (lbl, -1, _LIVE_PTS_NONE)
                 except Exception:
                     pass
 
             if ctx is not None:
-                from fmsave.readers._common import GAME_DB_SECTION
-
-                if getattr(ctx, "_competition_names", None) is None:
-                    try:
-                        ctx._competition_names = {}
-                    except Exception:
-                        pass
-                # Hold ONE single game_db section loan across ALL steps (no 4x re-decompression!)
-                with ctx.section(GAME_DB_SECTION) as game_db:
-                    _extract_all(game_db)
+                try:
+                    from fmsave.readers._common import GAME_DB_SECTION
+                except Exception:
+                    GAME_DB_SECTION = None
+                if GAME_DB_SECTION is not None:
+                    if getattr(ctx, "_competition_names", None) is None:
+                        try:
+                            ctx._competition_names = {}
+                        except Exception:
+                            pass
+                    # Hold ONE single game_db section loan across ALL steps (no 4x re-decompression!)
+                    with ctx.section(GAME_DB_SECTION) as game_db:
+                        _extract_all(game_db)
+                else:
+                    _extract_all(None)
             else:
                 _extract_all(None)
 
@@ -2626,7 +3120,7 @@ def build_clubs_meta_blob(
 
                 flags_b = (
                     (1 if is_managed else 0)
-                    | (2 if (lg_name or bal != i64_min) else 0)
+                    | (2 if (cuid in loaded_league_clubs or bal != i64_min) else 0)
                     | (4 if is_human else 0)
                 )
                 bg_rgb, fg_rgb = colors_by_club.get(cuid, (_CLUB_COLOR_NONE, _CLUB_COLOR_NONE))
@@ -2642,7 +3136,24 @@ def build_clubs_meta_blob(
                 parts.append(_pstr(lg_name))
                 parts.append(_pstr(mgr_name))
 
-            return b"".join(parts)
+            return b"".join(parts), extras_by_club
+
+
+def build_clubs_meta_blob(
+    path: Path | None,
+    expected_source_key: str,
+    *,
+    managed_club_uid: int | None = None,
+    reader: Any = core_analyze.fmsave,
+) -> bytes:
+    """Backwards-compatible wrapper returning packed Rust ClubMetaBlock bytes."""
+    blob, _extras = build_clubs_meta_and_extras(
+        path,
+        expected_source_key,
+        managed_club_uid=managed_club_uid,
+        reader=reader,
+    )
+    return blob
 
 
 def attach_clubs_meta_to_store(
@@ -2688,7 +3199,8 @@ def main(args: list[str]) -> int:
         raw_out.write(blob)
         raw_out.flush()
         return 0
-    if args and args[0] == "--clubs-meta-pipe" and len(args) >= 2:
+    if args and args[0] in ("--clubs-meta-pipe", "--clubs-meta-v2-pipe") and len(args) >= 2:
+        is_v2 = args[0] == "--clubs-meta-v2-pipe"
         sys.dont_write_bytecode = bool(sys.flags.dont_write_bytecode)
         raw_out = sys.stdout.buffer
         sys.stdout = sys.stderr
@@ -2696,6 +3208,7 @@ def main(args: list[str]) -> int:
         exp_key = args[2] if len(args) >= 3 else ""
         mc_raw = args[3] if len(args) >= 4 else "-1"
         mc_uid = int(mc_raw) if (mc_raw.lstrip("-").isdigit() and int(mc_raw) >= 0) else None
+        extras: dict[int, dict[str, Any]] = {}
         if save_p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
             blob = build_fallback_clubs_meta_blob(mc_uid)
         else:
@@ -2705,11 +3218,12 @@ def main(args: list[str]) -> int:
             if exp_key and source_key(save_p, core_analyze.fmsave) != exp_key:
                 print("The save file changed on disk. Reload the save to inspect Clubs.", file=sys.stderr)
                 return 2
-            blob = build_clubs_meta_blob(save_p, exp_key, managed_club_uid=mc_uid, reader=core_analyze.fmsave)
+            blob, extras = build_clubs_meta_and_extras(save_p, exp_key, managed_club_uid=mc_uid, reader=core_analyze.fmsave)
             if not blob:
                 print("Could not extract Clubs metadata from the save file.", file=sys.stderr)
                 return 2
-        raw_out.write(blob)
+        out_bytes = pack_clubs_meta_v2_wire(blob, extras) if is_v2 else blob
+        raw_out.write(out_bytes)
         raw_out.flush()
         return 0
     if args and args[0] == "--check-compat":

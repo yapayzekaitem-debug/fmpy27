@@ -56,12 +56,15 @@ from PySide6.QtWidgets import (
 )
 
 from dwrs import FM_FAMILIARITY_DEGREES, POS_INDEX, familiarity_degree_info
+import analyze as core_analyze
 import bug_stats as _bug_stats
+import stats_engine as _se
 
 from qt_ui.columns import (
     ALL_ATTR_NAMES,
     COL_PRESETS,
     ColDef,
+    NATION_KEY_NAMES,
     PRIVACY_HIDDEN_ATTR_META,
     STRICT_GROUP_BY_MEMBER,
     STRICT_ROLE_GROUPS,
@@ -70,8 +73,10 @@ from qt_ui.columns import (
     format_tooltip_html,
     is_col_hidden_by_privacy,
     is_col_masked_by_privacy,
+    parse_money_bound,
+    qf_fields_to_col_filters,
 )
-from qt_ui.theme import hide_tooltip_if_left, hide_tooltip_now
+from qt_ui.theme import club_columns_icon, hide_tooltip_if_left, hide_tooltip_now, stats_columns_icon
 from setup_helper import (
     DEFAULT_EXPORTS_REL,
     SLIDES_DIR,
@@ -440,6 +445,10 @@ class InstantTipListWidget(QListWidget):
         hide_tooltip_now()
         super().wheelEvent(event)
 
+    def clear(self) -> None:  # type: ignore[override]
+        self._hover_row = -1
+        super().clear()
+
     def leaveEvent(self, event: QEvent) -> None:
         old_row = self._hover_row
         self._hover_row = -1
@@ -453,13 +462,19 @@ class ClickCheckListWidget(InstantTipListWidget):
     """QListWidget with instant hover tips, optional single-click exclusive mode (Ctrl+Click multi / Shift+Click range), and strong color highlight."""
 
     exclusiveSelected = Signal(str)  # emitted when single_click_exclusive plain-clicks a key ("" if deselected)
+    batchToggleFinished = Signal()
 
     def __init__(self, parent: QWidget | None = None, *, single_click_exclusive: bool = False) -> None:
         super().__init__(parent)
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.single_click_exclusive = bool(single_click_exclusive)
         self._last_row: int = -1
+        self._batch_toggling: bool = False
         self.itemChanged.connect(self._style_item)
+
+    def clear(self) -> None:  # type: ignore[override]
+        self._last_row = -1
+        super().clear()
 
     def addItem(self, item: Any) -> None:  # type: ignore[override]
         super().addItem(item)
@@ -544,16 +559,29 @@ class ClickCheckListWidget(InstantTipListWidget):
                     if item.checkState() == Qt.CheckState.Checked
                     else Qt.CheckState.Checked
                 )
-                if is_shift and self._last_row >= 0:
+                if is_shift and 0 <= self._last_row < self.count():
                     lo, hi = sorted((self._last_row, row))
-                    for r in range(lo, hi + 1):
-                        it = self.item(r)
-                        if it is not None and (it.flags() & Qt.ItemFlag.ItemIsUserCheckable):
-                            it.setCheckState(new_state)
+                    targets = [
+                        self.item(r) for r in range(lo, min(hi + 1, self.count()))
+                        if self.item(r) is not None and (self.item(r).flags() & Qt.ItemFlag.ItemIsUserCheckable)
+                    ]
+                    self._batch_toggling = True
+                    try:
+                        for it in targets:
+                            if it is not None:
+                                it.setCheckState(new_state)
+                    finally:
+                        self._batch_toggling = False
+                    self.batchToggleFinished.emit()
                 else:
                     item.setCheckState(new_state)
-                self.setCurrentRow(row)
-                self._last_row = row
+                cnt_after = self.count()
+                if cnt_after > 0:
+                    clamped_row = min(row, cnt_after - 1)
+                    self.setCurrentRow(clamped_row)
+                    self._last_row = clamped_row
+                else:
+                    self._last_row = -1
                 event.accept()
                 return
         super().mousePressEvent(event)
@@ -862,28 +890,40 @@ def _next_familiarity_cycle(current: int | None) -> int | None:
     return None
 
 
-def parse_position_spec_str(raw: str, default_min: int = 15) -> dict[str, int]:
-    """Parse 'ST (C):18,AM (L):12' or legacy 'ST (C),AM (L)' into {canonical_pos: min_1_20}."""
-    out: dict[str, int] = {}
-    dmin = max(1, min(20, int(default_min)))
-    for chunk in str(raw or "").split(","):
-        tok = chunk.strip()
-        if not tok:
-            continue
-        lbl = tok
-        mv = dmin
-        if ":" in tok:
-            left, right = tok.rsplit(":", 1)
-            try:
-                pmin = int(right.strip())
-                if 1 <= pmin <= 20:
-                    lbl = left.strip()
-                    mv = pmin
-            except ValueError:
-                pass
-        if lbl in POS_INDEX:
-            out[lbl] = mv
+_SHORT_TO_CANON_POS: dict[str, str] = {
+    "GK": "GK",
+    "DC": "D (C)",
+    "DL": "D (L)",
+    "DR": "D (R)",
+    "WBL": "WB (L)",
+    "WBR": "WB (R)",
+    "DM": "DM",
+    "MC": "M (C)",
+    "ML": "M (L)",
+    "MR": "M (R)",
+    "AMC": "AM (C)",
+    "AML": "AM (L)",
+    "AMR": "AM (R)",
+    "ST": "ST (C)",
+}
+_CANON_TO_SHORT_POS: dict[str, str] = {v.upper(): k for k, v in _SHORT_TO_CANON_POS.items()}
+
+
+def _parse_stats_shorthand_positions(raw: str) -> set[str]:
+    """Parse shorthand ('DC,ST,AML'), canonical ('D (C):15,ST (C):18'), compact ('D(C):15'), or FM multi-pos ('D (RL)') into _STATS_POS_ORDER codes."""
+    parsed = core_analyze.parse_position_specs(raw, default_min=15)
+    out: set[str] = set()
+    for canon in parsed:
+        sc = _CANON_TO_SHORT_POS.get(canon.upper())
+        if sc:
+            out.add(sc)
     return out
+
+
+def parse_position_spec_str(raw: str, default_min: int = 15) -> dict[str, int]:
+    """Parse 'ST (C):18,AM (L):12', lowercase/compact canonicals, FM multi-positions ('D (RL)', 'AM (RLC)'), or shorthand ('ST,AML') into {canonical_pos: min_1_20}."""
+    parsed = core_analyze.parse_position_specs(raw, default_min=default_min)
+    return {lbl: mv for lbl, mv in parsed.items() if lbl in POS_INDEX}
 
 
 def format_position_spec_str(pos_mins: dict[str, int]) -> str:
@@ -1568,7 +1608,9 @@ class QuickFiltersDialog(QDialog):
         self.currency = currency
         self.height_unit = str(height_unit or "cm")
         self._scope = scope
+        self._scope_locked: bool = str(scope or "").strip().lower() == "shortlist"
         self._pos_str = pos_str
+        self._suppress_summary: bool = False
         self._selected_skill_ids: list[int] = [
             int(str(x)) for x in (adv_filters.get("skill_ids") or [])
             if not isinstance(x, bool) and str(x).isascii() and str(x).isdigit()
@@ -1772,9 +1814,9 @@ class QuickFiltersDialog(QDialog):
 
         self.cb_gender = QComboBox(c2)
         self.cb_gender.addItem("Exclude Women (Default)", "exclude_women")
+        self.cb_gender.addItem("All Players", "all")
         self.cb_gender.addItem("Men Only", "men")
         self.cb_gender.addItem("Women Only", "women")
-        self.cb_gender.addItem("All Players (Men & Women)", "all")
 
         g2.setColumnStretch(1, 1)
         g2.setColumnStretch(3, 1)
@@ -1957,17 +1999,25 @@ class QuickFiltersDialog(QDialog):
                     any_vis = True
             cat_lbl.setVisible(any_vis)
 
+    def _is_valid_qf_bound(self, fk: str, raw: str) -> bool:
+        s = str(raw or "").strip()
+        if not s:
+            return False
+        return bool(qf_fields_to_col_filters({fk: s}, currency=self.currency, eur_rate=1.18, height_unit=self.height_unit))
+
     def _collect_active_summary_items(self) -> list[str]:
         items: list[str] = []
         if self._scope == "my_club":
             items.append("Scope: My Club")
-        if self._pos_str.strip():
+        if self._pos_str.strip() and core_analyze.parse_position_specs(self._pos_str):
             items.append(f"Pos: {self._pos_str.strip()}")
         for lbl, k_min, k_max in self._field_groups:
             le_lo = self._fields.get(k_min)
             le_hi = self._fields.get(k_max)
-            lo = le_lo.text().strip() if (le_lo is not None and le_lo.isEnabled()) else ""
-            hi = le_hi.text().strip() if (le_hi is not None and le_hi.isEnabled()) else ""
+            lo_raw = le_lo.text().strip() if (le_lo is not None and le_lo.isEnabled()) else ""
+            hi_raw = le_hi.text().strip() if (le_hi is not None and le_hi.isEnabled()) else ""
+            lo = lo_raw if (lo_raw and self._is_valid_qf_bound(k_min, lo_raw)) else ""
+            hi = hi_raw if (hi_raw and self._is_valid_qf_bound(k_max, hi_raw)) else ""
             if lo and hi:
                 items.append(f"{lbl}: {lo}–{hi}")
             elif lo:
@@ -2015,7 +2065,7 @@ class QuickFiltersDialog(QDialog):
         return items
 
     def _update_active_summary(self, *_args: Any) -> None:
-        if not hasattr(self, "lbl_active_filters"):
+        if self._suppress_summary or not hasattr(self, "lbl_active_filters"):
             return
         items = self._collect_active_summary_items()
         if not items:
@@ -2043,28 +2093,36 @@ class QuickFiltersDialog(QDialog):
             if cb.itemData(i) == val:
                 cb.setCurrentIndex(i)
                 return
+        if cb.count() > 0:
+            cb.setCurrentIndex(0)
 
     def _load_values(self, adv: dict[str, Any], fields: dict[str, str]) -> None:
-        for k, le in self._fields.items():
-            if not le.isEnabled():
-                le.clear()
-            else:
-                raw_v = fields.get(k)
-                le.setText("" if raw_v is None else str(raw_v))
-        self.chk_free.setChecked(bool(adv.get("free_transfer", False)))
-        self._set_combo(self.cb_loan, str(adv.get("loan_mode") or ""))
-        self._set_combo(self.cb_expiry, str(adv.get("contract_expiry") or ""))
-        self._set_combo(self.cb_foot, str(adv.get("foot_mode") or "") if self.cb_foot.isEnabled() else "")
-        self._set_combo(self.cb_hg, str(adv.get("hg_mode") or ""))
-        self._set_combo(self.cb_eu, str(adv.get("eu_mode") or ""))
-        self._set_combo(self.cb_rc_mode, str(adv.get("release_clause_mode") or ""))
-        self._set_combo(self.cb_gender, str(adv.get("gender_mode") or "exclude_women"))
-        self._set_combo(self.cb_skill_mode, str(adv.get("skill_mode") or "all"))
-        self._selected_skill_ids = [
-            int(str(x)) for x in (adv.get("skill_ids") or [])
-            if not isinstance(x, bool) and str(x).isascii() and str(x).isdigit()
-        ]
-        self._update_skills_btn()
+        self._suppress_summary = True
+        try:
+            adv_d = adv if isinstance(adv, dict) else {}
+            fld_d = fields if isinstance(fields, dict) else {}
+            for k, le in self._fields.items():
+                if not le.isEnabled():
+                    le.clear()
+                else:
+                    raw_v = fld_d.get(k)
+                    le.setText("" if (raw_v is None or isinstance(raw_v, bool)) else str(raw_v))
+            self.chk_free.setChecked(bool(adv_d.get("free_transfer", False)))
+            self._set_combo(self.cb_loan, str(adv_d.get("loan_mode") or ""))
+            self._set_combo(self.cb_expiry, str(adv_d.get("contract_expiry") or ""))
+            self._set_combo(self.cb_foot, str(adv_d.get("foot_mode") or "") if self.cb_foot.isEnabled() else "")
+            self._set_combo(self.cb_hg, str(adv_d.get("hg_mode") or ""))
+            self._set_combo(self.cb_eu, str(adv_d.get("eu_mode") or ""))
+            self._set_combo(self.cb_rc_mode, str(adv_d.get("release_clause_mode") or ""))
+            self._set_combo(self.cb_gender, str(adv_d.get("gender_mode") or "exclude_women"))
+            self._set_combo(self.cb_skill_mode, str(adv_d.get("skill_mode") or "all"))
+            self._selected_skill_ids = [
+                int(str(x)) for x in (adv_d.get("skill_ids") or [])
+                if not isinstance(x, bool) and str(x).isascii() and str(x).isdigit()
+            ]
+            self._update_skills_btn()
+        finally:
+            self._suppress_summary = False
         self._update_active_summary()
 
     def _update_skills_btn(self) -> None:
@@ -2097,6 +2155,8 @@ class QuickFiltersDialog(QDialog):
         if hidden or masked:
             le_min.setEnabled(False)
             le_max.setEnabled(False)
+            le_min.clear()
+            le_max.clear()
             ph = "Hidden" if hidden else "Masked"
             le_min.setPlaceholderText(ph)
             le_max.setPlaceholderText(ph)
@@ -2121,6 +2181,8 @@ class QuickFiltersDialog(QDialog):
         if hasattr(self, "cb_foot"):
             foot_masked = is_col_masked_by_privacy("left_foot", self.privacy, self._scope)
             self.cb_foot.setEnabled(not foot_masked)
+            if foot_masked:
+                self._set_combo(self.cb_foot, "")
             self.cb_foot.setToolTip(
                 "Disabled while Attribute Masking is active for external players (switch scope to My Club or adjust Settings → Privacy)."
                 if foot_masked
@@ -2128,49 +2190,59 @@ class QuickFiltersDialog(QDialog):
             )
 
     def _apply_spec(self, key: str) -> None:
-        for le in self._fields.values():
-            le.clear()
-        self.chk_free.setChecked(False)
-        self._set_combo(self.cb_loan, "")
-        self._set_combo(self.cb_expiry, "")
-        self._set_combo(self.cb_foot, "")
-        self._set_combo(self.cb_hg, "")
-        self._set_combo(self.cb_eu, "")
-        self._set_combo(self.cb_rc_mode, "")
-        self._set_combo(self.cb_gender, "exclude_women")
-        self._set_combo(self.cb_skill_mode, "all")
-        self._selected_skill_ids = []
-        self._update_skills_btn()
-        if key == "reset":
-            self._pos_str = ""
-            self._scope = "all"
-            self._refresh_privacy_field_states()
-        elif key == "wonderkid":
-            self._fields["age_max"].setText("21")
-            if self._fields["pa_min"].isEnabled():
-                self._fields["pa_min"].setText("145")
-            if self._fields["dev_min"].isEnabled():
-                self._fields["dev_min"].setText("55")
-        elif key == "prime":
-            self._fields["age_min"].setText("22")
-            self._fields["age_max"].setText("28")
-            if self._fields["ca_min"].isEnabled():
-                self._fields["ca_min"].setText("140")
-        elif key == "expiring":
-            self._set_combo(self.cb_expiry, "free_or_6")
-            self._set_combo(self.cb_loan, "exclude")
-        elif key == "physical":
-            if self._fields["pace_min"].isEnabled():
-                self._fields["pace_min"].setText("15")
-            if self._fields["acc_min"].isEnabled():
-                self._fields["acc_min"].setText("15")
+        self._suppress_summary = True
+        try:
+            for le in self._fields.values():
+                le.clear()
+            self.chk_free.setChecked(False)
+            self._set_combo(self.cb_loan, "")
+            self._set_combo(self.cb_expiry, "")
+            self._set_combo(self.cb_foot, "")
+            self._set_combo(self.cb_hg, "")
+            self._set_combo(self.cb_eu, "")
+            self._set_combo(self.cb_rc_mode, "")
+            self._set_combo(self.cb_gender, "exclude_women")
+            self._set_combo(self.cb_skill_mode, "all")
+            self._selected_skill_ids = []
+            self._update_skills_btn()
+            if key == "reset":
+                self._pos_str = ""
+                if not self._scope_locked:
+                    self._scope = "all"
+                self._refresh_privacy_field_states()
+            elif key == "wonderkid":
+                self._fields["age_max"].setText("21")
+                if self._fields["pa_min"].isEnabled():
+                    self._fields["pa_min"].setText("145")
+                if self._fields["dev_min"].isEnabled():
+                    self._fields["dev_min"].setText("55")
+            elif key == "prime":
+                self._fields["age_min"].setText("22")
+                self._fields["age_max"].setText("28")
+                if self._fields["ca_min"].isEnabled():
+                    self._fields["ca_min"].setText("140")
+            elif key == "expiring":
+                self._set_combo(self.cb_expiry, "free_or_6")
+                self._set_combo(self.cb_loan, "exclude")
+            elif key == "physical":
+                if self._fields["pace_min"].isEnabled():
+                    self._fields["pace_min"].setText("15")
+                if self._fields["acc_min"].isEnabled():
+                    self._fields["acc_min"].setText("15")
+        finally:
+            self._suppress_summary = False
         self._update_active_summary()
 
-    def _collect_current(self) -> dict[str, Any]:
-        fields = {k: le.text().strip() for k, le in self._fields.items() if le.isEnabled() and le.text().strip()}
-        adv: dict[str, Any] = {
-            "gender_mode": str(self.cb_gender.currentData() or "exclude_women"),
+    def _collect_current(self, *, for_save: bool = False) -> dict[str, Any]:
+        fields = {
+            k: le.text().strip()
+            for k, le in self._fields.items()
+            if le.isEnabled() and le.text().strip() and self._is_valid_qf_bound(k, le.text().strip())
         }
+        gmode = str(self.cb_gender.currentData() or "exclude_women")
+        adv: dict[str, Any] = {}
+        if (not for_save) or gmode != "exclude_women":
+            adv["gender_mode"] = gmode
         if self.chk_free.isChecked():
             adv["free_transfer"] = True
         for key, cb in (
@@ -2189,7 +2261,11 @@ class QuickFiltersDialog(QDialog):
         if self._selected_skill_ids:
             adv["skill_ids"] = list(self._selected_skill_ids)
             adv["skill_mode"] = str(self.cb_skill_mode.currentData() or "all")
-        return {"adv_filters": adv, "fields": fields, "scope": self._scope, "pos": self._pos_str}
+        save_scope = "all" if (for_save and self._scope == "shortlist") else self._scope
+        payload: dict[str, Any] = {"adv_filters": adv, "fields": fields, "scope": save_scope, "pos": self._pos_str}
+        if for_save:
+            payload["source_tab"] = "players"
+        return payload
 
     def _refresh_saved_list(self) -> None:
         self.cb_saved.clear()
@@ -2206,13 +2282,14 @@ class QuickFiltersDialog(QDialog):
             return
         try:
             res = self.state.load_quick_filter(name)
-            data = res.get("filter", {})
-            if data.get("scope") in ("my_club", "all"):
+            data = res.get("filter") if isinstance(res, dict) and isinstance(res.get("filter"), dict) else {}
+            if not self._scope_locked and data.get("scope") in ("my_club", "all"):
                 self._scope = str(data["scope"])
-            if "pos" in data:
-                self._pos_str = str(data.get("pos") or "")
+            self._pos_str = str(data.get("pos") or "")
             self._refresh_privacy_field_states()
-            self._load_values(data.get("adv_filters", {}), data.get("fields", {}))
+            adv_d = data.get("adv_filters") if isinstance(data.get("adv_filters"), dict) else {}
+            fld_d = data.get("fields") if isinstance(data.get("fields"), dict) else {}
+            self._load_values(adv_d, fld_d)
         except Exception as exc:
             QMessageBox.warning(self, "Load Failed", str(exc))
 
@@ -2222,7 +2299,7 @@ class QuickFiltersDialog(QDialog):
         if not ok or not name.strip():
             return
         try:
-            res = self.state.save_quick_filter(name.strip(), self._collect_current(), overwrite=True)
+            res = self.state.save_quick_filter(name.strip(), self._collect_current(for_save=True), overwrite=True)
             saved_name = str((res or {}).get("name") or name.strip())
             self._refresh_saved_list()
             for i in range(self.cb_saved.count()):
@@ -2243,7 +2320,12 @@ class QuickFiltersDialog(QDialog):
             res = self.state.rename_quick_filter(old, new.strip(), overwrite=False)
             if not res.get("ok"):
                 QMessageBox.warning(self, "Rename Failed", str(res.get("error") or "Already exists."))
+            renamed_to = str(res.get("name") or new.strip()) if res.get("ok") else old
             self._refresh_saved_list()
+            for i in range(self.cb_saved.count()):
+                if self.cb_saved.itemData(i) == renamed_to:
+                    self.cb_saved.setCurrentIndex(i)
+                    break
         except Exception as exc:
             QMessageBox.warning(self, "Rename Failed", str(exc))
 
@@ -2252,6 +2334,1662 @@ class QuickFiltersDialog(QDialog):
         if not name:
             return
         if QMessageBox.question(self, "Delete Quick Filter", f"Delete saved quick filter '{name}'?") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.state.delete_quick_filter(name)
+            self._refresh_saved_list()
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+
+    def _accept_filters(self) -> None:
+        self._result_data = self._collect_current()
+        self.accept()
+
+    def result_payload(self) -> dict[str, Any] | None:
+        return self._result_data
+
+
+_STATS_PRESSURE_KEYS = frozenset({"press_att_p90", "press_comp_p90", "press_pct"})
+_STATS_POS_ORDER: tuple[str, ...] = (
+    "GK", "DC", "DL", "DR", "WBL", "WBR", "DM", "MC", "ML", "MR", "AMC", "AML", "AMR", "ST",
+)
+_STATS_POS_BUCKETS: dict[str, tuple[str, ...]] = {
+    "DEF": ("DC", "DL", "DR", "WBL", "WBR"),
+    "MID": ("DM", "MC", "ML", "MR", "AMC"),
+    "FWD": ("AML", "AMR", "ST"),
+}
+
+
+_STATS_SIGNED_KEYS = frozenset({"xg_overperf", "xa_overperf", "poss_net_p90", "xg_prev_p90"})
+
+
+def _qf_str_bound(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    return str(val).strip()
+
+
+def _stat_is_blocked_for_stats_filter(stat_key: str, privacy: dict[str, Any], *, scope: str = "all") -> tuple[bool, str]:
+    """Return (blocked, placeholder_reason) for a stat_engine key under active privacy / archived-season rules.
+
+    Note: stats_query_table enforces Fog-of-War globally (full-cohort percentiles cannot unmask external players),
+    so masked stat keys stay blocked in Tab 1/Tab 2 regardless of club scope (own-club raw attributes remain
+    available in Tab 3/Tab 4 via resolve_quick_filter_uids).
+    """
+    _ = scope
+    if stat_key in _STATS_PRESSURE_KEYS and privacy.get("_hide_pressures"):
+        return True, "Archive N/A"
+    if stat_key == "ca" and privacy.get("hide_ca"):
+        return True, "Hidden"
+    if stat_key == "pa" and privacy.get("hide_pa"):
+        return True, "Hidden"
+    if stat_key == "proj_ca" and privacy.get("hide_proj_ca"):
+        return True, "Hidden"
+    if stat_key == "dev_pct" and privacy.get("hide_dev_pct"):
+        return True, "Hidden"
+    mask_mode = str(privacy.get("attribute_masking_mode") or "off").strip().lower()
+    if mask_mode != "off":
+        if stat_key in ("pace", "acc", "sta", "jmp"):
+            return True, "Masked"
+        if privacy.get("mask_hide_unscouted_ratings") and stat_key in ("best_ip_score", "best_oop_score"):
+            return True, "Masked"
+    return False, ""
+
+
+class ExpandedStatisticsFiltersDialog(QDialog):
+    """Comprehensive 4-tab Statistics Filters dialog: Match Stats (72), Percentile Ranks (85), Profile/Club/Contract, and All 60 Attributes."""
+
+    def __init__(
+        self,
+        state: Any,
+        *,
+        adv_filters: dict[str, Any],
+        qf_fields: dict[str, str],
+        stat_filters: dict[str, dict[str, str]],
+        stat_pct_filters: dict[str, dict[str, str]],
+        scope: str,
+        pos_str: str,
+        club_text: str = "",
+        nation_codes: list[str] | None = None,
+        skills_catalog: list[dict[str, Any]],
+        privacy: dict[str, Any],
+        currency: str,
+        height_unit: str = "cm",
+        season_label: str = "Current Season",
+        min_mins: int = 270,
+        vs_same_pos: bool = True,
+        has_match_stats: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Expanded Statistics Filters")
+        screen = parent.screen() if parent is not None else None
+        if screen is not None:
+            av = screen.availableGeometry()
+            self.resize(min(1140, av.width() - 40), min(740, av.height() - 48))
+        else:
+            self.resize(1100, 720)
+        self.state = state
+        self.privacy = dict(privacy or {})
+        self.skills_catalog = list(skills_catalog or [])
+        self.currency = currency
+        self.height_unit = str(height_unit or "cm")
+        self._season_label = str(season_label or "Current Season")
+        self._min_mins = max(0, int(min_mins))
+        self._vs_same_pos = bool(vs_same_pos)
+        self._has_match_stats = bool(has_match_stats)
+        self._scope = str(scope) if scope in ("my_club", "all") else "all"
+        self._selected_positions: set[str] = _parse_stats_shorthand_positions(pos_str)
+        self._selected_nations: list[str] = sorted({
+            str(x).strip().upper() for x in (nation_codes or []) if str(x).strip()
+        })
+        self._club_text_init = str(club_text or "").strip()
+        self._selected_skill_ids: list[int] = [
+            int(str(x)) for x in (adv_filters.get("skill_ids") or [])
+            if not isinstance(x, bool) and str(x).isascii() and str(x).isdigit()
+        ]
+        self._skill_name_by_id: dict[int, str] = {
+            int(str(s["id"])): str(s.get("name") or s["id"])
+            for s in self.skills_catalog
+            if not isinstance(s.get("id", ""), bool) and str(s.get("id", "")).isascii() and str(s.get("id", "")).isdigit()
+        }
+
+        self._fields: dict[str, QLineEdit] = {}
+        self._field_groups: list[tuple[str, str, str]] = []
+        self._range_pairs: list[tuple[QLineEdit, QLineEdit, str | None, str, str]] = []
+        self._stat_raw_inputs: dict[str, tuple[QLineEdit, QLineEdit]] = {}
+        self._stat_pct_inputs: dict[str, tuple[QLineEdit, QLineEdit]] = {}
+        self._stat_raw_cards: list[tuple[str, QFrame, list[tuple[str, str, QWidget]]]] = []
+        self._stat_pct_cards: list[tuple[str, QFrame, list[tuple[str, str, QWidget]]]] = []
+        self._raw_group_filter: str = "All"
+        self._pct_group_filter: str = "All"
+        self._suppress_summary: bool = False
+        self._result_data: dict[str, Any] | None = None
+
+        self._build_ui()
+        self._refresh_privacy_field_states()
+        self._load_all_values(adv_filters, qf_fields, stat_filters, stat_pct_filters, self._club_text_init, self._selected_nations)
+        self._refresh_saved_list()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
+
+        # ── Top Saved Presets Bar ──
+        sbar = QFrame(self)
+        sbar.setObjectName("Card")
+        sl = QHBoxLayout(sbar)
+        sl.setContentsMargins(10, 6, 10, 6)
+        sl.setSpacing(6)
+        sl.addWidget(QLabel("Saved Filter Presets:", sbar))
+        self.cb_saved = QComboBox(sbar)
+        self.cb_saved.setMinimumWidth(210)
+        sl.addWidget(self.cb_saved, 1)
+        b_load = QPushButton("Load", sbar)
+        b_save = QPushButton("Save…", sbar)
+        b_save.setProperty("variant", "primary")
+        b_ren = QPushButton("Rename…", sbar)
+        b_del = QPushButton("Delete", sbar)
+        b_del.setProperty("variant", "danger")
+        b_load.clicked.connect(self._load_saved_qf)
+        b_save.clicked.connect(self._save_qf)
+        b_ren.clicked.connect(self._rename_qf)
+        b_del.clicked.connect(self._delete_qf)
+        for b in (b_load, b_save, b_ren, b_del):
+            sl.addWidget(b)
+        root.addWidget(sbar)
+
+        # ── One-Click Statistical Scouting Presets (2 compact rows so minSizeHint stays <= 860px at any zoom) ──
+        pgrid = QGridLayout()
+        pgrid.setContentsMargins(0, 0, 0, 0)
+        pgrid.setHorizontalSpacing(5)
+        pgrid.setVerticalSpacing(4)
+        lbl_sp = QLabel("Stat Presets:", self)
+        lbl_sp.setObjectName("MutedLabel")
+        pgrid.addWidget(lbl_sp, 0, 0, 2, 1, Qt.AlignmentFlag.AlignVCenter)
+        _stat_presets = (
+            ("Clinical Finisher", "finisher", "G/90 ≥ 0.45 · xG/90 ≥ 0.35 · Conv% ≥ 18 · Goals−xG ≥ 0"),
+            ("Chance Creator", "creator", "Key Pass/90 ≥ 2.0 · xA/90 ≥ 0.25 · Prog Pass/90 ≥ 4.0"),
+            ("Ball-Playing Def", "bpd", "Pass% ≥ 86 · Prog Pass/90 ≥ 4.5 · Aerial% ≥ 60 · Tackles/90 ≥ 1.5"),
+            ("Pressing Machine", "presser", "Press/90 ≥ 18 (current) · Tackles/90 ≥ 2.0 · Int/90 ≥ 1.5 · Poss Won/90 ≥ 6.0"),
+            ("Elite Dribbler", "dribbler", "Dribbles/90 ≥ 3.0 · OP Key Pass/90 ≥ 1.5 · xG+xA/90 ≥ 0.45"),
+            ("Shot-Stopping GK", "gk", "GK · Save% ≥ 76 · xG Prevented/90 ≥ 0.10 · Goals Allowed/90 ≤ 1.10"),
+            ("Top 15% All-Round", "top15", "Percentiles: Avg Rating ≥ 85th · xG+xA/90 ≥ 80th · Pass% ≥ 75th"),
+            ("Wonderkids (U21)", "wonderkid", "Age ≤ 21 · PA ≥ 145 · Dev% ≥ 55 (when unhidden)"),
+        )
+        for idx_p, (lbl, pkey, tip) in enumerate(_stat_presets):
+            b = QPushButton(lbl.replace("&", "&&"), self)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, k=pkey: self._apply_preset(k))
+            pgrid.addWidget(b, idx_p // 4, 1 + (idx_p % 4))
+        for ci_p in (1, 2, 3, 4):
+            pgrid.setColumnStretch(ci_p, 1)
+        root.addLayout(pgrid)
+
+        # ── 4-Tab Workspace ──
+        self.tabs = QTabWidget(self)
+        root.addWidget(self.tabs, 1)
+
+        # Helper for compact paired Min – Max inputs (for Profile & Attributes tabs)
+        def _make_range_pair(
+            parent_w: QWidget,
+            k_min: str,
+            k_max: str,
+            *,
+            summary_label: str = "",
+            priv_col: str | None = None,
+            ph_min: str = "Min",
+            ph_max: str = "Max",
+        ) -> QWidget:
+            wrap = QWidget(parent_w)
+            hl = QHBoxLayout(wrap)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(4)
+            le_min = QLineEdit(wrap)
+            le_max = QLineEdit(wrap)
+            le_min.setMinimumWidth(46)
+            le_max.setMinimumWidth(46)
+            le_min.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            le_max.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._range_pairs.append((le_min, le_max, priv_col, ph_min, ph_max))
+            self._apply_range_pair_privacy(le_min, le_max, priv_col, ph_min, ph_max)
+            dash = QLabel("–", wrap)
+            dash.setObjectName("MutedLabel")
+            hl.addWidget(le_min, 1)
+            hl.addWidget(dash)
+            hl.addWidget(le_max, 1)
+            self._fields[k_min] = le_min
+            self._fields[k_max] = le_max
+            self._field_groups.append((summary_label or k_min, k_min, k_max))
+            le_min.textChanged.connect(self._update_active_summary)
+            le_max.textChanged.connect(self._update_active_summary)
+            return wrap
+
+        # ══════════════════════════════════════════════════════════════
+        # TAB 1: Match Statistics (All 72 Raw Match & Derived Stats)
+        # ══════════════════════════════════════════════════════════════
+        tab_raw = QWidget(self.tabs)
+        tr_lay = QVBoxLayout(tab_raw)
+        tr_lay.setContentsMargins(8, 8, 8, 6)
+        tr_lay.setSpacing(7)
+
+        raw_bar = QHBoxLayout()
+        raw_bar.setSpacing(6)
+        self.le_raw_search = QLineEdit(tab_raw)
+        self.le_raw_search.setPlaceholderText("Search match stats (e.g. xG, Tackles, Pressures, Save %, Cross, Distance)…")
+        self.le_raw_search.setMinimumWidth(260)
+        self.le_raw_search.textChanged.connect(self._filter_raw_stat_cards)
+        raw_bar.addWidget(self.le_raw_search, 1)
+
+        ctx_note = QLabel(f"Season: {self._season_label}  ·  Min mins floor: {self._min_mins}", tab_raw)
+        ctx_note.setObjectName("MutedLabel")
+        ctx_note.setToolTip(
+            "Filters apply to the active season. Setting a lower Minutes Played Min here automatically adjusts the toolbar Min mins floor."
+        )
+        raw_bar.addWidget(ctx_note)
+        tr_lay.addLayout(raw_bar)
+
+        raw_pills_grid = QGridLayout()
+        raw_pills_grid.setContentsMargins(0, 0, 0, 0)
+        raw_pills_grid.setHorizontalSpacing(4)
+        raw_pills_grid.setVerticalSpacing(4)
+        self._raw_group_btns: dict[str, QPushButton] = {}
+        raw_groups = ("All", "General", "Attacking", "Passing", "Defending", "Goalkeeping", "Physical", "Derived", "Active Only")
+        for idx_rg, gname in enumerate(raw_groups):
+            gb = QPushButton(gname, tab_raw)
+            gb.setCheckable(True)
+            gb.setChecked(gname == "All")
+            gb.setProperty("variant", "active" if gname == "All" else "")
+            gb.setCursor(Qt.CursorShape.PointingHandCursor)
+            gb.clicked.connect(lambda _c=False, g=gname: self._set_raw_group_filter(g))
+            raw_pills_grid.addWidget(gb, idx_rg // 5, idx_rg % 5)
+            self._raw_group_btns[gname] = gb
+        raw_pills_grid.setColumnStretch(5, 1)
+        tr_lay.addLayout(raw_pills_grid)
+
+        if not self._has_match_stats:
+            no_ms = QLabel(
+                "Note: No match minutes are recorded yet in the active season — you can still configure/save presets or use the Scouting / Profile / Attributes tabs.",
+                tab_raw,
+            )
+            no_ms.setObjectName("HintChip")
+            no_ms.setWordWrap(True)
+            tr_lay.addWidget(no_ms)
+
+        raw_scroll = QScrollArea(tab_raw)
+        raw_scroll.setWidgetResizable(True)
+        raw_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        raw_body = QWidget()
+        raw_body.setMinimumWidth(0)
+        raw_blay = QVBoxLayout(raw_body)
+        raw_blay.setContentsMargins(2, 2, 2, 8)
+        raw_blay.setSpacing(8)
+
+        _signed_keys = _STATS_SIGNED_KEYS
+        for grp in ("General", "Attacking", "Passing", "Defending", "Goalkeeping", "Physical", "Derived"):
+            stats_in_grp = _se.STATS_BY_GROUP.get(grp) or []
+            if not stats_in_grp:
+                continue
+            card = QFrame(raw_body)
+            card.setObjectName("Card")
+            cg = QGridLayout(card)
+            cg.setContentsMargins(10, 8, 10, 10)
+            cg.setHorizontalSpacing(10)
+            cg.setVerticalSpacing(5)
+            ct = QLabel(f"{grp} ({len(stats_in_grp)}) — Min – Max", card)
+            ct.setObjectName("CardTitle")
+            cg.addWidget(ct, 0, 0, 1, 3)
+            for ci in (0, 1, 2):
+                cg.setColumnStretch(ci, 1)
+
+            card_cells: list[tuple[str, str, QWidget]] = []
+            for idx, sd in enumerate(stats_in_grp):
+                cell = QWidget(card)
+                cl = QHBoxLayout(cell)
+                cl.setContentsMargins(0, 0, 0, 0)
+                cl.setSpacing(5)
+                lbl_txt = f"{sd.label} ↓" if not sd.higher_is_better else sd.label
+                lbl = QLabel(lbl_txt + ":", cell)
+                lbl.setObjectName("MutedLabel")
+                lbl.setMinimumWidth(148)
+                lbl.setMaximumWidth(175)
+                tip_parts = [f"{sd.label} ({sd.short})"]
+                if sd.fmt == "pct":
+                    tip_parts.append("Percentage (0–100)")
+                elif sd.key in _signed_keys:
+                    tip_parts.append("Supports negative values (e.g. -2.0 to 3.0)")
+                if not sd.higher_is_better:
+                    tip_parts.append("Lower raw value is better")
+                lbl.setToolTip(" · ".join(tip_parts))
+
+                le_lo = QLineEdit(cell)
+                le_hi = QLineEdit(cell)
+                le_lo.setMinimumWidth(46)
+                le_hi.setMinimumWidth(46)
+                le_lo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                le_hi.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                ph_lo = "-Min" if sd.key in _signed_keys else ("0%" if sd.fmt == "pct" else "Min")
+                ph_hi = "+Max" if sd.key in _signed_keys else ("100%" if sd.fmt == "pct" else "Max")
+                le_lo.setPlaceholderText(ph_lo)
+                le_hi.setPlaceholderText(ph_hi)
+                le_lo.textChanged.connect(self._update_active_summary)
+                le_hi.textChanged.connect(self._update_active_summary)
+                self._stat_raw_inputs[sd.key] = (le_lo, le_hi)
+
+                dash = QLabel("–", cell)
+                dash.setObjectName("MutedLabel")
+                cl.addWidget(lbl)
+                cl.addWidget(le_lo, 1)
+                cl.addWidget(dash)
+                cl.addWidget(le_hi, 1)
+                cg.addWidget(cell, 1 + idx // 3, idx % 3)
+                search_hay = f"{sd.label} {sd.short} {sd.key} {grp}".lower()
+                card_cells.append((sd.key, search_hay, cell))
+
+            raw_blay.addWidget(card)
+            self._stat_raw_cards.append((grp, card, card_cells))
+
+        raw_blay.addStretch(1)
+        raw_scroll.setWidget(raw_body)
+        tr_lay.addWidget(raw_scroll, 1)
+        self.tabs.addTab(tab_raw, "Match Statistics")
+
+        # ══════════════════════════════════════════════════════════════
+        # TAB 2: Percentile Ranks (0–100th Percentile across ALL 85 Stats)
+        # ══════════════════════════════════════════════════════════════
+        tab_pct = QWidget(self.tabs)
+        tp_lay = QVBoxLayout(tab_pct)
+        tp_lay.setContentsMargins(8, 8, 8, 6)
+        tp_lay.setSpacing(7)
+
+        pct_bar = QHBoxLayout()
+        pct_bar.setSpacing(6)
+        self.le_pct_search = QLineEdit(tab_pct)
+        self.le_pct_search.setPlaceholderText("Search percentile stats (e.g. xG, Prog Pass, Pressures, Save %, CA)…")
+        self.le_pct_search.setMinimumWidth(260)
+        self.le_pct_search.textChanged.connect(self._filter_pct_stat_cards)
+        pct_bar.addWidget(self.le_pct_search, 1)
+
+        self.btn_cohort_mode = QPushButton(tab_pct)
+        self.btn_cohort_mode.setCheckable(True)
+        self.btn_cohort_mode.setChecked(self._vs_same_pos)
+        self.btn_cohort_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cohort_mode.setToolTip("Toggle whether percentile thresholds compare players against Same Position or All Players")
+        self.btn_cohort_mode.toggled.connect(self._on_cohort_toggled)
+        self._sync_cohort_btn()
+        pct_bar.addWidget(self.btn_cohort_mode)
+        tp_lay.addLayout(pct_bar)
+
+        pct_hint = QLabel(
+            "Filter by true full-cohort percentile (0–100). Example: Min 80 = Top 20%. Lower-is-better stats (Goals Allowed/90, Poss Lost/90, Cards) are already oriented so 100 = best.",
+            tab_pct,
+        )
+        pct_hint.setObjectName("HintChip")
+        pct_hint.setWordWrap(True)
+        tp_lay.addWidget(pct_hint)
+
+        pct_pills_grid = QGridLayout()
+        pct_pills_grid.setContentsMargins(0, 0, 0, 0)
+        pct_pills_grid.setHorizontalSpacing(4)
+        pct_pills_grid.setVerticalSpacing(4)
+        self._pct_group_btns: dict[str, QPushButton] = {}
+        pct_groups = ("All", "General", "Attacking", "Passing", "Defending", "Goalkeeping", "Physical", "Derived", "Scouting", "Active Only")
+        for idx_pg, gname in enumerate(pct_groups):
+            gb = QPushButton(gname, tab_pct)
+            gb.setCheckable(True)
+            gb.setChecked(gname == "All")
+            gb.setProperty("variant", "active" if gname == "All" else "")
+            gb.setCursor(Qt.CursorShape.PointingHandCursor)
+            gb.clicked.connect(lambda _c=False, g=gname: self._set_pct_group_filter(g))
+            pct_pills_grid.addWidget(gb, idx_pg // 5, idx_pg % 5)
+            self._pct_group_btns[gname] = gb
+        pct_pills_grid.setColumnStretch(5, 1)
+        tp_lay.addLayout(pct_pills_grid)
+
+        pct_scroll = QScrollArea(tab_pct)
+        pct_scroll.setWidgetResizable(True)
+        pct_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        pct_body = QWidget()
+        pct_body.setMinimumWidth(0)
+        pct_blay = QVBoxLayout(pct_body)
+        pct_blay.setContentsMargins(2, 2, 2, 8)
+        pct_blay.setSpacing(8)
+
+        for grp in _se.STAT_GROUPS:
+            stats_in_grp = _se.STATS_BY_GROUP.get(grp) or []
+            if not stats_in_grp:
+                continue
+            card = QFrame(pct_body)
+            card.setObjectName("Card")
+            cg = QGridLayout(card)
+            cg.setContentsMargins(10, 8, 10, 10)
+            cg.setHorizontalSpacing(10)
+            cg.setVerticalSpacing(5)
+            ct = QLabel(f"{grp} Percentiles ({len(stats_in_grp)}) — 0 to 100", card)
+            ct.setObjectName("CardTitle")
+            cg.addWidget(ct, 0, 0, 1, 3)
+            for ci in (0, 1, 2):
+                cg.setColumnStretch(ci, 1)
+
+            card_cells = []
+            for idx, sd in enumerate(stats_in_grp):
+                cell = QWidget(card)
+                cl = QHBoxLayout(cell)
+                cl.setContentsMargins(0, 0, 0, 0)
+                cl.setSpacing(5)
+                lbl = QLabel(sd.label + ":", cell)
+                lbl.setObjectName("MutedLabel")
+                lbl.setMinimumWidth(148)
+                lbl.setMaximumWidth(175)
+                lbl.setToolTip(f"{sd.label} ({sd.short}) — Percentile Rank (0–100, 100 = best)")
+
+                le_lo = QLineEdit(cell)
+                le_hi = QLineEdit(cell)
+                le_lo.setMinimumWidth(44)
+                le_hi.setMinimumWidth(44)
+                le_lo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                le_hi.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                le_lo.setPlaceholderText("Min %")
+                le_hi.setPlaceholderText("Max %")
+                le_lo.textChanged.connect(self._update_active_summary)
+                le_hi.textChanged.connect(self._update_active_summary)
+                self._stat_pct_inputs[sd.key] = (le_lo, le_hi)
+
+                dash = QLabel("–", cell)
+                dash.setObjectName("MutedLabel")
+                cl.addWidget(lbl)
+                cl.addWidget(le_lo, 1)
+                cl.addWidget(dash)
+                cl.addWidget(le_hi, 1)
+                cg.addWidget(cell, 1 + idx // 3, idx % 3)
+                search_hay = f"{sd.label} {sd.short} {sd.key} {grp}".lower()
+                card_cells.append((sd.key, search_hay, cell))
+
+            pct_blay.addWidget(card)
+            self._stat_pct_cards.append((grp, card, card_cells))
+
+        pct_blay.addStretch(1)
+        pct_scroll.setWidget(pct_body)
+        tp_lay.addWidget(pct_scroll, 1)
+        self.tabs.addTab(tab_pct, "Percentile Ranks")
+
+        # ══════════════════════════════════════════════════════════════
+        # TAB 3: Profile, Club, Nationality, Positions & Contract
+        # ══════════════════════════════════════════════════════════════
+        tab_prof = QWidget(self.tabs)
+        tpf_root = QVBoxLayout(tab_prof)
+        tpf_root.setContentsMargins(4, 6, 4, 4)
+        tpf_scroll = QScrollArea(tab_prof)
+        tpf_scroll.setWidgetResizable(True)
+        tpf_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        prof_body = QWidget()
+        prof_body.setMinimumWidth(0)
+        blay = QVBoxLayout(prof_body)
+        blay.setContentsMargins(4, 2, 4, 8)
+        blay.setSpacing(10)
+
+        # Card 0: Squad Scope, Club, Nationality & Positions
+        c0 = QFrame(prof_body)
+        c0.setObjectName("Card")
+        g0 = QGridLayout(c0)
+        g0.setHorizontalSpacing(10)
+        g0.setVerticalSpacing(7)
+        t0 = QLabel("Scope, Club, Nationality & Positions", c0)
+        t0.setObjectName("CardTitle")
+        g0.addWidget(t0, 0, 0, 1, 6)
+
+        self.cb_scope = QComboBox(c0)
+        self.cb_scope.addItem("All Clubs (Full Save)", "all")
+        self.cb_scope.addItem("My Club Only", "my_club")
+        self.cb_scope.currentIndexChanged.connect(self._on_scope_changed)
+
+        self.le_club = QLineEdit(c0)
+        self.le_club.setPlaceholderText("Filter by club name (e.g. Levante, Real Madrid)…")
+        self.le_club.textChanged.connect(self._update_active_summary)
+
+        self.btn_nations = QPushButton("Select Nationalities (Any)", c0)
+        self.btn_nations.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_nations.clicked.connect(self._pick_nations)
+
+        g0.setColumnStretch(1, 1)
+        g0.setColumnStretch(3, 1)
+        g0.setColumnStretch(5, 1)
+        g0.addWidget(QLabel("Club Scope:", c0), 1, 0)
+        g0.addWidget(self.cb_scope, 1, 1)
+        g0.addWidget(QLabel("Club Name:", c0), 1, 2)
+        g0.addWidget(self.le_club, 1, 3)
+        g0.addWidget(QLabel("Nationality:", c0), 1, 4)
+        g0.addWidget(self.btn_nations, 1, 5)
+
+        pos_row_w = QWidget(c0)
+        pos_g = QGridLayout(pos_row_w)
+        pos_g.setContentsMargins(0, 0, 0, 0)
+        pos_g.setHorizontalSpacing(3)
+        pos_g.setVerticalSpacing(4)
+        self._pos_btns: dict[str, QPushButton] = {}
+        for idx_p, pcode in enumerate(_STATS_POS_ORDER):
+            pb = QPushButton(pcode, pos_row_w)
+            pb.setCheckable(True)
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.setMinimumWidth(34)
+            pb.clicked.connect(lambda checked, p=pcode: self._on_pos_pill_toggled(p, checked))
+            pos_g.addWidget(pb, idx_p // 9, idx_p % 9)
+            self._pos_btns[pcode] = pb
+        bkt_start = len(_STATS_POS_ORDER)
+        for bi, bname in enumerate(("DEF", "MID", "FWD")):
+            bb = QPushButton(bname, pos_row_w)
+            bb.setCursor(Qt.CursorShape.PointingHandCursor)
+            bb.setToolTip(f"Toggle all {bname} positions")
+            bb.clicked.connect(lambda _c=False, bn=bname: self._toggle_pos_bucket(bn))
+            pos_g.addWidget(bb, (bkt_start + bi) // 9, (bkt_start + bi) % 9)
+        b_pclr = QPushButton("Clear", pos_row_w)
+        b_pclr.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_pclr.clicked.connect(self._clear_positions)
+        pos_g.addWidget(b_pclr, (bkt_start + 3) // 9, (bkt_start + 3) % 9)
+        pos_g.setColumnStretch(9, 1)
+        g0.addWidget(QLabel("Positions:", c0), 2, 0)
+        g0.addWidget(pos_row_w, 2, 1, 1, 5)
+        blay.addWidget(c0)
+
+        # Card 1: Age, Ability, Role Scores, Reputation & Finances
+        c1 = QFrame(prof_body)
+        c1.setObjectName("Card")
+        g1 = QGridLayout(c1)
+        g1.setHorizontalSpacing(10)
+        g1.setVerticalSpacing(6)
+        t1 = QLabel("Age, Ability, Role Scores, Reputation & Finances (Min – Max)", c1)
+        t1.setObjectName("CardTitle")
+        g1.addWidget(t1, 0, 0, 1, 6)
+
+        ht_lbl = "Height (ft)" if self.height_unit == "ft" else "Height (cm)"
+        ht_ph_min = "6'0\"" if self.height_unit == "ft" else "Min"
+        ht_ph_max = "6'5\"" if self.height_unit == "ft" else "Max"
+        specs1 = [
+            ("age_min", "age_max", "Age", None, "Min", "Max"),
+            ("ca_min", "ca_max", "CA", "ca", "Min", "Max"),
+            ("pa_min", "pa_max", "PA", "pa", "Min", "Max"),
+            ("gap_min", "gap_max", "Gap", "gap", "Min", "Max"),
+            ("dev_min", "dev_max", "Dev%", "dev_pct", "Min", "Max"),
+            ("proj_min", "proj_max", "Proj CA", "proj_ca", "Min", "Max"),
+            ("col:best_ip_score:min", "col:best_ip_score:max", "Best IP Score", "best_ip_score", "Min", "Max"),
+            ("col:best_oop_score:min", "col:best_oop_score:max", "Best OOP Score", "best_oop_score", "Min", "Max"),
+            ("col:caps:min", "col:caps:max", "Int'l Caps", None, "Min", "Max"),
+            ("col:rep_current:min", "col:rep_current:max", "Player Rep", "rep_current", "Min", "Max"),
+            ("col:club_reputation:min", "col:club_reputation:max", "Club Rep", "club_reputation", "Min", "Max"),
+            ("height_min", "height_max", ht_lbl, None, ht_ph_min, ht_ph_max),
+            ("val_min", "val_max", f"Value ({self.currency})", None, "Min", "e.g. 20M"),
+            ("wage_min", "wage_max", f"Wage/yr ({self.currency})", None, "Min", "e.g. 3M"),
+            ("rc_min", "rc_max", f"Rel. Clause ({self.currency})", None, "Min", "e.g. 20M"),
+        ]
+        for ci in (1, 3, 5):
+            g1.setColumnStretch(ci, 1)
+        for idx, (k_min, k_max, label, priv_col, ph_lo, ph_hi) in enumerate(specs1):
+            r_i = 1 + idx // 3
+            c_i = (idx % 3) * 2
+            lbl = QLabel(label + ":", c1)
+            lbl.setObjectName("MutedLabel")
+            g1.addWidget(lbl, r_i, c_i)
+            g1.addWidget(
+                _make_range_pair(
+                    c1, k_min, k_max,
+                    summary_label=label.split(" (")[0],
+                    priv_col=priv_col, ph_min=ph_lo, ph_max=ph_hi,
+                ),
+                r_i, c_i + 1,
+            )
+        blay.addWidget(c1)
+
+        # Card 2: Contract, Loan, Foot, Eligibility, Gender & Special Skills
+        c2 = QFrame(prof_body)
+        c2.setObjectName("Card")
+        g2 = QGridLayout(c2)
+        g2.setHorizontalSpacing(10)
+        g2.setVerticalSpacing(6)
+        t2 = QLabel("Contract, Loan, Foot, Eligibility & Special Skills", c2)
+        t2.setObjectName("CardTitle")
+        g2.addWidget(t2, 0, 0, 1, 4)
+
+        self.chk_free = QCheckBox("Free Transfers Only (Unattached)", c2)
+        self.cb_loan = QComboBox(c2)
+        self.cb_loan.addItem("All Players (Include Loans)", "")
+        self.cb_loan.addItem("Exclude Loaned-Out / External Loans", "exclude")
+        self.cb_loan.addItem("On Loan Only", "only")
+
+        self.cb_expiry = QComboBox(c2)
+        self.cb_expiry.addItem("Any Contract Expiry", "")
+        self.cb_expiry.addItem("Expiring within 6 months", "exp_6")
+        self.cb_expiry.addItem("Expiring within 12 months", "exp_12")
+        self.cb_expiry.addItem("Free or Expiring within 6 months", "free_or_6")
+        self.cb_expiry.addItem("Free or Expiring within 12 months", "free_or_12")
+
+        self.cb_foot = QComboBox(c2)
+        self.cb_foot.addItem("Any Foot", "")
+        self.cb_foot.addItem("Strong Left Foot (15+)", "left")
+        self.cb_foot.addItem("Strong Right Foot (15+)", "right")
+        self.cb_foot.addItem("Either / Both Feet (15+)", "both")
+        self.cb_foot.addItem("Left Dominant", "left_dom")
+        self.cb_foot.addItem("Right Dominant", "right_dom")
+
+        self.cb_hg = QComboBox(c2)
+        self.cb_hg.addItem("Any Homegrown Status", "")
+        self.cb_hg.addItem("Trained in Nation (My Club's Nation)", "nation")
+        self.cb_hg.addItem("Trained at Club (My Club)", "club")
+        self.cb_hg.addItem("Domestic Nationality (My Club's Nation)", "domestic")
+
+        self.cb_eu = QComboBox(c2)
+        self.cb_eu.addItem("Any EU / EEA Status", "")
+        self.cb_eu.addItem("EU National", "eu")
+        self.cb_eu.addItem("EEA / Switzerland National", "eea")
+        self.cb_eu.addItem("Non-EU National", "non_eu")
+
+        self.cb_rc_mode = QComboBox(c2)
+        self.cb_rc_mode.addItem("Any Release Clause", "")
+        self.cb_rc_mode.addItem("Has Release Clause", "has")
+        self.cb_rc_mode.addItem("No Release Clause", "none")
+
+        self.cb_gender = QComboBox(c2)
+        self.cb_gender.addItem("All Players (Default for Stats)", "all")
+        self.cb_gender.addItem("Exclude Women", "exclude_women")
+        self.cb_gender.addItem("Men Only", "men")
+        self.cb_gender.addItem("Women Only", "women")
+
+        g2.setColumnStretch(1, 1)
+        g2.setColumnStretch(3, 1)
+        g2.addWidget(self.chk_free, 1, 0, 1, 2)
+        g2.addWidget(QLabel("Gender Filter:", c2), 1, 2)
+        g2.addWidget(self.cb_gender, 1, 3)
+        g2.addWidget(QLabel("Loan Status:", c2), 2, 0)
+        g2.addWidget(self.cb_loan, 2, 1)
+        g2.addWidget(QLabel("Contract Expiry:", c2), 2, 2)
+        g2.addWidget(self.cb_expiry, 2, 3)
+        g2.addWidget(QLabel("Preferred Foot:", c2), 3, 0)
+        g2.addWidget(self.cb_foot, 3, 1)
+        g2.addWidget(QLabel("Homegrown:", c2), 3, 2)
+        g2.addWidget(self.cb_hg, 3, 3)
+        g2.addWidget(QLabel("EU / EEA:", c2), 4, 0)
+        g2.addWidget(self.cb_eu, 4, 1)
+        g2.addWidget(QLabel("Release Clause:", c2), 4, 2)
+        g2.addWidget(self.cb_rc_mode, 4, 3)
+
+        sk_row = QHBoxLayout()
+        sk_row.setContentsMargins(0, 0, 0, 0)
+        self.btn_skills = QPushButton("Select Special Skills (Any)", c2)
+        self.btn_skills.clicked.connect(self._pick_skills)
+        self.cb_skill_mode = QComboBox(c2)
+        self.cb_skill_mode.addItem("Match ALL selected", "all")
+        self.cb_skill_mode.addItem("Match ANY selected", "any")
+        sk_row.addWidget(self.btn_skills, 1)
+        sk_row.addWidget(self.cb_skill_mode)
+        sk_w = QWidget(c2)
+        sk_w.setLayout(sk_row)
+        g2.addWidget(QLabel("Special Skills:", c2), 5, 0)
+        g2.addWidget(sk_w, 5, 1, 1, 3)
+        blay.addWidget(c2)
+        blay.addStretch(1)
+
+        tpf_scroll.setWidget(prof_body)
+        tpf_root.addWidget(tpf_scroll, 1)
+        self.tabs.addTab(tab_prof, "Profile, Club & Contract")
+
+        # ══════════════════════════════════════════════════════════════
+        # TAB 4: Attributes & Hidden (All 13 Hidden + All 47 Visible)
+        # ══════════════════════════════════════════════════════════════
+        tab_attr = QWidget(self.tabs)
+        ta_root = QVBoxLayout(tab_attr)
+        ta_root.setContentsMargins(4, 6, 4, 4)
+        ta_scroll = QScrollArea(tab_attr)
+        ta_scroll.setWidgetResizable(True)
+        ta_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        attr_body = QWidget()
+        attr_body.setMinimumWidth(0)
+        attr_blay = QVBoxLayout(attr_body)
+        attr_blay.setContentsMargins(4, 2, 4, 8)
+        attr_blay.setSpacing(10)
+
+        c3 = QFrame(attr_body)
+        c3.setObjectName("Card")
+        g3 = QGridLayout(c3)
+        g3.setHorizontalSpacing(10)
+        g3.setVerticalSpacing(5)
+        t3 = QLabel("Hidden & Personality Attributes (All 13 — Min – Max)", c3)
+        t3.setObjectName("CardTitle")
+        g3.addWidget(t3, 0, 0, 1, 6)
+        for ci in (1, 3, 5):
+            g3.setColumnStretch(ci, 1)
+        _hidden_legacy_keys = {
+            "prof": ("prof_min", "prof_max"),
+            "amb": ("amb_min", "amb_max"),
+            "pres": ("pres_min", "pres_max"),
+            "cons": ("cons_min", "cons_max"),
+            "imp_m": ("impm_min", "impm_max"),
+            "inj": ("inj_min", "inj_max"),
+        }
+        for idx, (hkey, hname, _hsub, _hcore) in enumerate(PRIVACY_HIDDEN_ATTR_META):
+            r_i = 1 + idx // 3
+            c_i = (idx % 3) * 2
+            k_min, k_max = _hidden_legacy_keys.get(hkey, (f"col:{hkey}:min", f"col:{hkey}:max"))
+            lbl = QLabel(hname + ":", c3)
+            lbl.setObjectName("MutedLabel")
+            g3.addWidget(lbl, r_i, c_i)
+            g3.addWidget(_make_range_pair(c3, k_min, k_max, summary_label=hname, priv_col=hkey), r_i, c_i + 1)
+        attr_blay.addWidget(c3)
+
+        c4 = QFrame(attr_body)
+        c4.setObjectName("Card")
+        c4_root = QVBoxLayout(c4)
+        c4_root.setContentsMargins(10, 8, 10, 10)
+        c4_root.setSpacing(6)
+        hdr4 = QHBoxLayout()
+        t4 = QLabel("All Player Attributes (All 47 — Min – Max)", c4)
+        t4.setObjectName("CardTitle")
+        self.le_attr_search = QLineEdit(c4)
+        self.le_attr_search.setPlaceholderText("Filter attributes (e.g. Pace, Finishing, Reflexes)…")
+        self.le_attr_search.setMaximumWidth(280)
+        hdr4.addWidget(t4)
+        hdr4.addStretch(1)
+        hdr4.addWidget(self.le_attr_search)
+        c4_root.addLayout(hdr4)
+
+        self._attr_cat_headers: list[tuple[QLabel, list[tuple[str, QWidget]]]] = []
+        _legacy_attr_keys = {
+            "Determination": ("det_min", "det_max"),
+            "Work Rate": ("wor_min", "wor_max"),
+            "Pace": ("pace_min", "pace_max"),
+            "Acceleration": ("acc_min", "acc_max"),
+        }
+        grouped_attrs: dict[str, list[str]] = {"Technical": [], "Mental": ["Determination"], "Physical": [], "Goalkeeping": []}
+        for aname in ALL_ATTR_NAMES:
+            grouped_attrs[_attr_cat(aname)].append(aname)
+        for lst in grouped_attrs.values():
+            lst.sort()
+
+        for cat_name in ("Technical", "Mental", "Physical", "Goalkeeping"):
+            names = grouped_attrs[cat_name]
+            cat_lbl = QLabel(f"{cat_name} ({len(names)})", c4)
+            cat_lbl.setStyleSheet("font-weight: 700; color: #60a5fa; padding-top: 4px;")
+            c4_root.addWidget(cat_lbl)
+            grid_w = QWidget(c4)
+            ga = QGridLayout(grid_w)
+            ga.setContentsMargins(0, 0, 0, 2)
+            ga.setHorizontalSpacing(10)
+            ga.setVerticalSpacing(5)
+            for ci in (0, 1, 2):
+                ga.setColumnStretch(ci, 1)
+            cat_cells: list[tuple[str, QWidget]] = []
+            for idx, aname in enumerate(names):
+                cell = QWidget(grid_w)
+                cl = QHBoxLayout(cell)
+                cl.setContentsMargins(0, 0, 0, 0)
+                cl.setSpacing(6)
+                lbl = QLabel(aname + ":", cell)
+                lbl.setObjectName("MutedLabel")
+                lbl.setMinimumWidth(112)
+                k_min, k_max = _legacy_attr_keys.get(aname, (f"attr:{aname}:min", f"attr:{aname}:max"))
+                priv_k = "det" if aname == "Determination" else f"attr:{aname}"
+                pair = _make_range_pair(cell, k_min, k_max, summary_label=aname, priv_col=priv_k)
+                cl.addWidget(lbl)
+                cl.addWidget(pair, 1)
+                ga.addWidget(cell, idx // 3, idx % 3)
+                cat_cells.append((aname.lower(), cell))
+            c4_root.addWidget(grid_w)
+            self._attr_cat_headers.append((cat_lbl, cat_cells))
+
+        self.le_attr_search.textChanged.connect(self._filter_attr_cells)
+        attr_blay.addWidget(c4)
+        attr_blay.addStretch(1)
+        ta_scroll.setWidget(attr_body)
+        ta_root.addWidget(ta_scroll, 1)
+        self.tabs.addTab(tab_attr, "Attributes & Hidden")
+
+        # Signals for Profile dropdowns
+        self.chk_free.toggled.connect(self._update_active_summary)
+        for cb in (self.cb_loan, self.cb_expiry, self.cb_foot, self.cb_hg, self.cb_eu, self.cb_rc_mode, self.cb_gender, self.cb_skill_mode):
+            cb.currentIndexChanged.connect(self._update_active_summary)
+
+        # ── Footer ──
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        b_clear = QPushButton("Clear All Filters", self)
+        b_clear.setProperty("variant", "danger")
+        self.lbl_active_filters = QLabel("No filters chosen", self)
+        self.lbl_active_filters.setObjectName("MutedLabel")
+        self.lbl_active_filters.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_active_filters.setWordWrap(True)
+        self.lbl_active_filters.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_active_filters.setMinimumWidth(0)
+        b_cancel = QPushButton("Cancel", self)
+        b_apply = QPushButton("Apply Filters", self)
+        b_apply.setProperty("variant", "primary")
+        b_clear.clicked.connect(lambda: self._apply_preset("reset"))
+        b_cancel.clicked.connect(self.reject)
+        b_apply.clicked.connect(self._accept_filters)
+        foot.addWidget(b_clear, 0, Qt.AlignmentFlag.AlignVCenter)
+        foot.addWidget(self.lbl_active_filters, 1, Qt.AlignmentFlag.AlignVCenter)
+        foot.addWidget(b_cancel, 0, Qt.AlignmentFlag.AlignVCenter)
+        foot.addWidget(b_apply, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(foot)
+
+        self._no_wheel_filter = _NoWheelFilter(self)
+        for cb in self.findChildren(QComboBox):
+            cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            cb.installEventFilter(self._no_wheel_filter)
+
+    def _sync_cohort_btn(self) -> None:
+        self.btn_cohort_mode.setText("Cohort: vs Same Pos" if self._vs_same_pos else "Cohort: vs All Players")
+        self.btn_cohort_mode.setProperty("variant", "active" if self._vs_same_pos else "")
+        self.btn_cohort_mode.style().unpolish(self.btn_cohort_mode)
+        self.btn_cohort_mode.style().polish(self.btn_cohort_mode)
+
+    def _on_cohort_toggled(self, checked: bool) -> None:
+        self._vs_same_pos = bool(checked)
+        self._sync_cohort_btn()
+
+    def _on_scope_changed(self) -> None:
+        sc = str(self.cb_scope.currentData() or "all")
+        self._scope = sc if sc in ("my_club", "all") else "all"
+        prev_sup = self._suppress_summary
+        self._suppress_summary = True
+        try:
+            self._refresh_privacy_field_states()
+        finally:
+            self._suppress_summary = prev_sup
+        if self._raw_group_filter == "Active Only":
+            self._filter_raw_stat_cards()
+        if self._pct_group_filter == "Active Only":
+            self._filter_pct_stat_cards()
+        self._update_active_summary()
+
+    def _sync_pos_buttons(self) -> None:
+        for pcode, pb in self._pos_btns.items():
+            chk = pcode in self._selected_positions
+            pb.blockSignals(True)
+            pb.setChecked(chk)
+            pb.setProperty("variant", "active" if chk else "")
+            pb.style().unpolish(pb)
+            pb.style().polish(pb)
+            pb.blockSignals(False)
+
+    def _on_pos_pill_toggled(self, pcode: str, checked: bool) -> None:
+        if checked:
+            self._selected_positions.add(pcode)
+        else:
+            self._selected_positions.discard(pcode)
+        self._sync_pos_buttons()
+        self._update_active_summary()
+
+    def _toggle_pos_bucket(self, bucket: str) -> None:
+        members = _STATS_POS_BUCKETS.get(bucket, ())
+        if not members:
+            return
+        if all(p in self._selected_positions for p in members):
+            self._selected_positions.difference_update(members)
+        else:
+            self._selected_positions.update(members)
+        self._sync_pos_buttons()
+        self._update_active_summary()
+
+    def _clear_positions(self) -> None:
+        self._selected_positions.clear()
+        self._sync_pos_buttons()
+        self._update_active_summary()
+
+    def _set_raw_group_filter(self, grp: str) -> None:
+        self._raw_group_filter = grp
+        for gname, gb in self._raw_group_btns.items():
+            chk = gname == grp
+            gb.setChecked(chk)
+            gb.setProperty("variant", "active" if chk else "")
+            gb.style().unpolish(gb)
+            gb.style().polish(gb)
+        self._filter_raw_stat_cards()
+
+    def _filter_raw_stat_cards(self, *_args: Any) -> None:
+        q = self.le_raw_search.text().strip().lower()
+        grp_f = self._raw_group_filter
+        for grp, card, cells in self._stat_raw_cards:
+            if grp_f not in ("All", "Active Only") and grp != grp_f:
+                card.setVisible(False)
+                continue
+            any_vis = False
+            for skey, hay, cell_w in cells:
+                le_lo, le_hi = self._stat_raw_inputs[skey]
+                has_val = bool(
+                    le_lo.isEnabled()
+                    and (
+                        self._is_valid_stat_bound(le_lo.text(), skey, is_pct=False)
+                        or self._is_valid_stat_bound(le_hi.text(), skey, is_pct=False)
+                    )
+                )
+                vis = ((not q) or (q in hay)) and (grp_f != "Active Only" or has_val)
+                cell_w.setVisible(vis)
+                if vis:
+                    any_vis = True
+            card.setVisible(any_vis)
+
+    def _set_pct_group_filter(self, grp: str) -> None:
+        self._pct_group_filter = grp
+        for gname, gb in self._pct_group_btns.items():
+            chk = gname == grp
+            gb.setChecked(chk)
+            gb.setProperty("variant", "active" if chk else "")
+            gb.style().unpolish(gb)
+            gb.style().polish(gb)
+        self._filter_pct_stat_cards()
+
+    def _filter_pct_stat_cards(self, *_args: Any) -> None:
+        q = self.le_pct_search.text().strip().lower()
+        grp_f = self._pct_group_filter
+        for grp, card, cells in self._stat_pct_cards:
+            if grp_f not in ("All", "Active Only") and grp != grp_f:
+                card.setVisible(False)
+                continue
+            any_vis = False
+            for skey, hay, cell_w in cells:
+                le_lo, le_hi = self._stat_pct_inputs[skey]
+                has_val = bool(
+                    le_lo.isEnabled()
+                    and (
+                        self._is_valid_stat_bound(le_lo.text(), skey, is_pct=True)
+                        or self._is_valid_stat_bound(le_hi.text(), skey, is_pct=True)
+                    )
+                )
+                vis = ((not q) or (q in hay)) and (grp_f != "Active Only" or has_val)
+                cell_w.setVisible(vis)
+                if vis:
+                    any_vis = True
+            card.setVisible(any_vis)
+
+    def _filter_attr_cells(self, text: str) -> None:
+        q = text.strip().lower()
+        for cat_lbl, cells in self._attr_cat_headers:
+            any_vis = False
+            for low_name, cell_w in cells:
+                vis = (not q) or (q in low_name)
+                cell_w.setVisible(vis)
+                if vis:
+                    any_vis = True
+            cat_lbl.setVisible(any_vis)
+
+    def _apply_range_pair_privacy(
+        self,
+        le_min: QLineEdit,
+        le_max: QLineEdit,
+        priv_col: str | None,
+        ph_min: str,
+        ph_max: str,
+    ) -> None:
+        hidden = bool(priv_col and is_col_hidden_by_privacy(priv_col, self.privacy))
+        masked = bool(not hidden and priv_col and is_col_masked_by_privacy(priv_col, self.privacy, self._scope))
+        if hidden or masked:
+            le_min.setEnabled(False)
+            le_max.setEnabled(False)
+            le_min.clear()
+            le_max.clear()
+            ph = "Hidden" if hidden else "Masked"
+            le_min.setPlaceholderText(ph)
+            le_max.setPlaceholderText(ph)
+            tip = (
+                "Disabled while Attribute Masking is active for external players (switch scope to My Club or adjust Settings → Privacy)."
+                if masked
+                else ""
+            )
+            le_min.setToolTip(tip)
+            le_max.setToolTip(tip)
+        else:
+            le_min.setEnabled(True)
+            le_max.setEnabled(True)
+            le_min.setPlaceholderText(ph_min)
+            le_max.setPlaceholderText(ph_max)
+            le_min.setToolTip("")
+            le_max.setToolTip("")
+
+    def _refresh_privacy_field_states(self) -> None:
+        for le_min, le_max, priv_col, ph_min, ph_max in self._range_pairs:
+            self._apply_range_pair_privacy(le_min, le_max, priv_col, ph_min, ph_max)
+        if hasattr(self, "cb_foot"):
+            foot_masked = is_col_masked_by_privacy("left_foot", self.privacy, self._scope)
+            self.cb_foot.setEnabled(not foot_masked)
+            if foot_masked:
+                self._set_combo(self.cb_foot, "")
+            self.cb_foot.setToolTip(
+                "Disabled while Attribute Masking is active for external players (switch scope to My Club or adjust Settings → Privacy)."
+                if foot_masked
+                else ""
+            )
+        _signed_keys = _STATS_SIGNED_KEYS
+        for skey, (le_lo, le_hi) in self._stat_raw_inputs.items():
+            blocked, reason = _stat_is_blocked_for_stats_filter(skey, self.privacy, scope=self._scope)
+            sd = _se.STAT_BY_KEY.get(skey)
+            if blocked:
+                le_lo.setEnabled(False)
+                le_hi.setEnabled(False)
+                le_lo.setPlaceholderText(reason)
+                le_hi.setPlaceholderText(reason)
+                tip = (
+                    "Pressure counts are unavailable in FM27 archived seasons."
+                    if reason == "Archive N/A"
+                    else f"Disabled by active Privacy / Masking settings ({reason})."
+                )
+                le_lo.setToolTip(tip)
+                le_hi.setToolTip(tip)
+            else:
+                le_lo.setEnabled(True)
+                le_hi.setEnabled(True)
+                ph_lo = "-Min" if skey in _signed_keys else ("0%" if (sd and sd.fmt == "pct") else "Min")
+                ph_hi = "+Max" if skey in _signed_keys else ("100%" if (sd and sd.fmt == "pct") else "Max")
+                le_lo.setPlaceholderText(ph_lo)
+                le_hi.setPlaceholderText(ph_hi)
+                le_lo.setToolTip("")
+                le_hi.setToolTip("")
+        for skey, (le_lo, le_hi) in self._stat_pct_inputs.items():
+            blocked, reason = _stat_is_blocked_for_stats_filter(skey, self.privacy, scope=self._scope)
+            if blocked:
+                le_lo.setEnabled(False)
+                le_hi.setEnabled(False)
+                le_lo.setPlaceholderText(reason)
+                le_hi.setPlaceholderText(reason)
+                tip = (
+                    "Pressure counts are unavailable in FM27 archived seasons."
+                    if reason == "Archive N/A"
+                    else f"Disabled by active Privacy / Masking settings ({reason})."
+                )
+                le_lo.setToolTip(tip)
+                le_hi.setToolTip(tip)
+            else:
+                le_lo.setEnabled(True)
+                le_hi.setEnabled(True)
+                le_lo.setPlaceholderText("Min %")
+                le_hi.setPlaceholderText("Max %")
+                le_lo.setToolTip("")
+                le_hi.setToolTip("")
+
+    def _set_combo(self, cb: QComboBox, val: Any) -> None:
+        for i in range(cb.count()):
+            if cb.itemData(i) == val:
+                cb.setCurrentIndex(i)
+                return
+        if cb.count() > 0:
+            cb.setCurrentIndex(0)
+
+    def _update_nations_btn(self) -> None:
+        n = len(self._selected_nations)
+        if n == 0:
+            self.btn_nations.setText("Select Nationalities (Any)")
+        elif n <= 2:
+            lbls = [NATION_KEY_NAMES.get(c, c) for c in self._selected_nations]
+            self.btn_nations.setText(", ".join(lbls).replace("&", "&&"))
+        else:
+            self.btn_nations.setText(f"{n} Nationalities selected")
+
+    def _pick_nations(self) -> None:
+        items = sorted(((k, f"{v} ({k})") for k, v in NATION_KEY_NAMES.items()), key=lambda x: x[1].lower())
+        dlg = MultiSelectDialog("Filter by Nationality", items, list(self._selected_nations), parent=self)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._selected_nations = sorted({str(x).strip().upper() for x in dlg.selected_keys() if str(x).strip()})
+                self._update_nations_btn()
+                self._update_active_summary()
+        finally:
+            dlg.hide()
+            dlg.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def _update_skills_btn(self) -> None:
+        n = len(self._selected_skill_ids)
+        self.btn_skills.setText(f"Select Special Skills ({n} selected)" if n else "Select Special Skills (Any)")
+
+    def _pick_skills(self) -> None:
+        items = [(str(s["id"]), str(s["name"])) for s in self.skills_catalog]
+        dlg = MultiSelectDialog("Special Skills", items, [str(x) for x in self._selected_skill_ids], parent=self)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._selected_skill_ids = [int(x) for x in dlg.selected_keys() if x.isascii() and x.isdigit()]
+                self._update_skills_btn()
+                self._update_active_summary()
+        finally:
+            dlg.hide()
+            dlg.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def _is_valid_stat_bound(self, raw: str, stat_key: str, *, is_pct: bool) -> bool:
+        s = str(raw or "").strip()
+        if not s:
+            return False
+        if not is_pct:
+            sd = _se.STAT_BY_KEY.get(stat_key)
+            if sd is not None and sd.fmt == "money":
+                return parse_money_bound(s, self.currency, 1.18) is not None
+        s = s.replace(" ", "").replace("\u00a0", "").replace("\u2212", "-")
+        if s.endswith("%"):
+            s = s[:-1].strip()
+        if is_pct and len(s) > 2 and s[-2:].lower() in ("st", "nd", "rd", "th"):
+            s = s[:-2].strip()
+        if "," in s:
+            if "." in s:
+                if s.rfind(",") > s.rfind("."):
+                    s = s.replace(".", "").replace(",", ".")
+                else:
+                    s = s.replace(",", "")
+            else:
+                parts = s.split(",")
+                p0 = parts[0].lstrip("+-")
+                if len(parts) >= 2 and p0.isascii() and p0.isdigit() and p0 != "0" and 1 <= len(p0) <= 3 and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
+                    s = "".join(parts)
+                else:
+                    s = s.replace(",", ".")
+        elif s.count(".") > 1:
+            parts = s.split(".")
+            p0 = parts[0].lstrip("+-")
+            if p0.isascii() and p0.isdigit() and p0 != "0" and 1 <= len(p0) <= 3 and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
+                s = "".join(parts)
+        try:
+            fv = float(s)
+            return math.isfinite(fv)
+        except ValueError:
+            return False
+
+    def _is_valid_profile_bound(self, fk: str, raw: str) -> bool:
+        s = str(raw or "").strip()
+        if not s:
+            return False
+        return bool(qf_fields_to_col_filters({fk: s}, currency=self.currency, eur_rate=1.18, height_unit=self.height_unit))
+
+    def _load_all_values(
+        self,
+        adv: dict[str, Any],
+        fields: dict[str, str],
+        stat_filters: dict[str, dict[str, str]],
+        stat_pct_filters: dict[str, dict[str, str]],
+        club_text: str,
+        nation_codes: list[str],
+    ) -> None:
+        self._suppress_summary = True
+        try:
+            self._archive_preserved_raw: dict[str, dict[str, str]] = {}
+            self._archive_preserved_pct: dict[str, dict[str, str]] = {}
+            self.cb_scope.blockSignals(True)
+            self._set_combo(self.cb_scope, self._scope)
+            self.cb_scope.blockSignals(False)
+            self.le_club.setText(str(club_text or "").strip())
+            self._selected_nations = sorted({str(x).strip().upper() for x in (nation_codes or []) if str(x).strip()})
+            self._update_nations_btn()
+            self._sync_pos_buttons()
+
+            for skey, (le_lo, le_hi) in self._stat_raw_inputs.items():
+                spec = stat_filters.get(skey) if isinstance(stat_filters, dict) else None
+                if le_lo.isEnabled() and isinstance(spec, dict):
+                    le_lo.setText(_qf_str_bound(spec.get("min")))
+                    le_hi.setText(_qf_str_bound(spec.get("max")))
+                else:
+                    le_lo.clear()
+                    le_hi.clear()
+                    if isinstance(spec, dict) and _stat_is_blocked_for_stats_filter(skey, self.privacy, scope=self._scope)[1] == "Archive N/A":
+                        lo_s, hi_s = _qf_str_bound(spec.get("min")), _qf_str_bound(spec.get("max"))
+                        if lo_s or hi_s:
+                            self._archive_preserved_raw[skey] = {k: v for k, v in (("min", lo_s), ("max", hi_s)) if v}
+
+            for skey, (le_lo, le_hi) in self._stat_pct_inputs.items():
+                spec = stat_pct_filters.get(skey) if isinstance(stat_pct_filters, dict) else None
+                if le_lo.isEnabled() and isinstance(spec, dict):
+                    le_lo.setText(_qf_str_bound(spec.get("min")))
+                    le_hi.setText(_qf_str_bound(spec.get("max")))
+                else:
+                    le_lo.clear()
+                    le_hi.clear()
+                    if isinstance(spec, dict) and _stat_is_blocked_for_stats_filter(skey, self.privacy, scope=self._scope)[1] == "Archive N/A":
+                        lo_s, hi_s = _qf_str_bound(spec.get("min")), _qf_str_bound(spec.get("max"))
+                        if lo_s or hi_s:
+                            self._archive_preserved_pct[skey] = {k: v for k, v in (("min", lo_s), ("max", hi_s)) if v}
+
+            for k, le in self._fields.items():
+                if not le.isEnabled():
+                    le.clear()
+                else:
+                    raw_v = fields.get(k) if isinstance(fields, dict) else None
+                    le.setText(_qf_str_bound(raw_v))
+
+            self.chk_free.setChecked(bool(adv.get("free_transfer", False)))
+            self._set_combo(self.cb_loan, str(adv.get("loan_mode") or ""))
+            self._set_combo(self.cb_expiry, str(adv.get("contract_expiry") or ""))
+            self._set_combo(self.cb_foot, str(adv.get("foot_mode") or "") if self.cb_foot.isEnabled() else "")
+            self._set_combo(self.cb_hg, str(adv.get("hg_mode") or ""))
+            self._set_combo(self.cb_eu, str(adv.get("eu_mode") or ""))
+            self._set_combo(self.cb_rc_mode, str(adv.get("release_clause_mode") or ""))
+            self._set_combo(self.cb_gender, str(adv.get("gender_mode") or "all"))
+            self._set_combo(self.cb_skill_mode, str(adv.get("skill_mode") or "all"))
+            self._selected_skill_ids = [
+                int(str(x)) for x in (adv.get("skill_ids") or [])
+                if not isinstance(x, bool) and str(x).isascii() and str(x).isdigit()
+            ]
+            self._update_skills_btn()
+        finally:
+            self._suppress_summary = False
+        self._update_active_summary()
+
+    def _clear_all_inputs(self) -> None:
+        self._suppress_summary = True
+        try:
+            self._archive_preserved_raw = {}
+            self._archive_preserved_pct = {}
+            for le_lo, le_hi in self._stat_raw_inputs.values():
+                le_lo.clear()
+                le_hi.clear()
+            for le_lo, le_hi in self._stat_pct_inputs.values():
+                le_lo.clear()
+                le_hi.clear()
+            for le in self._fields.values():
+                le.clear()
+            self.le_club.clear()
+            self._selected_nations = []
+            self._update_nations_btn()
+            self._selected_positions.clear()
+            self._sync_pos_buttons()
+            self._scope = "all"
+            self.cb_scope.blockSignals(True)
+            self._set_combo(self.cb_scope, "all")
+            self.cb_scope.blockSignals(False)
+            self.chk_free.setChecked(False)
+            self._set_combo(self.cb_loan, "")
+            self._set_combo(self.cb_expiry, "")
+            self._set_combo(self.cb_foot, "")
+            self._set_combo(self.cb_hg, "")
+            self._set_combo(self.cb_eu, "")
+            self._set_combo(self.cb_rc_mode, "")
+            self._set_combo(self.cb_gender, "all")
+            self._set_combo(self.cb_skill_mode, "all")
+            self._selected_skill_ids = []
+            self._update_skills_btn()
+            self._refresh_privacy_field_states()
+        finally:
+            self._suppress_summary = False
+
+    def _set_raw_if_enabled(self, skey: str, *, lo: str = "", hi: str = "") -> None:
+        pair = self._stat_raw_inputs.get(skey)
+        if pair is None:
+            return
+        le_lo, le_hi = pair
+        if le_lo.isEnabled():
+            if lo:
+                le_lo.setText(lo)
+            if hi:
+                le_hi.setText(hi)
+
+    def _set_pct_if_enabled(self, skey: str, *, lo: str = "", hi: str = "") -> None:
+        pair = self._stat_pct_inputs.get(skey)
+        if pair is None:
+            return
+        le_lo, le_hi = pair
+        if le_lo.isEnabled():
+            if lo:
+                le_lo.setText(lo)
+            if hi:
+                le_hi.setText(hi)
+
+    def _apply_preset(self, key: str) -> None:
+        self._clear_all_inputs()
+        if key == "finisher":
+            self._set_raw_if_enabled("goals_p90", lo="0.45")
+            self._set_raw_if_enabled("xg_p90", lo="0.35")
+            self._set_raw_if_enabled("conv_pct", lo="18")
+            self._set_raw_if_enabled("xg_overperf", lo="0")
+            self.tabs.setCurrentIndex(0)
+        elif key == "creator":
+            self._set_raw_if_enabled("key_pass_p90", lo="2.0")
+            self._set_raw_if_enabled("xa_p90", lo="0.25")
+            self._set_raw_if_enabled("prog_pass_p90", lo="4.0")
+            self.tabs.setCurrentIndex(0)
+        elif key == "bpd":
+            self._set_raw_if_enabled("pass_pct", lo="86")
+            self._set_raw_if_enabled("prog_pass_p90", lo="4.5")
+            self._set_raw_if_enabled("hdrs_pct", lo="60")
+            self._set_raw_if_enabled("tkl_comp_p90", lo="1.5")
+            self._selected_positions = {"DC"}
+            self._sync_pos_buttons()
+            self.tabs.setCurrentIndex(0)
+        elif key == "presser":
+            self._set_raw_if_enabled("press_comp_p90", lo="18")
+            self._set_raw_if_enabled("tkl_comp_p90", lo="2.0")
+            self._set_raw_if_enabled("interceptions_p90", lo="1.5")
+            self._set_raw_if_enabled("poss_won_p90", lo="6.0")
+            self.tabs.setCurrentIndex(0)
+        elif key == "dribbler":
+            self._set_raw_if_enabled("dribbles_p90", lo="3.0")
+            self._set_raw_if_enabled("op_key_pass_p90", lo="1.5")
+            self._set_raw_if_enabled("xg_xa_p90", lo="0.45")
+            self.tabs.setCurrentIndex(0)
+        elif key == "gk":
+            self._set_raw_if_enabled("save_pct", lo="76")
+            self._set_raw_if_enabled("xg_prev_p90", lo="0.10")
+            self._set_raw_if_enabled("goals_allowed_p90", hi="1.10")
+            self._selected_positions = {"GK"}
+            self._sync_pos_buttons()
+            self.tabs.setCurrentIndex(0)
+        elif key == "top15":
+            self._set_pct_if_enabled("avg_rating", lo="85")
+            self._set_pct_if_enabled("xg_xa_p90", lo="80")
+            self._set_pct_if_enabled("pass_pct", lo="75")
+            self.tabs.setCurrentIndex(1)
+        elif key == "wonderkid":
+            self._fields["age_max"].setText("21")
+            if self._fields["pa_min"].isEnabled():
+                self._fields["pa_min"].setText("145")
+            if self._fields["dev_min"].isEnabled():
+                self._fields["dev_min"].setText("55")
+            self.tabs.setCurrentIndex(2)
+        if self._raw_group_filter == "Active Only":
+            self._filter_raw_stat_cards()
+        if self._pct_group_filter == "Active Only":
+            self._filter_pct_stat_cards()
+        self._update_active_summary()
+
+    def _collect_active_summary_items(self) -> tuple[list[str], tuple[int, int, int, int]]:
+        raw_items: list[str] = []
+        pct_items: list[str] = []
+        prof_items: list[str] = []
+        attr_items: list[str] = []
+
+        for skey, (le_lo, le_hi) in self._stat_raw_inputs.items():
+            if not le_lo.isEnabled():
+                continue
+            lo = le_lo.text().strip()
+            hi = le_hi.text().strip()
+            lo_ok = lo if self._is_valid_stat_bound(lo, skey, is_pct=False) else ""
+            hi_ok = hi if self._is_valid_stat_bound(hi, skey, is_pct=False) else ""
+            if not lo_ok and not hi_ok:
+                continue
+            sd = _se.STAT_BY_KEY.get(skey)
+            tag = sd.short if sd else skey
+            if lo_ok and hi_ok:
+                raw_items.append(f"{tag}: {lo_ok}–{hi_ok}")
+            elif lo_ok:
+                raw_items.append(f"{tag}: ≥{lo_ok}")
+            else:
+                raw_items.append(f"{tag}: ≤{hi_ok}")
+
+        for skey, (le_lo, le_hi) in self._stat_pct_inputs.items():
+            if not le_lo.isEnabled():
+                continue
+            lo = le_lo.text().strip()
+            hi = le_hi.text().strip()
+            lo_ok = lo if self._is_valid_stat_bound(lo, skey, is_pct=True) else ""
+            hi_ok = hi if self._is_valid_stat_bound(hi, skey, is_pct=True) else ""
+            if not lo_ok and not hi_ok:
+                continue
+            sd = _se.STAT_BY_KEY.get(skey)
+            tag = f"{sd.short} Pct" if sd else f"{skey} Pct"
+            if lo_ok and hi_ok:
+                pct_items.append(f"{tag}: {lo_ok}–{hi_ok}%")
+            elif lo_ok:
+                pct_items.append(f"{tag}: ≥{lo_ok}%")
+            else:
+                pct_items.append(f"{tag}: ≤{hi_ok}%")
+
+        if self._scope == "my_club":
+            prof_items.append("Scope: My Club")
+        club_txt = self.le_club.text().strip()
+        if club_txt:
+            prof_items.append(f"Club: {club_txt}")
+        if self._selected_nations:
+            if len(self._selected_nations) <= 2:
+                prof_items.append("Nation: " + ", ".join(NATION_KEY_NAMES.get(c, c) for c in self._selected_nations))
+            else:
+                prof_items.append(f"Nations: {len(self._selected_nations)}")
+        if self._selected_positions:
+            ordered = [p for p in _STATS_POS_ORDER if p in self._selected_positions]
+            prof_items.append(f"Pos: {','.join(ordered)}")
+
+        _prof_field_keys = frozenset({
+            "age_min", "ca_min", "pa_min", "gap_min", "dev_min", "proj_min",
+            "col:best_ip_score:min", "col:best_oop_score:min", "col:caps:min",
+            "col:rep_current:min", "col:club_reputation:min", "height_min",
+            "val_min", "wage_min", "rc_min",
+        })
+        for lbl, k_min, k_max in self._field_groups:
+            le_lo = self._fields.get(k_min)
+            le_hi = self._fields.get(k_max)
+            lo_raw = le_lo.text().strip() if (le_lo is not None and le_lo.isEnabled()) else ""
+            hi_raw = le_hi.text().strip() if (le_hi is not None and le_hi.isEnabled()) else ""
+            lo = lo_raw if (lo_raw and self._is_valid_profile_bound(k_min, lo_raw)) else ""
+            hi = hi_raw if (hi_raw and self._is_valid_profile_bound(k_max, hi_raw)) else ""
+            if not lo and not hi:
+                continue
+            entry = f"{lbl}: {lo}–{hi}" if (lo and hi) else (f"{lbl}: ≥{lo}" if lo else f"{lbl}: ≤{hi}")
+            if k_min in _prof_field_keys:
+                prof_items.append(entry)
+            else:
+                attr_items.append(entry)
+
+        if self.chk_free.isChecked():
+            prof_items.append("Free Transfers Only")
+        for cb, label_map in (
+            (self.cb_loan, {"exclude": "Exclude Loans", "only": "On Loan Only"}),
+            (self.cb_expiry, {
+                "exp_6": "Expiring ≤6m", "exp_12": "Expiring ≤12m",
+                "free_or_6": "Free / ≤6m", "free_or_12": "Free / ≤12m",
+            }),
+            (self.cb_foot, {
+                "left": "Left Foot (15+)", "right": "Right Foot (15+)", "both": "Both Feet (15+)",
+                "left_dom": "Left Dominant", "right_dom": "Right Dominant",
+            }),
+            (self.cb_hg, {"nation": "HG: Nation", "club": "HG: Club", "domestic": "Domestic"}),
+            (self.cb_eu, {"eu": "EU National", "eea": "EEA / CH", "non_eu": "Non-EU"}),
+            (self.cb_rc_mode, {"has": "Has Release Clause", "none": "No Release Clause"}),
+            (self.cb_gender, {"exclude_women": "Exclude Women", "men": "Men Only", "women": "Women Only"}),
+        ):
+            if not cb.isEnabled():
+                continue
+            v = str(cb.currentData() or "")
+            if v in label_map:
+                prof_items.append(label_map[v])
+        if self._selected_skill_ids:
+            mode_tag = "ANY" if str(self.cb_skill_mode.currentData() or "all") == "any" else "ALL"
+            names = [self._skill_name_by_id.get(sid, str(sid)) for sid in self._selected_skill_ids]
+            prof_items.append(
+                f"Skills ({mode_tag}): {', '.join(names)}" if len(names) <= 2 else f"Skills ({mode_tag}): {len(names)} selected"
+            )
+
+        all_items = raw_items + pct_items + prof_items + attr_items
+        return all_items, (len(raw_items), len(pct_items), len(prof_items), len(attr_items))
+
+    def _update_active_summary(self, *_args: Any) -> None:
+        if self._suppress_summary or not hasattr(self, "lbl_active_filters"):
+            return
+        items, (n_raw, n_pct, n_prof, n_attr) = self._collect_active_summary_items()
+        base_titles = ("Match Statistics", "Percentile Ranks", "Profile, Club & Contract", "Attributes & Hidden")
+        for idx, (bt, cnt) in enumerate(zip(base_titles, (n_raw, n_pct, n_prof, n_attr))):
+            self.tabs.setTabText(idx, f"{bt} ({cnt})" if cnt else bt)
+
+        if not items:
+            self.lbl_active_filters.setObjectName("MutedLabel")
+            self.lbl_active_filters.setText("No filters chosen")
+            self.lbl_active_filters.setToolTip("")
+            return
+        max_inline = 8
+        shown = items[:max_inline]
+        more = len(items) - len(shown)
+        parts = " · ".join(_html.escape(x) for x in shown)
+        if more > 0:
+            parts += f" (+{more} more)"
+        fg_hex = self.palette().text().color().name()
+        self.lbl_active_filters.setText(
+            f"<span style='color:#60a5fa; font-weight:700;'>Active ({len(items)}):</span> "
+            f"<span style='color:{fg_hex};'>{parts}</span>"
+        )
+        self.lbl_active_filters.setToolTip(
+            format_tooltip_html(f"Active Statistics Filters ({len(items)})", "• " + "\n• ".join(items))
+        )
+
+    def _collect_current(self, *, for_save: bool = False) -> dict[str, Any]:
+        fields = {
+            k: le.text().strip()
+            for k, le in self._fields.items()
+            if le.isEnabled() and le.text().strip() and self._is_valid_profile_bound(k, le.text().strip())
+        }
+        stat_filters: dict[str, dict[str, str]] = {
+            k: dict(v) for k, v in getattr(self, "_archive_preserved_raw", {}).items()
+        }
+        for skey, (le_lo, le_hi) in self._stat_raw_inputs.items():
+            if not le_lo.isEnabled():
+                continue
+            lo = le_lo.text().strip()
+            hi = le_hi.text().strip()
+            lo_ok = lo if self._is_valid_stat_bound(lo, skey, is_pct=False) else ""
+            hi_ok = hi if self._is_valid_stat_bound(hi, skey, is_pct=False) else ""
+            if lo_ok or hi_ok:
+                spec: dict[str, str] = {}
+                if lo_ok:
+                    spec["min"] = lo_ok
+                if hi_ok:
+                    spec["max"] = hi_ok
+                stat_filters[skey] = spec
+        stat_pct_filters: dict[str, dict[str, str]] = {
+            k: dict(v) for k, v in getattr(self, "_archive_preserved_pct", {}).items()
+        }
+        for skey, (le_lo, le_hi) in self._stat_pct_inputs.items():
+            if not le_lo.isEnabled():
+                continue
+            lo = le_lo.text().strip()
+            hi = le_hi.text().strip()
+            lo_ok = lo if self._is_valid_stat_bound(lo, skey, is_pct=True) else ""
+            hi_ok = hi if self._is_valid_stat_bound(hi, skey, is_pct=True) else ""
+            if lo_ok or hi_ok:
+                spec = {}
+                if lo_ok:
+                    spec["min"] = lo_ok
+                if hi_ok:
+                    spec["max"] = hi_ok
+                stat_pct_filters[skey] = spec
+
+        gmode = str(self.cb_gender.currentData() or "all")
+        adv: dict[str, Any] = {}
+        if (not for_save) or gmode != "all":
+            adv["gender_mode"] = gmode
+        if self.chk_free.isChecked():
+            adv["free_transfer"] = True
+        for key, cb in (
+            ("loan_mode", self.cb_loan),
+            ("contract_expiry", self.cb_expiry),
+            ("foot_mode", self.cb_foot),
+            ("hg_mode", self.cb_hg),
+            ("eu_mode", self.cb_eu),
+            ("release_clause_mode", self.cb_rc_mode),
+        ):
+            if not cb.isEnabled():
+                continue
+            v = str(cb.currentData() or "")
+            if v:
+                adv[key] = v
+        if self._selected_skill_ids:
+            adv["skill_ids"] = list(self._selected_skill_ids)
+            adv["skill_mode"] = str(self.cb_skill_mode.currentData() or "all")
+
+        pos_ordered = ",".join(p for p in _STATS_POS_ORDER if p in self._selected_positions)
+        payload: dict[str, Any] = {
+            "adv_filters": adv,
+            "fields": fields,
+            "stat_filters": stat_filters,
+            "stat_pct_filters": stat_pct_filters,
+            "scope": self._scope,
+            "pos": pos_ordered,
+            "club_text": self.le_club.text().strip(),
+            "nation_codes": list(self._selected_nations),
+            "vs_same_pos": self._vs_same_pos,
+        }
+        if for_save:
+            payload["source_tab"] = "stats"
+        return payload
+
+    def _refresh_saved_list(self) -> None:
+        self.cb_saved.clear()
+        items = self.state.list_quick_filters() if self.state is not None else []
+        if not items:
+            self.cb_saved.addItem("No saved filter presets", "")
+            return
+        for it in items:
+            self.cb_saved.addItem(f"{it['name']} ({it.get('rules', 0)} rules)", it["name"])
+
+    def _load_saved_qf(self) -> None:
+        name = str(self.cb_saved.currentData() or "").strip()
+        if not name or self.state is None:
+            return
+        try:
+            res = self.state.load_quick_filter(name)
+            data = res.get("filter", {})
+            sc = data.get("scope")
+            self._scope = str(sc) if sc in ("my_club", "all") else "all"
+            pos_raw = str(data.get("pos") or "")
+            self._selected_positions = _parse_stats_shorthand_positions(pos_raw)
+            if data.get("vs_same_pos") is not None:
+                self._vs_same_pos = bool(data["vs_same_pos"])
+                self.btn_cohort_mode.blockSignals(True)
+                self.btn_cohort_mode.setChecked(self._vs_same_pos)
+                self.btn_cohort_mode.blockSignals(False)
+                self._sync_cohort_btn()
+            self._refresh_privacy_field_states()
+            self._load_all_values(
+                data.get("adv_filters", {}) if isinstance(data.get("adv_filters"), dict) else {},
+                data.get("fields", {}) if isinstance(data.get("fields"), dict) else {},
+                data.get("stat_filters", {}) if isinstance(data.get("stat_filters"), dict) else {},
+                data.get("stat_pct_filters", {}) if isinstance(data.get("stat_pct_filters"), dict) else {},
+                str(data.get("club_text") or ""),
+                data.get("nation_codes", []) if isinstance(data.get("nation_codes"), list) else [],
+            )
+            if self._raw_group_filter == "Active Only":
+                self._filter_raw_stat_cards()
+            if self._pct_group_filter == "Active Only":
+                self._filter_pct_stat_cards()
+        except Exception as exc:
+            QMessageBox.warning(self, "Load Failed", str(exc))
+
+    def _save_qf(self) -> None:
+        if self.state is None:
+            return
+        cur = str(self.cb_saved.currentData() or "")
+        name, ok = QInputDialog.getText(self, "Save Filter Preset", "Filter preset name:", text=cur)
+        if not ok or not name.strip():
+            return
+        try:
+            res = self.state.save_quick_filter(name.strip(), self._collect_current(for_save=True), overwrite=True)
+            saved_name = str((res or {}).get("name") or name.strip())
+            self._refresh_saved_list()
+            for i in range(self.cb_saved.count()):
+                if self.cb_saved.itemData(i) == saved_name:
+                    self.cb_saved.setCurrentIndex(i)
+                    break
+        except Exception as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+
+    def _rename_qf(self) -> None:
+        if self.state is None:
+            return
+        old = str(self.cb_saved.currentData() or "").strip()
+        if not old:
+            return
+        new, ok = QInputDialog.getText(self, "Rename Filter Preset", f"New name for '{old}':", text=old)
+        if not ok or not new.strip():
+            return
+        try:
+            res = self.state.rename_quick_filter(old, new.strip(), overwrite=False)
+            if not res.get("ok"):
+                QMessageBox.warning(self, "Rename Failed", str(res.get("error") or "Already exists."))
+            renamed_to = str(res.get("name") or new.strip()) if res.get("ok") else old
+            self._refresh_saved_list()
+            for i in range(self.cb_saved.count()):
+                if self.cb_saved.itemData(i) == renamed_to:
+                    self.cb_saved.setCurrentIndex(i)
+                    break
+        except Exception as exc:
+            QMessageBox.warning(self, "Rename Failed", str(exc))
+
+    def _delete_qf(self) -> None:
+        if self.state is None:
+            return
+        name = str(self.cb_saved.currentData() or "").strip()
+        if not name:
+            return
+        if QMessageBox.question(self, "Delete Filter Preset", f"Delete saved preset '{name}'?") != QMessageBox.StandardButton.Yes:
             return
         try:
             self.state.delete_quick_filter(name)
@@ -2425,6 +4163,7 @@ class ColumnsDialog(QDialog):
             else:
                 self.cat_list.blockSignals(True)
                 item.setCheckState(Qt.CheckState.Checked)
+                self.cat_list._style_item(item)
                 self.cat_list.blockSignals(False)
         self._rebuild_active()
 
@@ -2451,6 +4190,359 @@ class ColumnsDialog(QDialog):
             if k not in merged:
                 merged.insert(min(idx, len(merged)), k)
         return merged, bool(self.chk_simp.isChecked())
+
+
+class _ScopedColumnsDialog(QDialog):
+    """Branded dual-pane column editor with category pills, live search, presets, and Up/Down reordering."""
+
+    def __init__(
+        self,
+        *,
+        title: str,
+        subtitle: str,
+        badge_icon: QIcon | None,
+        catalog: list[tuple[str, str, str, str]],  # (key, label, category, tooltip)
+        visible_keys: list[str],
+        presets: list[tuple[str, list[str]]],
+        pinned_keys: tuple[str, ...] = (),
+        min_active: int = 1,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        if badge_icon is not None and not badge_icon.isNull():
+            self.setWindowIcon(badge_icon)
+        screen = parent.screen() if parent is not None else QApplication.primaryScreen()
+        if screen is not None:
+            av = screen.availableGeometry()
+            self.resize(min(880, max(620, av.width() - 48)), min(640, max(440, av.height() - 64)))
+        else:
+            self.resize(860, 620)
+        # Deduplicate catalog preserving first occurrence
+        dedup_cat: list[tuple[str, str, str, str]] = []
+        seen_ck: set[str] = set()
+        for k, lbl, cat, tip in catalog:
+            if k not in seen_ck:
+                seen_ck.add(k)
+                dedup_cat.append((k, lbl, cat, tip))
+        self._catalog = dedup_cat
+        self._by_key = {k: (k, lbl, cat, tip) for k, lbl, cat, tip in self._catalog}
+        self._presets = [(plbl, list(pcols)) for plbl, pcols in presets if pcols]
+        self._pinned = tuple(k for k in dict.fromkeys(pinned_keys) if k in self._by_key)
+        self._min_active = max(1, min(int(min_active), max(1, len(self._catalog))))
+        self._active_cat_filter = "All"
+        self._visible: list[str] = self._normalize_visible(visible_keys)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
+
+        # Branded header strip with distinctive icon
+        hdr_card = QFrame(self)
+        hdr_card.setObjectName("Card")
+        hl = QHBoxLayout(hdr_card)
+        hl.setContentsMargins(12, 8, 12, 8)
+        hl.setSpacing(10)
+        if badge_icon is not None and not badge_icon.isNull():
+            ic_lbl = QLabel(hdr_card)
+            ic_lbl.setPixmap(badge_icon.pixmap(26, 26))
+            hl.addWidget(ic_lbl)
+        txt_box = QVBoxLayout()
+        txt_box.setContentsMargins(0, 0, 0, 0)
+        txt_box.setSpacing(1)
+        t_lbl = QLabel(title, hdr_card)
+        t_lbl.setObjectName("CardTitle")
+        s_lbl = QLabel(subtitle, hdr_card)
+        s_lbl.setObjectName("MutedLabel")
+        s_lbl.setWordWrap(True)
+        txt_box.addWidget(t_lbl)
+        txt_box.addWidget(s_lbl)
+        hl.addLayout(txt_box, 1)
+        self.lbl_count = QLabel(hdr_card)
+        self.lbl_count.setObjectName("Pill")
+        hl.addWidget(self.lbl_count)
+        root.addWidget(hdr_card)
+
+        # Presets row (wrapped grid when >5 buttons so narrow screens never overflow horizontally)
+        has_all_preset = any(len(set(pcols) & set(self._by_key)) == len(self._catalog) for _, pcols in self._presets)
+        preset_entries: list[tuple[str, Any]] = [
+            (plbl, (lambda _c=False, pc=list(pcols): self._apply_preset(pc)))
+            for plbl, pcols in self._presets
+        ]
+        if not has_all_preset:
+            preset_entries.append(("Select All", self._select_all))
+        if preset_entries:
+            pgrid = QGridLayout()
+            pgrid.setContentsMargins(0, 0, 0, 0)
+            pgrid.setHorizontalSpacing(5)
+            pgrid.setVerticalSpacing(4)
+            pl = QLabel("Presets:", self)
+            pl.setObjectName("MutedLabel")
+            pgrid.addWidget(pl, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+            per_row = 4
+            for idx_p, (plbl, cb_fn) in enumerate(preset_entries):
+                b = QPushButton(plbl.replace("&", "&&"), self)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.clicked.connect(cb_fn)
+                pgrid.addWidget(b, idx_p // per_row, 1 + (idx_p % per_row))
+            pgrid.setColumnStretch(1 + min(per_row, len(preset_entries)), 1)
+            root.addLayout(pgrid)
+
+        # Category filter pills (escape '&' -> '&&' so Qt never eats ampersands as mnemonics)
+        cats = list(dict.fromkeys(cat for _, _, cat, _ in self._catalog))
+        if len(cats) > 1:
+            cgrid = QGridLayout()
+            cgrid.setContentsMargins(0, 0, 0, 0)
+            cgrid.setHorizontalSpacing(4)
+            cgrid.setVerticalSpacing(4)
+            self._cat_btns: dict[str, QPushButton] = {}
+            all_cat_pills = ("All", *cats, "Selected Only")
+            c_per_row = 4
+            for idx_c, cname in enumerate(all_cat_pills):
+                cb = QPushButton(cname.replace("&", "&&"), self)
+                cb.setCheckable(True)
+                cb.setChecked(cname == "All")
+                cb.setProperty("variant", "active" if cname == "All" else "")
+                cb.setCursor(Qt.CursorShape.PointingHandCursor)
+                cb.clicked.connect(lambda _c=False, c=cname: self._set_cat_filter(c))
+                cgrid.addWidget(cb, idx_c // c_per_row, idx_c % c_per_row)
+                self._cat_btns[cname] = cb
+            cgrid.setColumnStretch(min(c_per_row, len(all_cat_pills)), 1)
+            root.addLayout(cgrid)
+        else:
+            self._cat_btns = {}
+
+        # Dual pane: Left = Searchable Catalog (click-anywhere toggle + instant tooltips), Right = Active Order
+        body = QHBoxLayout()
+        body.setSpacing(10)
+
+        left_box = QVBoxLayout()
+        left_box.setSpacing(6)
+        self.le_search = QLineEdit(self)
+        self.le_search.setPlaceholderText("Search columns…")
+        self.le_search.textChanged.connect(self._rebuild_catalog)
+        self.cat_list = ClickCheckListWidget(self)
+        self.cat_list.itemChanged.connect(self._on_cat_toggled)
+        self.cat_list.batchToggleFinished.connect(self._on_batch_toggle_finished)
+        left_box.addWidget(self.le_search)
+        left_box.addWidget(self.cat_list, 1)
+
+        right_box = QVBoxLayout()
+        right_box.setSpacing(6)
+        r_hdr = QLabel("Visible Columns (Left → Right Order)", self)
+        r_hdr.setObjectName("CardTitle")
+        self.active_list = InstantTipListWidget(self)
+        r_btns = QHBoxLayout()
+        r_btns.setSpacing(6)
+        b_up = QPushButton("▲ Move Up", self)
+        b_dn = QPushButton("▼ Move Down", self)
+        b_rm = QPushButton("Remove", self)
+        b_rm.setProperty("variant", "danger")
+        b_up.clicked.connect(lambda: self._move_active(-1))
+        b_dn.clicked.connect(lambda: self._move_active(1))
+        b_rm.clicked.connect(self._remove_active)
+        r_btns.addWidget(b_up)
+        r_btns.addWidget(b_dn)
+        r_btns.addStretch(1)
+        r_btns.addWidget(b_rm)
+        right_box.addWidget(r_hdr)
+        right_box.addWidget(self.active_list, 1)
+        right_box.addLayout(r_btns)
+
+        body.addLayout(left_box, 3)
+        body.addLayout(right_box, 2)
+        root.addLayout(body, 1)
+
+        # Footer
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        b_cancel = QPushButton("Cancel", self)
+        b_apply = QPushButton("Apply Columns", self)
+        b_apply.setProperty("variant", "primary")
+        b_cancel.clicked.connect(self.reject)
+        b_apply.clicked.connect(self.accept)
+        foot.addWidget(b_cancel)
+        foot.addWidget(b_apply)
+        root.addLayout(foot)
+
+        self._rebuild_catalog()
+        self._rebuild_active()
+
+    def _normalize_visible(self, keys: list[str]) -> list[str]:
+        clean = list(dict.fromkeys(k for k in keys if k in self._by_key))
+        # Always pin pinned keys to the front in declared order so non-pinned keys can never get trapped above them
+        for pk in reversed(self._pinned):
+            if pk in clean:
+                clean.remove(pk)
+            clean.insert(0, pk)
+        if len(clean) < self._min_active:
+            for k, _, _, _ in self._catalog:
+                if k not in clean:
+                    clean.append(k)
+                    if len(clean) >= self._min_active:
+                        break
+        return clean
+
+    def _set_cat_filter(self, cname: str) -> None:
+        self._active_cat_filter = cname
+        for nm, btn in self._cat_btns.items():
+            chk = nm == cname
+            btn.setChecked(chk)
+            btn.setProperty("variant", "active" if chk else "")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self._rebuild_catalog()
+
+    def _apply_preset(self, cols: list[str]) -> None:
+        self._visible = self._normalize_visible(cols)
+        self._rebuild_catalog()
+        self._rebuild_active()
+
+    def _select_all(self) -> None:
+        self._visible = self._normalize_visible([k for k, _, _, _ in self._catalog])
+        self._rebuild_catalog()
+        self._rebuild_active()
+
+    def _rebuild_active(self) -> None:
+        cur_row = self.active_list.currentRow()
+        self.active_list.clear()
+        for k in self._visible:
+            _k, lbl, cat, tip = self._by_key[k]
+            pin = " (Pinned)" if k in self._pinned else ""
+            it = QListWidgetItem(f"{lbl}  [{cat}]{pin}")
+            it.setData(Qt.ItemDataRole.UserRole, k)
+            if tip:
+                it.setToolTip(tip)
+            self.active_list.addItem(it)
+        cnt = self.active_list.count()
+        if cnt > 0 and cur_row >= 0:
+            self.active_list.setCurrentRow(min(cur_row, cnt - 1))
+        self.lbl_count.setText(f"{len(self._visible)} / {len(self._catalog)} active")
+
+    def _rebuild_catalog(self) -> None:
+        q = self.le_search.text().strip().lower()
+        vis_set = set(self._visible)
+        cf = self._active_cat_filter
+        self.cat_list.blockSignals(True)
+        self.cat_list.clear()
+        for k, lbl, cat, tip in self._catalog:
+            if cf == "Selected Only" and k not in vis_set:
+                continue
+            if cf not in ("All", "Selected Only") and cat != cf:
+                continue
+            disp = f"{cat}: {lbl}"
+            if q and q not in disp.lower() and q not in k.lower() and q not in tip.lower():
+                continue
+            it = QListWidgetItem(disp)
+            it.setData(Qt.ItemDataRole.UserRole, k)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if k in vis_set else Qt.CheckState.Unchecked)
+            if tip:
+                it.setToolTip(tip)
+            self.cat_list.addItem(it)
+        self.cat_list.blockSignals(False)
+
+    def _on_cat_toggled(self, item: QListWidgetItem) -> None:
+        k = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if item.checkState() == Qt.CheckState.Checked:
+            if k not in self._visible:
+                self._visible.append(k)
+        else:
+            if k in self._pinned or len(self._visible) <= self._min_active:
+                self.cat_list.blockSignals(True)
+                item.setCheckState(Qt.CheckState.Checked)
+                self.cat_list._style_item(item)
+                self.cat_list.blockSignals(False)
+                return
+            if k in self._visible:
+                self._visible.remove(k)
+        self._rebuild_active()
+        if self._active_cat_filter == "Selected Only" and not getattr(self.cat_list, "_batch_toggling", False):
+            self._rebuild_catalog()
+
+    def _on_batch_toggle_finished(self) -> None:
+        if self._active_cat_filter == "Selected Only":
+            self._rebuild_catalog()
+
+    def _move_active(self, delta: int) -> None:
+        row = self.active_list.currentRow()
+        nxt = row + delta
+        if row < 0 or not (0 <= nxt < len(self._visible)):
+            return
+        if self._visible[row] in self._pinned or self._visible[nxt] in self._pinned:
+            return
+        self._visible[row], self._visible[nxt] = self._visible[nxt], self._visible[row]
+        self._rebuild_active()
+        self.active_list.setCurrentRow(nxt)
+
+    def _remove_active(self) -> None:
+        row = self.active_list.currentRow()
+        if row < 0 or len(self._visible) <= self._min_active:
+            return
+        if self._visible[row] in self._pinned:
+            return
+        self._visible.pop(row)
+        self._rebuild_active()
+        self._rebuild_catalog()
+
+    def result_columns(self) -> list[str]:
+        return list(self._visible)
+
+
+class EditClubColumnsDialog(_ScopedColumnsDialog):
+    """Dedicated Club Columns editor branded with the Club Shield emblem."""
+
+    def __init__(
+        self,
+        *,
+        catalog: list[tuple[str, str, str, str]],
+        visible_keys: list[str],
+        presets: list[tuple[str, list[str]]],
+        palette: dict[str, Any] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(
+            title="Edit Club Columns",
+            subtitle="Choose & reorder Club table columns — stadium, facilities, finances, average PA, squad depth & manager stats.",
+            badge_icon=club_columns_icon(palette, 26),
+            catalog=catalog,
+            visible_keys=visible_keys,
+            presets=presets,
+            pinned_keys=("club",),
+            min_active=2,
+            parent=parent,
+        )
+
+
+class EditStatsColumnsDialog(_ScopedColumnsDialog):
+    """Dedicated Statistics Table Columns editor branded with the Statistics Bar-Chart emblem."""
+
+    def __init__(
+        self,
+        *,
+        catalog: list[tuple[str, str, str, str]],
+        visible_keys: list[str],
+        presets: list[tuple[str, list[str]]],
+        category_label: str = "",
+        palette: dict[str, Any] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        sub = (
+            f"Choose & reorder any of the {len(catalog)} available statistics for the '{category_label}' view (Player, Club, Age & Pos remain fixed on the left)."
+            if category_label
+            else f"Choose & reorder any of the {len(catalog)} available statistics shown in the Statistics table."
+        )
+        super().__init__(
+            title="Edit Statistics Columns",
+            subtitle=sub,
+            badge_icon=stats_columns_icon(palette, 26),
+            catalog=catalog,
+            visible_keys=visible_keys,
+            presets=presets,
+            pinned_keys=(),
+            min_active=1,
+            parent=parent,
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────

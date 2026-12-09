@@ -6,6 +6,8 @@ import html
 import json
 import math
 import struct
+import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +19,12 @@ from PySide6.QtCore import (
     QPoint,
     QRect,
     QSettings,
+    QSize,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QMouseEvent, QPainter, QPalette
+from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QIcon, QMouseEvent, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -37,6 +40,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
@@ -59,6 +63,7 @@ from qt_ui.theme import (
     ability_color,
     club_badge_pixmap,
     club_cell_fg_color,
+    club_columns_icon,
     club_row_bg_color,
     compute_loan_badge_layout,
     flag_pixmap,
@@ -229,33 +234,1109 @@ _CLUB_REC_SIZE = _CLUB_REC_STRUCT.size  # 124 bytes
 _I64_MIN = -(1 << 63)
 _LIVE_PTS_NONE = -32768  # i16::MIN sentinel from Rust clubs.rs
 
-# (col_key, header_label, rust_sort_col, default_desc, default_width, align_right, privacy_gate)
-_CLUB_COL_SPECS: tuple[tuple[str, str, int, bool, int, bool, str], ...] = (
-    ("club", "Club", 0, False, 205, False, ""),
-    ("nation", "Nation", 1, False, 136, False, ""),
-    ("league", "League", 2, False, 148, False, ""),
-    ("pos", "Pos", 3, False, 74, True, ""),
-    ("manager", "Manager", 4, False, 168, False, ""),
-    ("mgr_ca", "Mgr CA", 5, True, 74, True, "ca"),
-    ("squad", "Squad", 6, True, 66, True, ""),
-    ("total_value", "Squad Value", 7, True, 114, True, ""),
-    ("avg_value", "Avg Value", 8, True, 102, True, ""),
-    ("wage_yr", "Wage/yr", 9, True, 108, True, ""),
-    ("reputation", "Rep", 10, True, 74, True, "rep"),
-    ("avg_age", "Avg Age", 11, False, 74, True, ""),
-    ("avg_ca", "Avg CA", 12, True, 74, True, "ca"),
-    ("top11_ca", "Top 11 CA", 13, True, 86, True, "ca"),
-    ("avg_pa", "Avg PA", 14, True, 74, True, "pa"),
-    ("avg_proj_ca", "Proj CA", 15, True, 78, True, "proj"),
-    ("avg_ip", "Avg IP", 16, True, 74, True, "dwrs"),
-    ("avg_oop", "Avg OOP", 17, True, 78, True, "dwrs"),
-    ("wonderkids", "U21 WK", 18, True, 76, True, "pa"),
-    ("avg_rating", "AvgR", 19, True, 68, True, ""),
-    ("total_goals", "Goals", 20, True, 68, True, ""),
-    ("balance", "Balance", 21, True, 106, True, ""),
-    ("transfer_budget", "Trans. Budget", 22, True, 114, True, ""),
-    ("top_player", "Star Player", 23, False, 162, False, ""),
+# (col_key, header_label, rust_sort_col_or_-1, default_desc, default_width, align_right, privacy_gate, category, tooltip)
+_CLUB_COL_SPECS: tuple[tuple[str, str, int, bool, int, bool, str, str, str], ...] = (
+    # Identity & League
+    ("club", "Club", 0, False, 205, False, "", "Identity & League", "Club name with primary/secondary kit crest (always pinned)"),
+    ("nation", "Nation", 1, False, 136, False, "", "Identity & League", "Club nation with flag"),
+    ("league", "League", 2, False, 158, False, "", "Identity & League", "Current domestic league (both loaded & unloaded leagues)"),
+    ("pos", "Pos", 3, False, 74, True, "", "Identity & League", "Current or last known league position"),
+    ("live_pts", "Pts", -1, True, 60, True, "", "Identity & League", "Current live league points (loaded leagues)"),
+    ("last_pos", "Prev Pos", -1, False, 74, True, "", "Identity & League", "Previous season finishing league position"),
+    ("reputation", "Rep", 10, True, 74, True, "rep", "Identity & League", "Club reputation (0–10,000)"),
+    ("loaded_status", "League Status", -1, True, 94, False, "", "Identity & League", "Active/loaded playable league vs view-only/unloaded"),
+    ("parent_club", "Parent Club", -1, False, 154, False, "", "Identity & League", "Parent / senior affiliate club (if affiliate or B-team)"),
+    # Stadium & Facilities
+    ("stadium_cap", "Stadium", -1, True, 92, True, "", "Stadium & Facilities", "Total stadium capacity"),
+    ("stadium_seated", "Seated", -1, True, 86, True, "", "Stadium & Facilities", "All-seater stadium capacity"),
+    ("stadium_expansion", "Max Expand", -1, True, 92, True, "", "Stadium & Facilities", "Maximum stadium expansion capacity"),
+    ("stadium_built", "Built", -1, False, 64, True, "", "Stadium & Facilities", "Year stadium was built"),
+    ("training_fac", "Training", -1, True, 76, True, "", "Stadium & Facilities", "Training facilities rating (1–20)"),
+    ("youth_fac", "Youth Fac.", -1, True, 82, True, "", "Stadium & Facilities", "Youth facilities rating (1–20)"),
+    ("academy", "Academy", -1, True, 76, True, "", "Stadium & Facilities", "Academy / Junior coaching rating (1–20)"),
+    ("youth_rec", "Youth Rec.", -1, True, 84, True, "", "Stadium & Facilities", "Youth recruitment network rating (1–20)"),
+    ("corp_fac", "Corporate", -1, True, 82, True, "", "Stadium & Facilities", "Corporate facilities rating (1–20)"),
+    # Management
+    ("manager", "Manager", 4, False, 168, False, "", "Management", "Current head manager / head coach"),
+    ("mgr_ca", "Mgr CA", 5, True, 74, True, "ca", "Management", "Head manager Current Ability"),
+    ("mgr_age", "Mgr Age", -1, False, 72, True, "", "Management", "Head manager age"),
+    # Ability & Potential
+    ("avg_ca", "Avg CA", 12, True, 74, True, "ca", "Ability & Potential", "Mean squad Current Ability"),
+    ("top11_ca", "Top 11 CA", 13, True, 86, True, "ca", "Ability & Potential", "Mean Current Ability of best 11 players"),
+    ("max_ca", "Max CA", -1, True, 72, True, "ca", "Ability & Potential", "Highest individual CA in squad"),
+    ("avg_pa", "Avg PA", 14, True, 74, True, "pa", "Ability & Potential", "Mean squad Potential Ability"),
+    ("max_pa", "Max PA", -1, True, 72, True, "pa", "Ability & Potential", "Highest individual PA in squad"),
+    ("avg_gap", "Avg Gap", -1, True, 76, True, "gap", "Ability & Potential", "Mean remaining potential headroom (Avg PA − Avg CA)"),
+    ("avg_proj_ca", "Proj CA", 15, True, 78, True, "proj", "Ability & Potential", "Mean projected CA across squad"),
+    ("avg_dev_pct", "Avg Dev%", -1, True, 82, True, "dev", "Ability & Potential", "Mean development probability % across squad"),
+    ("avg_ip", "Avg IP", 16, True, 74, True, "dwrs", "Ability & Potential", "Mean In-Possession DWRS score"),
+    ("avg_oop", "Avg OOP", 17, True, 78, True, "dwrs", "Ability & Potential", "Mean Out-of-Possession DWRS score"),
+    ("wonderkids", "U21 WK", 18, True, 76, True, "pa", "Ability & Potential", "Players aged ≤21 with PA ≥ 150"),
+    # Finances & Wages
+    ("total_value", "Squad Value", 7, True, 114, True, "", "Finances & Wages", "Total estimated transfer value of squad"),
+    ("avg_value", "Avg Value", 8, True, 102, True, "", "Finances & Wages", "Average transfer value per player"),
+    ("wage_yr", "Wage/yr", 9, True, 108, True, "", "Finances & Wages", "Total annual player wage bill"),
+    ("wage_wk", "Wage/wk", -1, True, 102, True, "", "Finances & Wages", "Total weekly player wage bill"),
+    ("avg_wage_yr", "Avg Wage/yr", -1, True, 106, True, "", "Finances & Wages", "Average annual wage per player"),
+    ("wage_budget_wk", "Wage Budget", -1, True, 110, True, "", "Finances & Wages", "Weekly board wage budget (loaded clubs)"),
+    ("balance", "Balance", 21, True, 106, True, "", "Finances & Wages", "Club bank balance (loaded clubs)"),
+    ("transfer_budget", "Trans. Budget", 22, True, 114, True, "", "Finances & Wages", "Remaining transfer budget (loaded clubs)"),
+    ("net_transfers", "Net Spend", -1, True, 106, True, "", "Finances & Wages", "Season net transfer spend (loaded clubs)"),
+    # Squad & Performance
+    ("squad", "Squad", 6, True, 66, True, "", "Squad & Performance", "Total players at club"),
+    ("avg_age", "Avg Age", 11, False, 74, True, "", "Squad & Performance", "Average squad age"),
+    ("u21_count", "U21s", -1, True, 62, True, "", "Squad & Performance", "Squad players aged ≤21"),
+    ("loaned_in", "Loans In", -1, True, 74, True, "", "Squad & Performance", "Players currently on loan at the club"),
+    ("expiring_12m", "Exp ≤12m", -1, True, 78, True, "", "Squad & Performance", "Squad players with contracts expiring within 12 months"),
+    ("avg_height", "Avg Height", -1, True, 86, True, "", "Squad & Performance", "Average squad height"),
+    ("avg_player_rep", "Avg Pl. Rep", -1, True, 88, True, "rep", "Squad & Performance", "Average player current reputation"),
+    ("avg_rating", "AvgR", 19, True, 68, True, "", "Squad & Performance", "Average squad season match rating"),
+    ("total_goals", "Goals", 20, True, 68, True, "", "Squad & Performance", "Total season goals across squad"),
+    ("total_assists", "Assists", -1, True, 68, True, "", "Squad & Performance", "Total season assists across squad"),
+    ("total_caps", "Int'l Caps", -1, True, 78, True, "", "Squad & Performance", "Total senior international caps across squad"),
+    ("top_player", "Star Player", 23, False, 162, False, "", "Squad & Performance", "Highest-valued / top-rated player at club"),
 )
+_CLUB_COL_BY_KEY: dict[str, tuple[str, str, int, bool, int, bool, str, str, str]] = {c[0]: c for c in _CLUB_COL_SPECS}
+_DEFAULT_CLUB_COLS: tuple[str, ...] = (
+    "club", "nation", "league", "pos", "manager", "mgr_ca", "squad",
+    "total_value", "avg_value", "wage_yr", "reputation", "stadium_cap",
+    "avg_age", "avg_ca", "top11_ca", "avg_pa", "avg_proj_ca",
+    "avg_ip", "avg_oop", "wonderkids", "avg_rating", "total_goals",
+    "balance", "transfer_budget", "top_player",
+)
+_CLUB_COL_PRESETS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Default Overview", _DEFAULT_CLUB_COLS),
+    ("Stadium & Facilities", (
+        "club", "nation", "league", "reputation", "stadium_cap", "stadium_seated",
+        "stadium_expansion", "stadium_built", "training_fac", "youth_fac", "academy",
+        "youth_rec", "corp_fac", "balance", "transfer_budget",
+    )),
+    ("Youth & Potential", (
+        "club", "nation", "league", "squad", "avg_age", "u21_count", "wonderkids",
+        "avg_ca", "avg_pa", "max_pa", "avg_gap", "avg_proj_ca", "avg_dev_pct",
+        "youth_fac", "academy", "youth_rec", "top_player",
+    )),
+    ("Finances & Wages", (
+        "club", "nation", "league", "reputation", "total_value", "avg_value",
+        "wage_yr", "wage_wk", "avg_wage_yr", "wage_budget_wk",
+        "balance", "transfer_budget", "net_transfers", "expiring_12m", "loaned_in",
+    )),
+    ("Squad Depth & Form", (
+        "club", "nation", "league", "pos", "live_pts", "manager", "mgr_ca", "mgr_age",
+        "squad", "avg_age", "top11_ca", "max_ca", "avg_ip", "avg_oop",
+        "avg_rating", "total_goals", "total_assists", "total_caps", "avg_height", "top_player",
+    )),
+    ("All Club Columns", tuple(c[0] for c in _CLUB_COL_SPECS)),
+)
+_CLUB_COLS_PREF_KEY = "clubs_table/columns_v1"
+_CLUB_MONEY_COL_KEYS = frozenset({
+    "total_value", "avg_value", "wage_yr", "wage_wk", "avg_wage_yr",
+    "wage_budget_wk", "balance", "transfer_budget", "net_transfers",
+})
+
+
+def _load_club_col_prefs() -> list[str]:
+    qs = QSettings("FMPY27", "FMPY27")
+    raw = qs.value(_CLUB_COLS_PREF_KEY, "")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                clean = list(dict.fromkeys(str(k) for k in parsed if str(k) in _CLUB_COL_BY_KEY))
+                if "club" in clean:
+                    clean.remove("club")
+                clean.insert(0, "club")
+                if len(clean) >= 2:
+                    return clean
+        except Exception:
+            pass
+    return list(_DEFAULT_CLUB_COLS)
+
+
+def _save_club_col_prefs(cols: list[str]) -> None:
+    qs = QSettings("FMPY27", "FMPY27")
+    clean = list(dict.fromkeys(k for k in cols if k in _CLUB_COL_BY_KEY))
+    if "club" in clean:
+        clean.remove("club")
+    clean.insert(0, "club")
+    qs.setValue(_CLUB_COLS_PREF_KEY, json.dumps(clean, separators=(",", ":")))
+    qs.sync()
+
+
+# ── Continent & Prestige Ordering for Searchable League Picker ─────────
+_CONTINENT_ORDER: tuple[str, ...] = (
+    "Europe",
+    "South America",
+    "North & Central America",
+    "Asia & Oceania",
+    "Africa",
+    "Other",
+)
+_CONTINENT_SHORT: dict[str, str] = {
+    "Europe": "Europe",
+    "South America": "S. America",
+    "North & Central America": "N. America",
+    "Asia & Oceania": "Asia & Oc.",
+    "Africa": "Africa",
+}
+_NATION_TO_CONTINENT: dict[str, str] = {
+    # Europe (UEFA)
+    **{k: "Europe" for k in (
+        "GB-ENG", "ES", "IT", "DE", "FR", "PT", "NL", "BE", "TR", "GB-SCT",
+        "AT", "CH", "GR", "DK", "HR", "CZ", "PL", "NO", "SE", "UA", "RS", "RO",
+        "RU", "HU", "CY", "IL", "SK", "BG", "SI", "IE", "FI", "IS", "BA",
+        "GB-WLS", "GB-NIR", "AZ", "GE", "AM", "KZ", "AL", "MK", "ME", "XK",
+        "BY", "LT", "LV", "EE", "MD", "LU", "MT", "FO", "GI", "AD", "SM", "LI",
+        "GB", "MC", "ES-PV",
+    )},
+    # South America (CONMEBOL)
+    **{k: "South America" for k in ("BR", "AR", "CO", "CL", "UY", "EC", "PY", "PE", "VE", "BO", "GY", "SR", "GF")},
+    # North & Central America (CONCACAF)
+    **{k: "North & Central America" for k in (
+        "MX", "US", "CA", "CR", "HN", "PA", "JM", "SV", "GT", "TT", "HT", "CU",
+        "DO", "NI", "CW", "BB", "BZ", "PR", "GP", "MQ", "BM", "AG", "GD", "KN",
+        "LC", "VC", "AI", "AW", "BQ", "BS", "DM", "KY", "MF", "MS", "SX", "TC", "VG", "VI",
+    )},
+    # Asia & Oceania (AFC + OFC)
+    **{k: "Asia & Oceania" for k in (
+        "SA", "JP", "KR", "AU", "AE", "QA", "CN", "IR", "UZ", "IQ", "JO", "OM",
+        "BH", "KW", "TH", "VN", "MY", "ID", "IN", "SG", "HK", "PH", "SY", "LB",
+        "PS", "YE", "KP", "TW", "MM", "KH", "LA", "BD", "PK", "LK", "NP", "AF",
+        "TJ", "TM", "KG", "MN", "NZ", "FJ", "PG", "NC", "PF", "SB", "VU", "WS",
+        "AS", "BN", "BT", "CK", "GU", "MO", "MP", "MV", "TL", "TO", "TV",
+    )},
+    # Africa (CAF)
+    **{k: "Africa" for k in (
+        "EG", "MA", "ZA", "TN", "DZ", "NG", "GH", "SN", "CI", "CM", "ML", "BF",
+        "CD", "CG", "GN", "GA", "ZM", "ZW", "AO", "TZ", "KE", "UG", "SD", "LY",
+        "ET", "BJ", "TG", "NE", "MR", "CV", "GM", "GW", "SL", "LR", "GQ", "CF",
+        "TD", "RW", "BI", "MW", "MZ", "NA", "BW", "LS", "SZ", "MG", "MU", "KM",
+        "SC", "SO", "DJ", "ER", "SS", "ST", "TZ-ZN", "RE", "YT",
+    )},
+}
+_COUNTRY_PRESTIGE_LIST: tuple[str, ...] = (
+    # Europe top-to-bottom
+    "GB-ENG", "ES", "IT", "DE", "FR", "PT", "NL", "BE", "TR", "GB-SCT",
+    "AT", "CH", "GR", "DK", "HR", "CZ", "PL", "NO", "SE", "UA", "RS", "RO",
+    "RU", "HU", "CY", "IL", "SK", "BG", "SI", "IE", "FI", "IS", "BA",
+    "GB-WLS", "GB-NIR", "GB", "AZ", "GE", "AM", "KZ", "AL", "MK", "ME", "BY",
+    "LT", "LV", "EE", "MD", "LU", "MT", "FO", "GI",
+    # South America
+    "BR", "AR", "CO", "CL", "UY", "EC", "PY", "PE", "VE", "BO",
+    # North & Central America
+    "MX", "US", "CA", "CR", "HN", "PA", "JM", "GT", "SV",
+    # Asia & Oceania
+    "SA", "JP", "KR", "AU", "AE", "QA", "CN", "IR", "UZ", "IQ", "TH", "IN", "MY", "ID", "VN", "NZ",
+    # Africa
+    "EG", "MA", "ZA", "TN", "DZ", "NG", "GH", "SN", "CI", "CM", "CD", "ZM", "AO", "TZ", "KE",
+)
+_COUNTRY_PRESTIGE_RANK: dict[str, int] = {k: i for i, k in enumerate(_COUNTRY_PRESTIGE_LIST)}
+
+# Complete tier priority covering 130/130 COMPETITION_DB_NAMES so top flights ALWAYS sort above lower/synthetic tiers
+_LEAGUE_TIER_PRIORITY: dict[str, int] = {
+    # England
+    "Premier League": 1, "EFL Championship": 2, "EFL League One": 3, "EFL League Two": 4,
+    "National League": 5, "National League South": 6, "National League North / South": 6,
+    # Spain
+    "La Liga": 1, "La Liga 2": 2, "Primera Federación Gr. 1": 3, "Primera Federación Gr. 2": 4,
+    "Segunda Federación Gr. 1": 5, "Segunda Federación Gr. 2": 6, "Segunda Federación Gr. 4": 6,
+    # Italy
+    "Serie A": 1, "Serie B": 2, "Serie C Girone A": 3, "Serie C Girone B": 4, "Serie C Girone C": 5,
+    # Germany
+    "Bundesliga": 1, "2. Bundesliga": 2, "3. Liga": 3,
+    "Regionalliga Südwest": 4, "Regionalliga Bayern": 5, "Regionalliga Nordost": 6,
+    # France
+    "Ligue 1": 1, "Ligue 2": 2, "Championnat National": 3,
+    "National 2 Gr. A": 4, "National 2 Gr. B": 5, "National 2 Gr. C": 6,
+    # Portugal / Netherlands / Belgium / Turkey / Scotland
+    "Liga Portugal": 1, "Liga Portugal 2": 2, "Liga 3": 3,
+    "Eredivisie": 1, "Eerste Divisie": 2, "Tweede Divisie": 3,
+    "Belgian Pro League": 1, "Challenger Pro League": 2, "Belgian National Division 1": 3,
+    "Süper Lig": 1, "TFF 1. Lig": 2, "TFF 2. Lig (Beyaz)": 3, "TFF 2. Lig (Kırmızı)": 4,
+    "Scottish Premiership": 1, "Scottish Championship": 2, "Scottish League One": 3, "Scottish League Two": 4,
+    # Rest of Europe
+    "Austrian Bundesliga": 1, "Austrian 2. Liga": 2,
+    "Swiss Super League": 1, "Swiss Challenge League": 2,
+    "Super League Greece": 1, "Super League Greece 2": 2,
+    "Danish Superliga": 1, "Danish 1. Division": 2,
+    "Eliteserien": 1, "OBOS-ligaen": 2,
+    "Allsvenskan": 1, "Superettan": 2,
+    "Czech First League": 1, "Czech National League": 2,
+    "Croatian HNL": 1, "Prva NL (Croatia)": 2,
+    "Ekstraklasa": 1, "I Liga (Poland)": 2,
+    "Russian Premier League": 1, "Russian First League": 2,
+    "Ukrainian Premier League": 1, "Ukrainian First League": 2,
+    "Serbian SuperLiga": 1, "Serbian First League": 2,
+    "Romanian SuperLiga": 1, "Liga II (Romania)": 2,
+    "Nemzeti Bajnokság I": 1,
+    "Cypriot First Division": 1,
+    "Israeli Premier League": 1,
+    "Bulgarian First League": 1,
+    "Slovak First League": 1,
+    "Slovenian PrvaLiga": 1,
+    "Veikkausliiga": 1,
+    "Besta deild karla": 1,
+    "Premier League of Bosnia": 1,
+    "Azerbaijan Premier League": 1,
+    "Erovnuli Liga": 1,
+    "Armenian Premier League": 1,
+    "League of Ireland Premier Division": 1, "League of Ireland First Division": 2,
+    "Cymru Premier": 1,
+    # South America
+    "Brasileirão Série A": 1, "Brasileirão Série B": 2, "Brasileirão Série C": 3, "Brasileirão Série D": 4,
+    "Liga Profesional Argentina": 1, "Primera Nacional (Argentina)": 2,
+    "Categoría Primera A": 1, "Categoría Primera B": 2,
+    "Campeonato Nacional (Chile)": 1, "Primera B (Chile)": 2,
+    "Primera División (Uruguay)": 1, "Segunda División (Uruguay)": 2,
+    "LigaPro (Ecuador)": 1,
+    "Liga 1 (Peru)": 1,
+    "Primera División (Paraguay)": 1,
+    "Liga FUTVE": 1,
+    # North & Central America
+    "Liga MX": 1, "Liga de Expansión MX": 2,
+    "MLS": 1, "NWSL": 1, "USL Championship West": 2, "USL Championship East": 3,
+    "Canadian Premier League": 1,
+    # Asia & Oceania
+    "Saudi Pro League": 1,
+    "J1 League": 1, "J2 League": 2, "J3 League": 3,
+    "K League 1": 1, "K League 2": 2, "K3 League": 3,
+    "A-League Men": 1, "A-League Women": 1,
+    "UAE Pro League": 1,
+    "Qatar Stars League": 1,
+    "Chinese Super League": 1,
+    "Persian Gulf Pro League": 1,
+    "Uzbekistan Super League": 1,
+    "Kazakhstan Premier League": 1,
+    # Africa
+    "Egyptian Premier League": 1,
+    "South African Premiership": 1, "Motsepe Foundation Championship": 2,
+    "Botola Pro": 1,
+    "Tunisian Ligue 1": 1,
+}
+
+_LEAGUE_FOLD_TABLE = str.maketrans({
+    "ı": "i", "İ": "i", "ø": "o", "Ø": "o", "ł": "l", "Ł": "l", "đ": "d", "Đ": "d", "ß": "ss", "ẞ": "ss",
+})
+
+
+def _fold_league_search(s: str) -> str:
+    """Accent-/diacritic-insensitive search folding (matches 'Super Lig', 'Brasileirao', 'Kirmizi', etc.)."""
+    t = str(s or "").translate(_LEAGUE_FOLD_TABLE)
+    nfkd = unicodedata.normalize("NFKD", t)
+    return "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn").casefold()
+
+
+def _continent_for_nation(nkey: str) -> str:
+    k = str(nkey or "").strip().upper()
+    return _NATION_TO_CONTINENT.get(k, "Other")
+
+
+def _league_sort_tuple(lg: dict[str, Any]) -> tuple[int, float, int, str]:
+    nm = str(lg.get("name") or "")
+    prio = _LEAGUE_TIER_PRIORITY.get(nm)
+    if prio is None:
+        if " League (#" in nm and nm.endswith(")"):
+            prio = 1000
+        elif " Women's Division " in nm:
+            tail = nm.rsplit(" Women's Division ", 1)[-1].strip()
+            prio = (200 + int(tail)) if (tail.isascii() and tail.isdigit()) else 200
+        elif " Division " in nm:
+            tail = nm.rsplit(" Division ", 1)[-1].strip()
+            prio = (100 + int(tail)) if (tail.isascii() and tail.isdigit()) else 20
+        else:
+            # Real named leagues (e.g. loaded save competition_name) always outrank synthetic Division N fallbacks
+            prio = 20
+    return (prio, -float(lg.get("avg_rep") or 0.0), -int(lg.get("count") or 0), nm.lower())
+
+
+def _group_leagues_by_continent_country(
+    leagues: list[dict[str, Any]],
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Group rich league dicts into [(continent, [country_block, ...])] ordered Europe-first -> prestige -> tier."""
+    by_cont: dict[str, dict[str, dict[str, Any]]] = {}
+    for lg in leagues:
+        nm = str(lg.get("name") or "").strip()
+        if not nm:
+            continue
+        nk = str(lg.get("nation_key") or "").strip().upper()
+        if nk == "XX":
+            nk = ""
+        nname = str(lg.get("nation_name") or "").strip() or (nation_display_name(nk) if nk else "International")
+        cont = _continent_for_nation(nk)
+        c_key = nk or f"__{nname.lower()}"
+        c_map = by_cont.setdefault(cont, {})
+        c_blk = c_map.get(c_key)
+        if c_blk is None:
+            c_blk = {
+                "nation_key": nk,
+                "nation_name": nname,
+                "continent": cont,
+                "leagues": [],
+                "max_rep": 0.0,
+            }
+            c_map[c_key] = c_blk
+        c_blk["leagues"].append(lg)
+        rep = float(lg.get("avg_rep") or 0.0)
+        if rep > c_blk["max_rep"]:
+            c_blk["max_rep"] = rep
+
+    out: list[tuple[str, list[dict[str, Any]]]] = []
+    for cont in _CONTINENT_ORDER:
+        c_map = by_cont.get(cont)
+        if not c_map:
+            continue
+        c_list = list(c_map.values())
+        for cb in c_list:
+            cb["leagues"].sort(key=_league_sort_tuple)
+        c_list.sort(
+            key=lambda cb: (
+                _COUNTRY_PRESTIGE_RANK.get(cb["nation_key"], 9999),
+                -cb["max_rep"],
+                cb["nation_name"].lower(),
+            )
+        )
+        out.append((cont, c_list))
+    return out
+
+
+class _LeaguePickerPopup(QFrame):
+    """Searchable Continent -> Country (SVG Flag) -> Expandable Lower Tiers multi-select league picker popup."""
+
+    leagueSelected = Signal(str)
+    leaguesChanged = Signal(list)
+
+    _HEADLINE_COUNT = 2  # Show top 2 tiers directly (e.g. PL + C'ship), expand country button for lower tiers
+
+    def __init__(self, palette: dict[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("LeaguePickerPopup")
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        self._palette = palette
+        self._zoom_pct: int = 100
+        self._leagues: list[dict[str, Any]] = []
+        self._grouped_cache: list[tuple[str, list[dict[str, Any]]]] = []
+        self._selected_list: list[str] = []
+        self._last_anchor_league: str = ""
+        self._visible_league_names: list[str] = []
+        self._row_btns: dict[str, tuple[QPushButton, dict[str, Any], int]] = {}
+        self._b_all: QPushButton | None = None
+        self._continent_filter: str = "All"
+        self._expanded_countries: set[str] = set()
+        self._closing_internally: bool = False
+        self._suppress_reopen_until: float = 0.0
+        self.setMinimumWidth(360)
+        self.setMaximumWidth(860)
+        self.setMinimumHeight(280)
+        self.setMaximumHeight(940)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 11, 12, 11)
+        root.setSpacing(8)
+
+        # Search input (matches league, country, OR continent name — accent-insensitive!)
+        self.le_search = QLineEdit(self)
+        self.le_search.setPlaceholderText("Search league, country, or continent (e.g. Europe, England, Liga)…")
+        self.le_search.setClearButtonEnabled(True)
+        self.le_search.textChanged.connect(self._on_search_changed)
+        root.addWidget(self.le_search)
+
+        # Continent filter pills (escape '&' -> '&&' so Qt never parses mnemonics)
+        pill_row = QHBoxLayout()
+        pill_row.setContentsMargins(0, 0, 0, 0)
+        pill_row.setSpacing(4)
+        self._cont_btns: dict[str, QPushButton] = {}
+        for ckey, clbl in (
+            ("All", "All"),
+            ("Europe", "Europe"),
+            ("South America", "S. America"),
+            ("North & Central America", "N. America"),
+            ("Asia & Oceania", "Asia && Oc."),
+            ("Africa", "Africa"),
+        ):
+            b = QPushButton(clbl, self)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, k=ckey: self._set_continent_filter(k))
+            self._cont_btns[ckey] = b
+            pill_row.addWidget(b)
+        pill_row.addStretch(1)
+        root.addLayout(pill_row)
+
+        # Compact inline multi-select info hint + Clear All Selection button
+        info_row = QHBoxLayout()
+        info_row.setContentsMargins(2, 0, 2, 0)
+        info_row.setSpacing(8)
+        self.lbl_multi_hint = QLabel("Click: pick 1  ·  Ctrl+Click: multi-select  ·  Shift+Click: range", self)
+        self.lbl_multi_hint.setWordWrap(True)
+        self.btn_clear_all = QPushButton("Clear All", self)
+        self.btn_clear_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_all.setToolTip("Clear all selected leagues and show all clubs")
+        self.btn_clear_all.clicked.connect(self._clear_all_selection)
+        info_row.addWidget(self.lbl_multi_hint, 1)
+        info_row.addWidget(self.btn_clear_all, 0)
+        root.addLayout(info_row)
+
+        # Scrollable hierarchical continent -> country -> leagues list
+        self.scroll = QScrollArea(self)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.scroll.viewport().setStyleSheet("background: transparent;")
+        self._body = QWidget(self.scroll)
+        self._body.setStyleSheet("background: transparent;")
+        self._body_lay = QVBoxLayout(self._body)
+        self._body_lay.setContentsMargins(2, 2, 4, 6)
+        self._body_lay.setSpacing(3)
+        self.scroll.setWidget(self._body)
+        root.addWidget(self.scroll, 1)
+
+        self.apply_palette(palette)
+
+    def _scale(self) -> float:
+        return max(0.85, min(1.75, float(self._zoom_pct) / 100.0))
+
+    def _base_font_px(self) -> int:
+        sc = self._scale()
+        fpt = float(self._palette.get("font_pt") or 11)
+        return max(12, round(fpt * 1.24 * sc))
+
+    def _anchor_contains_global(self, gpos: QPoint) -> bool:
+        anchor = self.parentWidget()
+        if anchor is None or not anchor.isVisible():
+            return False
+        return anchor.rect().contains(anchor.mapFromGlobal(gpos))
+
+    def consume_toggle_close_guard(self) -> bool:
+        now = time.monotonic()
+        if now < self._suppress_reopen_until:
+            self._suppress_reopen_until = 0.0
+            return True
+        return False
+
+    def showEvent(self, event: Any) -> None:
+        self._suppress_reopen_until = 0.0
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        super().showEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if not self.rect().contains(event.position().toPoint()):
+            gpos = event.globalPosition().toPoint()
+            if self._anchor_contains_global(gpos):
+                self._suppress_reopen_until = time.monotonic() + 0.14
+            # Clicking anywhere outside closes the dropdown without replaying the click to underlying rows/buttons
+            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+            self._closing_internally = True
+            try:
+                self.hide()
+            finally:
+                self._closing_internally = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event: Any) -> None:
+        if not self._closing_internally and self._anchor_contains_global(QCursor.pos()):
+            self._suppress_reopen_until = time.monotonic() + 0.14
+        super().hideEvent(event)
+
+    def apply_palette(self, pal: dict[str, Any], *, zoom_pct: int | None = None) -> None:
+        self._palette = pal
+        if zoom_pct is not None:
+            self._zoom_pct = max(50, min(200, int(zoom_pct)))
+        base_px = self._base_font_px()
+        is_light = _is_light(pal)
+        bg = pal.get("panel", "#0f151e")
+        bd = pal.get("accent", "#60a5fa") if not is_light else pal.get("line", "#cbd5e1")
+        muted = pal.get("muted", "#96a4b8")
+        self.setStyleSheet(
+            f"QFrame#LeaguePickerPopup {{ background-color: {bg}; border: 1px solid {bd}; border-radius: 9px; }}"
+        )
+        search_px = max(15, base_px + 1)
+        pill_px = max(13, base_px - 1)
+        hint_px = max(12, base_px - 1)
+        clr_px = max(13, base_px - 1)
+        self.le_search.setStyleSheet(f"QLineEdit {{ font-size: {search_px}px; padding: 7px 11px; }}")
+        for b in self._cont_btns.values():
+            b.setStyleSheet(f"QPushButton {{ padding: 4px 9px; font-size: {pill_px}px; font-weight: 600; }}")
+        self.lbl_multi_hint.setStyleSheet(f"color: {muted}; font-size: {hint_px}px; background: transparent;")
+        self.btn_clear_all.setStyleSheet(f"QPushButton {{ padding: 4px 11px; font-size: {clr_px}px; font-weight: 600; }}")
+        self._sync_clear_all_btn()
+
+    def _sync_clear_all_btn(self) -> None:
+        n = len(self._selected_list)
+        self.btn_clear_all.setText(f"Clear All ({n})" if n > 0 else "Clear All")
+        self.btn_clear_all.setEnabled(n > 0)
+        self.btn_clear_all.setProperty("variant", "active" if n > 0 else "")
+        self.btn_clear_all.style().unpolish(self.btn_clear_all)
+        self.btn_clear_all.style().polish(self.btn_clear_all)
+
+    def configure(
+        self,
+        leagues: list[dict[str, Any]],
+        selected: list[str] | tuple[str, ...] | str,
+        palette: dict[str, Any],
+        *,
+        zoom_pct: int | None = None,
+    ) -> None:
+        self._leagues = list(leagues or [])
+        self._grouped_cache = _group_leagues_by_continent_country(self._leagues)
+        if isinstance(selected, str):
+            sel_clean = [selected] if selected.strip() else []
+        else:
+            sel_clean = list(dict.fromkeys(str(x).strip() for x in (selected or ()) if str(x or "").strip()))
+        self._selected_list = sel_clean
+        self._last_anchor_league = sel_clean[-1] if sel_clean else ""
+        self.apply_palette(palette, zoom_pct=zoom_pct)
+        self._continent_filter = "All"
+        # Auto-expand every country holding any currently selected lower-tier league
+        self._expanded_countries.clear()
+        if self._selected_list:
+            sel_set = set(self._selected_list)
+            for _cont, c_blocks in self._grouped_cache:
+                for cb in c_blocks:
+                    lgs = cb["leagues"]
+                    for idx_l, lg in enumerate(lgs):
+                        if lg["name"] in sel_set and idx_l >= self._HEADLINE_COUNT:
+                            self._expanded_countries.add(cb["nation_key"] or cb["nation_name"])
+                            break
+        self.le_search.blockSignals(True)
+        self.le_search.clear()
+        self.le_search.blockSignals(False)
+        self._sync_cont_pills()
+        self._sync_clear_all_btn()
+        self._rebuild_list()
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def _sync_cont_pills(self) -> None:
+        for k, b in self._cont_btns.items():
+            on = k == self._continent_filter
+            b.setChecked(on)
+            b.setProperty("variant", "active" if on else "")
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _set_continent_filter(self, cont_key: str) -> None:
+        self._continent_filter = cont_key
+        self._sync_cont_pills()
+        self._rebuild_list()
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def _on_search_changed(self) -> None:
+        self._rebuild_list()
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def _toggle_country(self, country_id: str) -> None:
+        if country_id in self._expanded_countries:
+            self._expanded_countries.discard(country_id)
+        else:
+            self._expanded_countries.add(country_id)
+        vpos = self.scroll.verticalScrollBar().value()
+        self._rebuild_list()
+        QTimer.singleShot(0, self, lambda p=vpos: self.scroll.verticalScrollBar().setValue(p))
+
+    def _emit_selection(self) -> None:
+        out = list(self._selected_list)
+        self.leaguesChanged.emit(out)
+        self.leagueSelected.emit(out[0] if len(out) == 1 else "")
+
+    def _clear_all_selection(self, *, close_popup: bool = False) -> None:
+        changed = bool(self._selected_list)
+        self._selected_list = []
+        self._last_anchor_league = ""
+        self._refresh_visible_row_styles()
+        self._sync_clear_all_btn()
+        if close_popup:
+            self._closing_internally = True
+            try:
+                self.hide()
+            finally:
+                self._closing_internally = False
+        if changed or close_popup:
+            self._emit_selection()
+
+    def _pick(self, lg_name: str, *, force_modifiers: Qt.KeyboardModifier | None = None) -> None:
+        if not lg_name:
+            self._clear_all_selection(close_popup=True)
+            return
+        mods = force_modifiers if force_modifiers is not None else QApplication.keyboardModifiers()
+        is_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        is_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+
+        if is_shift:
+            vis = self._visible_league_names
+            if self._last_anchor_league in vis and lg_name in vis:
+                i0 = vis.index(self._last_anchor_league)
+                i1 = vis.index(lg_name)
+                lo, hi = (i0, i1) if i0 <= i1 else (i1, i0)
+                rng = vis[lo : hi + 1]
+                if is_ctrl:
+                    existing = set(self._selected_list)
+                    for nm in rng:
+                        if nm not in existing:
+                            self._selected_list.append(nm)
+                            existing.add(nm)
+                else:
+                    self._selected_list = list(rng)
+            else:
+                if lg_name not in self._selected_list:
+                    self._selected_list.append(lg_name)
+                self._last_anchor_league = lg_name
+            self._refresh_visible_row_styles()
+            self._sync_clear_all_btn()
+            self._emit_selection()
+            return
+
+        if is_ctrl:
+            if lg_name in self._selected_list:
+                self._selected_list.remove(lg_name)
+            else:
+                self._selected_list.append(lg_name)
+            self._last_anchor_league = lg_name
+            self._refresh_visible_row_styles()
+            self._sync_clear_all_btn()
+            self._emit_selection()
+            return
+
+        # Plain single-click: pick just this league and close immediately
+        self._selected_list = [lg_name]
+        self._last_anchor_league = lg_name
+        self._sync_clear_all_btn()
+        self._closing_internally = True
+        try:
+            self.hide()
+        finally:
+            self._closing_internally = False
+        self._emit_selection()
+
+    def clear_state(self) -> None:
+        self._closing_internally = True
+        try:
+            self.hide()
+        finally:
+            self._closing_internally = False
+        self._leagues = []
+        self._grouped_cache = []
+        self._selected_list = []
+        self._last_anchor_league = ""
+        self._visible_league_names = []
+        self._row_btns.clear()
+        self._b_all = None
+        self._expanded_countries.clear()
+        self._clear_body()
+        self._sync_clear_all_btn()
+
+    def _clear_body(self) -> None:
+        self._visible_league_names = []
+        self._row_btns.clear()
+        self._b_all = None
+        while self._body_lay.count():
+            item = self._body_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _style_league_btn(self, btn: QPushButton, lg: dict[str, Any], indent: int, is_sel: bool) -> None:
+        pal = self._palette
+        is_light = _is_light(pal)
+        base_px = self._base_font_px()
+        nm = str(lg["name"])
+        cnt = int(lg.get("count") or 0)
+        is_loaded = bool(lg.get("is_loaded"))
+        suffix = f"  ({cnt})" if cnt > 0 else ""
+        if is_loaded:
+            suffix = f"  ●{suffix}"
+        prefix = "✓  " if is_sel else ""
+        btn.setText(f"{prefix}{nm}{suffix}".replace("&", "&&"))
+        accent = pal.get("accent", "#60a5fa")
+        hover_bg = "rgba(37, 99, 235, 0.12)" if is_light else "rgba(96, 165, 250, 0.16)"
+        sel_bg = "rgba(37, 99, 235, 0.20)" if is_light else "rgba(96, 165, 250, 0.26)"
+        fg = pal.get("text_strong", "#ffffff") if not is_light else "#0f172a"
+        pad_l = 12 + indent
+        row_px = max(16, base_px + 2)
+        btn.setStyleSheet(
+            f"QPushButton {{ text-align: left; border: none; border-radius: 6px; "
+            f"padding: 8px 12px 8px {pad_l}px; font-size: {row_px}px; "
+            f"font-weight: {'700' if is_sel else '600'}; "
+            f"color: {accent if is_sel else fg}; "
+            f"background-color: {sel_bg if is_sel else 'transparent'}; }}"
+            f"QPushButton:hover {{ background-color: {hover_bg}; }}"
+        )
+
+    def _style_all_btn(self) -> None:
+        if self._b_all is None:
+            return
+        pal = self._palette
+        is_light = _is_light(pal)
+        base_px = self._base_font_px()
+        is_all = not self._selected_list
+        accent = pal.get("accent", "#60a5fa")
+        sel_bg = "rgba(37, 99, 235, 0.20)" if is_light else "rgba(96, 165, 250, 0.26)"
+        hover_bg = "rgba(37, 99, 235, 0.12)" if is_light else "rgba(96, 165, 250, 0.16)"
+        fg = pal.get("text_strong", "#ffffff") if not is_light else "#0f172a"
+        row_px = max(16, base_px + 2)
+        self._b_all.setStyleSheet(
+            f"QPushButton {{ text-align: left; border: none; border-radius: 6px; padding: 8px 12px; "
+            f"font-size: {row_px}px; font-weight: 700; color: {accent if is_all else fg}; "
+            f"background-color: {sel_bg if is_all else 'transparent'}; }}"
+            f"QPushButton:hover {{ background-color: {hover_bg}; }}"
+        )
+
+    def _refresh_visible_row_styles(self) -> None:
+        sel_set = set(self._selected_list)
+        self._style_all_btn()
+        for nm, (btn, lg, indent) in self._row_btns.items():
+            self._style_league_btn(btn, lg, indent, nm in sel_set)
+
+    def _make_league_row(self, lg: dict[str, Any], *, indent: int = 0) -> QPushButton:
+        row_px = max(16, self._base_font_px() + 2)
+        nm = str(lg["name"])
+        cnt = int(lg.get("count") or 0)
+        nk = str(lg.get("nation_key") or "")
+        is_sel = nm in self._selected_list
+        is_loaded = bool(lg.get("is_loaded"))
+
+        btn = QPushButton(self._body)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFlat(True)
+        fw, fh = max(24, round(row_px * 1.55)), max(17, round(row_px * 1.08))
+        if nk and nk.upper() != "XX":
+            pm = flag_pixmap(nk, fw, fh)
+            if not pm.isNull():
+                btn.setIcon(QIcon(pm))
+                btn.setIconSize(QSize(fw, fh))
+        self._style_league_btn(btn, lg, indent, is_sel)
+        btn.setToolTip(
+            f"{nm} — {cnt} clubs"
+            + (" (Loaded / Playable League)" if is_loaded else " (Unloaded / Generic League)")
+            + "\nClick: select only this · Ctrl+Click: toggle multi-select · Shift+Click: range"
+        )
+        btn.clicked.connect(lambda _c=False, name=nm: self._pick(name))
+        self._visible_league_names.append(nm)
+        self._row_btns[nm] = (btn, lg, indent)
+        return btn
+
+    def _rebuild_list(self) -> None:
+        self._clear_body()
+        pal = self._palette
+        is_light = _is_light(pal)
+        base_px = self._base_font_px()
+        q_raw = self.le_search.text().strip()
+        q_fold = _fold_league_search(q_raw)
+        q_tokens = [t for t in q_fold.split() if t]
+        accent = pal.get("accent", "#60a5fa")
+        muted = pal.get("muted", "#96a4b8")
+        line_c = pal.get("line_soft", "#1a2230")
+        hover_bg = "rgba(37, 99, 235, 0.12)" if is_light else "rgba(96, 165, 250, 0.16)"
+        hdr_px = max(13, base_px - 1)
+        exp_px = max(14, base_px)
+        efw, efh = max(20, round(exp_px * 1.45)), max(14, round(exp_px * 1.02))
+
+        # Top "All Leagues" reset button
+        b_all = QPushButton(f"All Leagues  ({len(self._leagues)})", self._body)
+        b_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_all.setFlat(True)
+        b_all.clicked.connect(lambda: self._pick(""))
+        self._b_all = b_all
+        self._style_all_btn()
+        self._body_lay.addWidget(b_all)
+
+        grouped = self._grouped_cache or _group_leagues_by_continent_country(self._leagues)
+        shown_any = False
+
+        for cont, c_blocks in grouped:
+            if self._continent_filter != "All" and cont != self._continent_filter:
+                continue
+            cont_hay = _fold_league_search(f"{cont} {_CONTINENT_SHORT.get(cont, '')}")
+            cont_words = tuple(w.strip(".&") for w in cont_hay.split() if w.strip(".&"))
+
+            def _tok_hits_cont(tok: str, _words: tuple[str, ...] = cont_words) -> bool:
+                t = tok.strip(".&")
+                return bool(t) and len(t) >= 2 and any(w.startswith(t) for w in _words)
+
+            cont_matches_q = bool(q_tokens and all(_tok_hits_cont(tok) for tok in q_tokens))
+            filtered_blocks: list[tuple[dict[str, Any], list[dict[str, Any]], bool]] = []
+            for cb in c_blocks:
+                cname_f = _fold_league_search(cb["nation_name"])
+                nkey_f = cb["nation_key"].lower()
+                country_matches_q = bool(
+                    q_tokens
+                    and (cont_matches_q or all((tok in cname_f or tok == nkey_f or _tok_hits_cont(tok)) for tok in q_tokens))
+                )
+                if not q_tokens or country_matches_q:
+                    filtered_blocks.append((cb, cb["leagues"], bool(q_tokens and not cont_matches_q)))
+                else:
+                    hits = [
+                        lg for lg in cb["leagues"]
+                        if all(
+                            (tok in f"{cname_f} {nkey_f} {_fold_league_search(lg['name'])}" or _tok_hits_cont(tok))
+                            for tok in q_tokens
+                        )
+                    ]
+                    if hits:
+                        filtered_blocks.append((cb, hits, True))
+            if not filtered_blocks:
+                continue
+
+            shown_any = True
+            tot_lgs = sum(len(lgs) for _, lgs, _ in filtered_blocks)
+            chdr = QLabel(f"{cont.upper()}   ·   {tot_lgs} league{'s' if tot_lgs != 1 else ''}", self._body)
+            chdr.setStyleSheet(
+                f"color: {accent}; font-size: {hdr_px}px; font-weight: 800; letter-spacing: 0.6px; "
+                f"padding: 11px 6px 5px 6px; border-bottom: 1px solid {line_c};"
+            )
+            self._body_lay.addWidget(chdr)
+
+            for bi, (cb, lgs, force_expand) in enumerate(filtered_blocks):
+                cid = cb["nation_key"] or cb["nation_name"]
+                is_exp = force_expand or (cid in self._expanded_countries)
+                nk = cb["nation_key"]
+                nname = cb["nation_name"]
+                nname_esc = nname.replace("&", "&&")
+
+                if len(lgs) <= self._HEADLINE_COUNT or is_exp:
+                    for lg in lgs:
+                        self._body_lay.addWidget(self._make_league_row(lg))
+                    if len(lgs) > self._HEADLINE_COUNT and not force_expand:
+                        b_col = QPushButton(f"▾  {nname_esc} — hide {len(lgs) - self._HEADLINE_COUNT} lower leagues", self._body)
+                        b_col.setCursor(Qt.CursorShape.PointingHandCursor)
+                        b_col.setFlat(True)
+                        if nk and nk.upper() != "XX":
+                            pm = flag_pixmap(nk, efw, efh)
+                            if not pm.isNull():
+                                b_col.setIcon(QIcon(pm))
+                                b_col.setIconSize(QSize(efw, efh))
+                        b_col.setStyleSheet(
+                            f"QPushButton {{ text-align: left; border: none; border-radius: 5px; "
+                            f"padding: 4px 10px 4px 18px; font-size: {exp_px}px; font-weight: 600; color: {muted}; background: transparent; }}"
+                            f"QPushButton:hover {{ color: {accent}; background-color: {hover_bg}; }}"
+                        )
+                        b_col.clicked.connect(lambda _c=False, k=cid: self._toggle_country(k))
+                        self._body_lay.addWidget(b_col)
+                else:
+                    for lg in lgs[: self._HEADLINE_COUNT]:
+                        self._body_lay.addWidget(self._make_league_row(lg))
+                    rem = len(lgs) - self._HEADLINE_COUNT
+                    b_exp = QPushButton(f"▸  {nname_esc} — {rem} more league{'s' if rem != 1 else ''}", self._body)
+                    b_exp.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_exp.setFlat(True)
+                    if nk and nk.upper() != "XX":
+                        pm = flag_pixmap(nk, efw, efh)
+                        if not pm.isNull():
+                            b_exp.setIcon(QIcon(pm))
+                            b_exp.setIconSize(QSize(efw, efh))
+                    b_exp.setStyleSheet(
+                        f"QPushButton {{ text-align: left; border: none; border-radius: 5px; "
+                        f"padding: 5px 10px 5px 18px; font-size: {exp_px}px; font-weight: 600; "
+                        f"color: {muted}; background: transparent; }}"
+                        f"QPushButton:hover {{ color: {accent}; background-color: {hover_bg}; }}"
+                    )
+                    b_exp.clicked.connect(lambda _c=False, k=cid: self._toggle_country(k))
+                    self._body_lay.addWidget(b_exp)
+
+                # Distinct vertical spacing between countries so each country pyramid reads clearly
+                if bi < len(filtered_blocks) - 1:
+                    sp = QFrame(self._body)
+                    sp.setFixedHeight(10)
+                    sp.setStyleSheet("QFrame { background: transparent; border: none; }")
+                    self._body_lay.addWidget(sp)
+
+        if not shown_any:
+            lbl_empty = QLabel("No leagues match your search.", self._body)
+            lbl_empty.setObjectName("MutedLabel")
+            lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl_empty.setStyleSheet(f"color: {muted}; font-size: {max(15, base_px + 1)}px; padding: 24px;")
+            self._body_lay.addWidget(lbl_empty)
+
+        self._body_lay.addStretch(1)
+
+
+class _LeaguePickerButton(QPushButton):
+    """Toolbar dropdown button backed by _LeaguePickerPopup (continent/country-flag searchable multi-select picker)."""
+
+    leagueChanged = Signal(str)
+    leaguesChanged = Signal(list)
+
+    def __init__(self, palette: dict[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__("All Leagues ▾", parent)
+        self._palette = palette
+        self._zoom_pct: int = 100
+        self._leagues: list[dict[str, Any]] = []
+        self._league_by_name: dict[str, dict[str, Any]] = {}
+        self._selected_list: list[str] = []
+        self._popup = _LeaguePickerPopup(palette, self)
+        self._popup.leaguesChanged.connect(self._on_popup_leagues_changed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumWidth(155)
+        self.setMaximumWidth(280)
+        self.setIconSize(QSize(18, 13))
+        self.setToolTip(
+            "Choose one or more domestic leagues (loaded or unloaded), organized by continent & country with flags and instant search.\n"
+            "Click: pick 1 · Ctrl+Click: multi-select · Shift+Click: range"
+        )
+        self.clicked.connect(self._open_popup)
+
+    def currentData(self) -> str:
+        return self._selected_list[0] if len(self._selected_list) == 1 else ""
+
+    def selected_leagues(self) -> list[str]:
+        return list(self._selected_list)
+
+    def set_palette(self, palette: dict[str, Any], *, zoom_pct: int | None = None) -> None:
+        self._palette = palette
+        if zoom_pct is not None:
+            self._zoom_pct = max(50, min(200, int(zoom_pct)))
+        self._popup.apply_palette(palette, zoom_pct=self._zoom_pct)
+
+    def set_leagues(self, leagues: list[dict[str, Any]], *, preserve_selection: bool = True) -> None:
+        self._leagues = list(leagues or [])
+        self._league_by_name = {str(d.get("name") or ""): d for d in self._leagues if d.get("name")}
+        if not preserve_selection:
+            self._selected_list = []
+        elif self._selected_list:
+            self._selected_list = [lg for lg in self._selected_list if lg in self._league_by_name]
+        self._sync_button_face()
+
+    def set_selected_leagues(self, leagues: list[str] | tuple[str, ...], *, emit: bool = False) -> None:
+        clean = list(dict.fromkeys(str(x or "").strip() for x in (leagues or ()) if str(x or "").strip()))
+        if self._league_by_name:
+            clean = [lg for lg in clean if lg in self._league_by_name]
+        changed = clean != self._selected_list
+        self._selected_list = clean
+        self._sync_button_face()
+        if emit and changed:
+            self.leaguesChanged.emit(list(self._selected_list))
+            self.leagueChanged.emit(self.currentData())
+
+    def set_selected_league(self, league_name: str, *, emit: bool = False) -> None:
+        want = str(league_name or "").strip()
+        self.set_selected_leagues([want] if want else [], emit=emit)
+
+    def clear_leagues(self) -> None:
+        self._popup.clear_state()
+        self._leagues = []
+        self._league_by_name = {}
+        self._selected_list = []
+        self._sync_button_face()
+
+    def _sync_button_face(self) -> None:
+        n_sel = len(self._selected_list)
+        if n_sel == 0:
+            self.setIcon(QIcon())
+            self.setText("All Leagues ▾")
+            self.setProperty("variant", "")
+            self.setToolTip(
+                "Choose one or more domestic leagues (loaded or unloaded), organized by continent & country with flags and instant search.\n"
+                "Click: pick 1 · Ctrl+Click: multi-select · Shift+Click: range"
+            )
+        elif n_sel == 1:
+            sel = self._selected_list[0]
+            info = self._league_by_name.get(sel)
+            nk = str(info.get("nation_key") or "") if info else ""
+            if nk and nk.upper() != "XX":
+                pm = flag_pixmap(nk, 18, 13)
+                self.setIcon(QIcon(pm) if not pm.isNull() else QIcon())
+                self.setIconSize(QSize(18, 13))
+            else:
+                self.setIcon(QIcon())
+            disp = sel if len(sel) <= 24 else (sel[:23] + "…")
+            self.setText(f"{disp} ▾".replace("&", "&&"))
+            self.setProperty("variant", "active")
+            self.setToolTip(f"Selected League: {sel}\nOpen dropdown to Ctrl+Click / Shift+Click more leagues or Clear All.")
+        else:
+            nks = {
+                str((self._league_by_name.get(lg) or {}).get("nation_key") or "").upper()
+                for lg in self._selected_list
+            }
+            nks.discard("")
+            nks.discard("XX")
+            if len(nks) == 1:
+                pm = flag_pixmap(next(iter(nks)), 18, 13)
+                self.setIcon(QIcon(pm) if not pm.isNull() else QIcon())
+                self.setIconSize(QSize(18, 13))
+            else:
+                self.setIcon(QIcon())
+            self.setText(f"{n_sel} Leagues ▾")
+            self.setProperty("variant", "active")
+            shown = self._selected_list[:12]
+            extra_s = f"\n…and {n_sel - len(shown)} more" if n_sel > len(shown) else ""
+            self.setToolTip("Selected Leagues:\n• " + "\n• ".join(shown) + extra_s)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._popup.isVisible():
+                self._popup._closing_internally = True
+                try:
+                    self._popup.hide()
+                finally:
+                    self._popup._closing_internally = False
+                event.accept()
+                return
+            if self._popup.consume_toggle_close_guard():
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def _open_popup(self) -> None:
+        if self._popup.isVisible():
+            self._popup._closing_internally = True
+            try:
+                self._popup.hide()
+            finally:
+                self._popup._closing_internally = False
+            return
+        if self._popup.consume_toggle_close_guard():
+            return
+        self._popup.configure(self._leagues, self._selected_list, self._palette, zoom_pct=self._zoom_pct)
+        sc = max(0.85, min(1.6, float(self._zoom_pct) / 100.0))
+        pop_w = round(520 * sc)
+        pop_h = round(560 * sc)
+        anchor = self.mapToGlobal(QPoint(0, self.height() + 2))
+        btn_center = self.mapToGlobal(self.rect().center())
+        scr = QApplication.screenAt(btn_center) or self.screen() or QApplication.primaryScreen()
+        if scr is not None:
+            geo = scr.availableGeometry()
+            pop_w = min(pop_w, max(340, geo.width() - 16))
+            pop_h = min(pop_h, max(280, geo.height() - 16))
+            px = min(anchor.x(), geo.right() - pop_w - 6)
+            py = anchor.y()
+            if py + pop_h > geo.bottom() - 6:
+                above_y = self.mapToGlobal(QPoint(0, 0)).y() - pop_h - 2
+                py = above_y if above_y >= geo.top() + 6 else max(geo.top() + 6, geo.bottom() - pop_h - 6)
+            anchor = QPoint(max(geo.left() + 6, px), max(geo.top() + 6, py))
+        self._popup.setMinimumHeight(min(360, pop_h))
+        self._popup.resize(pop_w, pop_h)
+        self._popup.move(anchor)
+        self._popup.show()
+        self._popup.le_search.setFocus()
+
+    def _on_popup_leagues_changed(self, lg_names: list[str]) -> None:
+        clean = list(dict.fromkeys(str(x or "").strip() for x in (lg_names or ()) if str(x or "").strip()))
+        if clean != self._selected_list:
+            self._selected_list = clean
+            self._sync_button_face()
+            self.leaguesChanged.emit(list(self._selected_list))
+            self.leagueChanged.emit(self.currentData())
+
+
+_POSITIVE_ONLY_EXTRA_KEYS = frozenset({
+    "stadium_cap", "stadium_seated", "stadium_expansion", "stadium_built",
+    "training_fac", "youth_fac", "corp_fac", "wage_budget_wk", "avg_height",
+})
+
+
+def _finite_num(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        fv = float(v)
+        return fv if math.isfinite(fv) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_light(pal: dict[str, Any]) -> bool:
@@ -505,20 +1586,123 @@ class _ClubsTableModel(QAbstractTableModel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._parsed: dict[str, Any] | None = None
-        self._cols: list[tuple[str, str, int, bool, int, bool, str]] = list(_CLUB_COL_SPECS)
+        self._extras_by_uid: dict[int, dict[str, Any]] = {}
+        self._row_order: list[int] | None = None
+        self._selected_col_keys: list[str] = list(_DEFAULT_CLUB_COLS)
+        self._cols: list[tuple[str, str, int, bool, int, bool, str, str, str]] = [
+            _CLUB_COL_BY_KEY[k] for k in self._selected_col_keys if k in _CLUB_COL_BY_KEY
+        ]
         self._palette: dict[str, Any] = resolve_palette(None)
         self._currency: str = "EUR"
         self._eur_rate: float = 1.18
+        self._height_unit: str = "cm"
+        self._sort_key: str = "total_value"
         self._sort_rust_col: int = 7
         self._sort_desc: bool = True
+
+    def _raw_row(self, row: int) -> int:
+        if self._row_order is not None and 0 <= row < len(self._row_order):
+            return self._row_order[row]
+        return row
 
     def clear(self) -> None:
         self.beginResetModel()
         self._parsed = None
+        self._extras_by_uid = {}
+        self._row_order = None
         self.endResetModel()
 
-    def set_visible_columns(self, privacy: dict[str, Any]) -> None:
-        new_cols = [c for c in _CLUB_COL_SPECS if _col_allowed_by_privacy(c[6], privacy)]
+    def _resolve_visible_cols(self, col_keys: list[str], privacy: dict[str, Any]) -> list[tuple[str, str, int, bool, int, bool, str, str, str]]:
+        out: list[tuple[str, str, int, bool, int, bool, str, str, str]] = []
+        seen: set[str] = set()
+        for k in col_keys:
+            spec = _CLUB_COL_BY_KEY.get(k)
+            if spec is not None and k not in seen and _col_allowed_by_privacy(spec[6], privacy):
+                seen.add(k)
+                out.append(spec)
+        if not out:
+            out = [_CLUB_COL_BY_KEY["club"], _CLUB_COL_BY_KEY["nation"]]
+        return out
+
+    def _compute_extra_sort_order(
+        self,
+        parsed: dict[str, Any] | None,
+        extras_by_uid: dict[int, dict[str, Any]],
+        sort_key: str,
+        sort_desc: bool,
+        privacy: dict[str, Any] | None = None,
+        row_indices: list[int] | None = None,
+    ) -> list[int] | None:
+        spec = _CLUB_COL_BY_KEY.get(sort_key)
+        if parsed is None or spec is None or spec[2] >= 0:
+            return row_indices
+        if privacy and not _col_allowed_by_privacy(spec[6], privacy):
+            return row_indices
+        n_rows = int(parsed["n_rows"])
+        iter_rows: Any = row_indices if row_indices is not None else range(n_rows)
+        if (len(row_indices) if row_indices is not None else n_rows) <= 1:
+            return row_indices
+        buf = parsed["buf"]
+        rec_start = parsed["rec_start"]
+        pos_only = sort_key in _POSITIVE_ONLY_EXTRA_KEYS
+        present: list[tuple[Any, int]] = []
+        missing: list[int] = []
+        for r in iter_rows:
+            rec_off = rec_start + r * _CLUB_REC_SIZE
+            (
+                club_uid, _tot_v, _avg_v, total_wage_yr, _bal, _tbud,
+                _rep, _nid, _mnid,
+                squad_count, _tot_g, _tp_uid,
+                _avg_age, avg_ca, _top11, avg_pa, _avg_proj, _avg_ip, _avg_oop, _avg_r,
+                _dpos, live_pts, _mgr_ca,
+                _wk, mgr_age, academy, youth_rec, flags,
+                _bg, _fg,
+            ) = _CLUB_REC_STRUCT.unpack_from(buf, rec_off)
+            ex = extras_by_uid.get(int(club_uid)) or {}
+            val: Any = None
+            if sort_key == "live_pts":
+                val = None if live_pts == _LIVE_PTS_NONE else int(live_pts)
+            elif sort_key == "last_pos":
+                fv = _finite_num(ex.get("last_pos"))
+                val = int(fv) if (fv is not None and fv > 0) else None
+            elif sort_key == "loaded_status":
+                val = 1 if (flags & 2) else 0
+            elif sort_key == "parent_club":
+                s = str(ex.get("parent_club") or "").strip().casefold()
+                val = s if s else None
+            elif sort_key == "academy":
+                val = int(academy) if academy > 0 else None
+            elif sort_key == "youth_rec":
+                val = int(youth_rec) if youth_rec > 0 else None
+            elif sort_key == "mgr_age":
+                val = int(mgr_age) if mgr_age != 255 else None
+            elif sort_key == "wage_wk":
+                val = (total_wage_yr / 52.0) if total_wage_yr > 0 else None
+            elif sort_key == "avg_wage_yr":
+                val = (total_wage_yr / squad_count) if (total_wage_yr > 0 and squad_count > 0) else None
+            elif sort_key == "avg_gap":
+                val = (avg_pa - avg_ca) if (math.isfinite(avg_pa) and math.isfinite(avg_ca)) else None
+            else:
+                v = ex.get(sort_key)
+                if v is not None and not isinstance(v, bool):
+                    if isinstance(v, str):
+                        s = v.strip().casefold()
+                        val = s if s else None
+                    else:
+                        fv = _finite_num(v)
+                        if fv is not None and (not pos_only or fv > 0.0):
+                            val = fv
+            if val is None:
+                missing.append(r)
+            else:
+                present.append((val, r))
+        present.sort(key=lambda it: it[0], reverse=bool(sort_desc))
+        return [r for _, r in present] + missing
+
+    def set_visible_columns(self, privacy: dict[str, Any], col_keys: list[str] | None = None) -> None:
+        if col_keys is not None:
+            self._selected_col_keys = list(col_keys)
+        new_cols = self._resolve_visible_cols(self._selected_col_keys, privacy)
         if new_cols != self._cols:
             self.beginResetModel()
             self._cols = new_cols
@@ -534,42 +1718,107 @@ class _ClubsTableModel(QAbstractTableModel):
         privacy: dict[str, Any],
         sort_rust_col: int,
         sort_desc: bool,
+        col_keys: list[str] | None = None,
+        extras_by_uid: dict[int, dict[str, Any]] | None = None,
+        sort_key: str = "",
+        height_unit: str = "cm",
+        allowed_leagues: set[str] | None = None,
     ) -> tuple[int, int, int]:
         parsed = _unpack_clubs_buf(buf)
-        new_cols = [c for c in _CLUB_COL_SPECS if _col_allowed_by_privacy(c[6], privacy)]
+        if col_keys is not None:
+            self._selected_col_keys = list(col_keys)
+        new_cols = self._resolve_visible_cols(self._selected_col_keys, privacy)
+        eff_extras = extras_by_uid if extras_by_uid is not None else self._extras_by_uid
+
+        filtered_indices: list[int] | None = None
+        loaded_override: int | None = None
+        if parsed is not None and allowed_leagues:
+            arenas = parsed["arenas"]
+            pbuf = parsed["buf"]
+            rec_start = parsed["rec_start"]
+            n_all = int(parsed["n_rows"])
+            filtered_indices = []
+            ld_c = 0
+            for r in range(n_all):
+                if _read_arena_str(arenas, 3, r) in allowed_leagues:
+                    filtered_indices.append(r)
+                    if pbuf[rec_start + r * _CLUB_REC_SIZE + 115] & 2:
+                        ld_c += 1
+            loaded_override = ld_c
+
+        if sort_key and sort_key in _CLUB_COL_BY_KEY:
+            eff_sort_key = sort_key
+        elif sort_rust_col >= 0:
+            eff_sort_key = next((c[0] for c in _CLUB_COL_SPECS if c[2] == sort_rust_col), "total_value")
+        else:
+            eff_sort_key = "total_value"
+        eff_spec = _CLUB_COL_BY_KEY.get(eff_sort_key)
+        if eff_spec is None or not _col_allowed_by_privacy(eff_spec[6], privacy):
+            eff_sort_key = "total_value"
+            sort_rust_col = 7
+            sort_desc = True
+            row_order = filtered_indices
+        else:
+            row_order = self._compute_extra_sort_order(
+                parsed, eff_extras, eff_sort_key, sort_desc, privacy=privacy, row_indices=filtered_indices
+            )
         self.beginResetModel()
         self._parsed = parsed
+        self._extras_by_uid = eff_extras
+        self._row_order = row_order
         self._cols = new_cols
         self._palette = palette
         self._currency = currency
         self._eur_rate = eur_rate
+        self._height_unit = height_unit
+        self._sort_key = eff_sort_key
         self._sort_rust_col = sort_rust_col
         self._sort_desc = sort_desc
         self.endResetModel()
         if parsed is None:
             return 0, 0, 0
-        return parsed["n_rows"], parsed["total_clubs"], parsed["n_loaded"]
+        shown_n = len(row_order) if row_order is not None else int(parsed["n_rows"])
+        loaded_n = loaded_override if loaded_override is not None else int(parsed["n_loaded"])
+        return shown_n, int(parsed["total_clubs"]), loaded_n
 
-    def set_visual_context(self, *, palette: dict[str, Any], currency: str, eur_rate: float) -> None:
+    def set_visual_context(
+        self,
+        *,
+        palette: dict[str, Any],
+        currency: str,
+        eur_rate: float,
+        height_unit: str | None = None,
+    ) -> None:
         self._palette = palette
         self._currency = currency
         self._eur_rate = eur_rate
+        if height_unit is not None:
+            self._height_unit = height_unit
+        if self.columnCount() > 0:
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, self.columnCount() - 1)
         if self.rowCount() > 0 and self.columnCount() > 0:
             self.dataChanged.emit(self.index(0, 0), self.index(self.rowCount() - 1, self.columnCount() - 1))
 
-    def col_spec(self, col: int) -> tuple[str, str, int, bool, int, bool, str] | None:
+    def col_spec(self, col: int) -> tuple[str, str, int, bool, int, bool, str, str, str] | None:
         if 0 <= col < len(self._cols):
             return self._cols[col]
         return None
 
     def row_dict(self, row: int) -> dict[str, Any] | None:
-        if self._parsed is None:
+        if self._parsed is None or not (0 <= row < self.rowCount()):
             return None
-        return _unpack_club_row_dict(self._parsed, row)
+        d = _unpack_club_row_dict(self._parsed, self._raw_row(row))
+        if d is not None:
+            ex = self._extras_by_uid.get(int(d["club_uid"]))
+            if ex:
+                d["extras"] = ex
+        return d
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         if parent.isValid() or self._parsed is None:
             return 0
+        if self._row_order is not None:
+            return len(self._row_order)
         return int(self._parsed["n_rows"])
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
@@ -580,13 +1829,18 @@ class _ClubsTableModel(QAbstractTableModel):
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if orientation != Qt.Orientation.Horizontal or not (0 <= section < len(self._cols)):
             return None
+        ckey, lbl, _rcol, _dd, _w, align_r, _gate, _cat, tip = self._cols[section]
         if role == Qt.ItemDataRole.DisplayRole:
-            _key, lbl, rcol, _dd, _w, _ar, _gate = self._cols[section]
-            if rcol == self._sort_rust_col:
+            if ckey == self._sort_key:
                 return f"{lbl} {'▼' if self._sort_desc else '▲'}"
             return lbl
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if ckey == self._sort_key:
+                return QBrush(QColor(self._palette.get("accent", "#60a5fa")))
+            return None
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return f"{tip}\nClick: Sort · Right-Click: Edit Club Columns"
         if role == Qt.ItemDataRole.TextAlignmentRole:
-            align_r = self._cols[section][5]
             return int((Qt.AlignmentFlag.AlignRight if align_r else Qt.AlignmentFlag.AlignLeft) | Qt.AlignmentFlag.AlignVCenter)
         return None
 
@@ -595,12 +1849,13 @@ class _ClubsTableModel(QAbstractTableModel):
             return None
         r = index.row()
         c = index.column()
-        if not (0 <= r < self._parsed["n_rows"] and 0 <= c < len(self._cols)):
+        if not (0 <= r < self.rowCount() and 0 <= c < len(self._cols)):
             return None
 
-        col_key, _lbl, _rcol, _dd, _w, align_r, _gate = self._cols[c]
+        rr = self._raw_row(r)
+        col_key, _lbl, _rcol, _dd, _w, align_r, _gate, _cat, _tip = self._cols[c]
         buf = self._parsed["buf"]
-        rec_off = self._parsed["rec_start"] + r * _CLUB_REC_SIZE
+        rec_off = self._parsed["rec_start"] + rr * _CLUB_REC_SIZE
         arenas = self._parsed["arenas"]
 
         if role == Qt.ItemDataRole.TextAlignmentRole:
@@ -612,14 +1867,16 @@ class _ClubsTableModel(QAbstractTableModel):
             squad_count, total_goals, _top_player_uid,
             avg_age, avg_ca, top11_ca, avg_pa, avg_proj_ca, avg_ip, avg_oop, avg_rating,
             display_pos, live_pts, mgr_ca,
-            wonderkids, _mgr_age, _academy, _youth_rec, flags,
+            wonderkids, mgr_age, academy, youth_rec, flags,
             bg_rgb, fg_rgb,
         ) = _CLUB_REC_STRUCT.unpack_from(buf, rec_off)
 
         pal = self._palette
         is_managed = bool(flags & 1)
+        has_loaded_lg = bool(flags & 2)
         is_human_mgr = bool(flags & 4)
-        club_name_s = _read_arena_str(arenas, 0, r)
+        club_name_s = _read_arena_str(arenas, 0, rr)
+        ex = self._extras_by_uid.get(int(club_uid)) or {}
 
         if role == Qt.ItemDataRole.DecorationRole:
             if col_key == "club":
@@ -627,7 +1884,7 @@ class _ClubsTableModel(QAbstractTableModel):
                     bg_rgb, fg_rgb, pal, club_uid=int(club_uid), club_name=club_name_s, width=18, height=15
                 )
             if col_key == "nation":
-                nkey = _read_arena_str(arenas, 2, r)
+                nkey = _read_arena_str(arenas, 2, rr)
                 if nkey and nkey.upper() != "XX":
                     return flag_pixmap(nkey, 22, 16)
             return None
@@ -645,20 +1902,31 @@ class _ClubsTableModel(QAbstractTableModel):
             if col_key == "club":
                 return f"★ {club_name_s}" if is_managed else club_name_s
             if col_key == "nation":
-                return _read_arena_str(arenas, 1, r) or "—"
+                return _read_arena_str(arenas, 1, rr) or "—"
             if col_key == "league":
-                return _read_arena_str(arenas, 3, r) or "—"
+                return _read_arena_str(arenas, 3, rr) or "—"
             if col_key == "pos":
                 if display_pos <= 0:
                     return "—"
                 return f"#{display_pos} ({live_pts})" if live_pts != _LIVE_PTS_NONE else f"#{display_pos}"
+            if col_key == "live_pts":
+                return str(live_pts) if live_pts != _LIVE_PTS_NONE else "—"
+            if col_key == "last_pos":
+                lp = _finite_num(ex.get("last_pos"))
+                return f"#{int(round(lp))}" if (lp is not None and lp > 0) else "—"
+            if col_key == "loaded_status":
+                return "Loaded" if has_loaded_lg else "Unloaded"
+            if col_key == "parent_club":
+                return str(ex.get("parent_club") or "").strip() or "—"
             if col_key == "manager":
-                m = _read_arena_str(arenas, 4, r)
+                m = _read_arena_str(arenas, 4, rr)
                 if not m:
                     return "—"
                 return f"{m} (You)" if is_human_mgr else m
             if col_key == "mgr_ca":
                 return str(mgr_ca) if mgr_ca >= 0 else "—"
+            if col_key == "mgr_age":
+                return str(mgr_age) if mgr_age != 255 else "—"
             if col_key == "squad":
                 return str(squad_count)
             if col_key == "total_value":
@@ -667,6 +1935,16 @@ class _ClubsTableModel(QAbstractTableModel):
                 return _fmt_money(avg_value, self._currency, self._eur_rate, zero_dash=True) if avg_value > 0 else "—"
             if col_key == "wage_yr":
                 return _fmt_money(total_wage_yr, self._currency, self._eur_rate, zero_dash=True) if total_wage_yr > 0 else "—"
+            if col_key == "wage_wk":
+                return _fmt_money(total_wage_yr / 52.0, self._currency, self._eur_rate, zero_dash=True) if total_wage_yr > 0 else "—"
+            if col_key == "avg_wage_yr":
+                return _fmt_money(total_wage_yr / squad_count, self._currency, self._eur_rate, zero_dash=True) if (total_wage_yr > 0 and squad_count > 0) else "—"
+            if col_key == "wage_budget_wk":
+                wb = _finite_num(ex.get("wage_budget_wk"))
+                return _fmt_money(wb, self._currency, self._eur_rate, zero_dash=True) if (wb is not None and wb > 0) else "—"
+            if col_key == "net_transfers":
+                nt = _finite_num(ex.get("net_transfers"))
+                return _fmt_signed_money(int(round(nt)), self._currency, self._eur_rate) if nt is not None else "—"
             if col_key == "reputation":
                 return f"{reputation:,}" if reputation >= 0 else "—"
             if col_key == "avg_age":
@@ -675,10 +1953,21 @@ class _ClubsTableModel(QAbstractTableModel):
                 return f"{avg_ca:.1f}" if math.isfinite(avg_ca) else "—"
             if col_key == "top11_ca":
                 return f"{top11_ca:.1f}" if math.isfinite(top11_ca) else "—"
+            if col_key == "max_ca":
+                fv = _finite_num(ex.get("max_ca"))
+                return str(int(round(fv))) if fv is not None else "—"
             if col_key == "avg_pa":
                 return f"{avg_pa:.1f}" if math.isfinite(avg_pa) else "—"
+            if col_key == "max_pa":
+                fv = _finite_num(ex.get("max_pa"))
+                return str(int(round(fv))) if fv is not None else "—"
+            if col_key == "avg_gap":
+                return f"{(avg_pa - avg_ca):.1f}" if (math.isfinite(avg_pa) and math.isfinite(avg_ca)) else "—"
             if col_key == "avg_proj_ca":
                 return f"{avg_proj_ca:.1f}" if math.isfinite(avg_proj_ca) else "—"
+            if col_key == "avg_dev_pct":
+                fv = _finite_num(ex.get("avg_dev_pct"))
+                return f"{fv:.1f}%" if fv is not None else "—"
             if col_key == "avg_ip":
                 return f"{avg_ip:.1f}" if math.isfinite(avg_ip) else "—"
             if col_key == "avg_oop":
@@ -689,12 +1978,40 @@ class _ClubsTableModel(QAbstractTableModel):
                 return f"{avg_rating:.2f}" if math.isfinite(avg_rating) else "—"
             if col_key == "total_goals":
                 return f"{total_goals:,}" if total_goals > 0 else "0"
+            if col_key == "total_assists":
+                fv = _finite_num(ex.get("total_assists"))
+                return f"{int(round(fv)):,}" if fv is not None else "—"
+            if col_key == "total_caps":
+                fv = _finite_num(ex.get("total_caps"))
+                return f"{int(round(fv)):,}" if fv is not None else "—"
             if col_key == "balance":
                 return _fmt_signed_money(None if balance == _I64_MIN else balance, self._currency, self._eur_rate)
             if col_key == "transfer_budget":
                 return _fmt_signed_money(None if transfer_budget == _I64_MIN else transfer_budget, self._currency, self._eur_rate)
             if col_key == "top_player":
-                return _read_arena_str(arenas, 5, r) or "—"
+                return _read_arena_str(arenas, 5, rr) or "—"
+            if col_key in ("stadium_cap", "stadium_seated", "stadium_expansion"):
+                fv = _finite_num(ex.get(col_key))
+                return f"{int(round(fv)):,}" if (fv is not None and fv > 0) else "—"
+            if col_key == "stadium_built":
+                fv = _finite_num(ex.get("stadium_built"))
+                return str(int(round(fv))) if (fv is not None and fv > 0) else "—"
+            if col_key == "academy":
+                return str(academy) if academy > 0 else "—"
+            if col_key == "youth_rec":
+                return str(youth_rec) if youth_rec > 0 else "—"
+            if col_key in ("training_fac", "youth_fac", "corp_fac"):
+                fv = _finite_num(ex.get(col_key))
+                return str(int(round(fv))) if (fv is not None and fv > 0) else "—"
+            if col_key in ("u21_count", "loaned_in", "expiring_12m"):
+                fv = _finite_num(ex.get(col_key))
+                return str(int(round(fv))) if fv is not None else "—"
+            if col_key == "avg_height":
+                fv = _finite_num(ex.get("avg_height"))
+                return format_height(fv, self._height_unit) if (fv is not None and fv > 0) else "—"
+            if col_key == "avg_player_rep":
+                fv = _finite_num(ex.get("avg_player_rep"))
+                return f"{int(round(fv)):,}" if fv is not None else "—"
             return ""
 
         if role == Qt.ItemDataRole.ForegroundRole:
@@ -705,26 +2022,50 @@ class _ClubsTableModel(QAbstractTableModel):
                 return QBrush(club_cell_fg_color(bg_col, pal, is_managed=is_managed))
             if col_key == "manager" and is_human_mgr:
                 return QBrush(QColor("#d97706" if _is_light(pal) else "#facc15"))
-            if col_key in ("total_value", "avg_value", "wage_yr", "transfer_budget"):
+            if col_key == "loaded_status":
+                return QBrush(QColor(pal.get("good", "#3fb950") if has_loaded_lg else pal.get("muted", "#96a4b8")))
+            if col_key in ("total_value", "avg_value", "wage_yr", "wage_wk", "avg_wage_yr", "wage_budget_wk", "transfer_budget"):
                 return QBrush(QColor(pal.get("money", "#79b68a")))
             if col_key == "balance" and balance != _I64_MIN:
                 if balance < 0:
                     return QBrush(QColor(pal.get("bad", "#f85149")))
                 return QBrush(QColor(pal.get("money", "#79b68a")))
+            if col_key == "net_transfers":
+                nt_v = _finite_num(ex.get("net_transfers"))
+                if nt_v is not None:
+                    if nt_v < 0:
+                        return QBrush(QColor(pal.get("bad", "#f85149")))
+                    return QBrush(QColor(pal.get("money", "#79b68a")))
             if col_key == "mgr_ca" and mgr_ca >= 0:
                 return QBrush(ability_color(mgr_ca, pal))
             if col_key == "avg_ca" and math.isfinite(avg_ca):
                 return QBrush(ability_color(avg_ca, pal))
             if col_key == "top11_ca" and math.isfinite(top11_ca):
                 return QBrush(ability_color(top11_ca, pal))
+            if col_key == "max_ca":
+                fv = _finite_num(ex.get("max_ca"))
+                if fv is not None:
+                    return QBrush(ability_color(fv, pal))
             if col_key == "avg_pa" and math.isfinite(avg_pa):
                 return QBrush(ability_color(avg_pa, pal))
+            if col_key == "max_pa":
+                fv = _finite_num(ex.get("max_pa"))
+                if fv is not None:
+                    return QBrush(ability_color(fv, pal))
             if col_key == "avg_proj_ca" and math.isfinite(avg_proj_ca):
                 return QBrush(ability_color(avg_proj_ca, pal))
             if col_key == "avg_ip" and math.isfinite(avg_ip):
                 return QBrush(score_color(avg_ip, pal))
             if col_key == "avg_oop" and math.isfinite(avg_oop):
                 return QBrush(score_color(avg_oop, pal))
+            if col_key in ("training_fac", "youth_fac", "corp_fac"):
+                fv = _finite_num(ex.get(col_key))
+                if fv is not None and fv > 0:
+                    return QBrush(stat_color(int(round(fv)), pal))
+            if col_key == "academy" and academy > 0:
+                return QBrush(stat_color(int(academy), pal))
+            if col_key == "youth_rec" and youth_rec > 0:
+                return QBrush(stat_color(int(youth_rec), pal))
             if col_key == "wonderkids" and wonderkids != 0xFFFF and wonderkids >= 3:
                 return QBrush(QColor(pal.get("good", "#3fb950")))
             return None
@@ -745,6 +2086,20 @@ class _ClubsTableModel(QAbstractTableModel):
                 return f"Last Known League Position #{display_pos}"
             if col_key == "wonderkids":
                 return "Players aged ≤21 with PA ≥ 150"
+            if col_key == "stadium_cap":
+                cap_v = _finite_num(ex.get("stadium_cap"))
+                if cap_v is not None and cap_v > 0:
+                    parts_st = [f"Capacity: {int(round(cap_v)):,}"]
+                    seat_v = _finite_num(ex.get("stadium_seated"))
+                    if seat_v is not None and seat_v > 0:
+                        parts_st.append(f"Seated: {int(round(seat_v)):,}")
+                    exp_v = _finite_num(ex.get("stadium_expansion"))
+                    if exp_v is not None and exp_v > 0:
+                        parts_st.append(f"Max Expansion: {int(round(exp_v)):,}")
+                    blt_v = _finite_num(ex.get("stadium_built"))
+                    if blt_v is not None and blt_v > 0:
+                        parts_st.append(f"Built: {int(round(blt_v))}")
+                    return " · ".join(parts_st)
             return None
 
         return None
@@ -1129,9 +2484,10 @@ class ClubDetailDialog(QDialog):
         if not has_uid and not cname:
             return
         gmode = "all" if self._gender_filter == 2 else ("women" if self._gender_filter == 1 else "exclude_women")
+        is_own = bool(self._club.get("is_managed"))
         req_cols = list(
             dict.fromkeys(
-                c[5] for c in _SQUAD_COL_CATALOG if _col_allowed_by_privacy(c[4], self._privacy)
+                c[5] for c in _SQUAD_COL_CATALOG if _col_allowed_by_privacy(c[4], self._privacy, is_own_club=is_own)
             )
         )
 
@@ -1435,9 +2791,10 @@ class ClubDetailDialog(QDialog):
                 a_hide.triggered.connect(lambda _c=False, k=clicked_key: self._toggle_squad_col(k))
             menu.addSeparator()
 
+        is_own = bool(self._club.get("is_managed"))
         vis_set = set(self._squad_col_keys)
         for ck, clbl, _ar, _w, gate, _qc in _SQUAD_COL_CATALOG:
-            if not _col_allowed_by_privacy(gate, self._privacy):
+            if not _col_allowed_by_privacy(gate, self._privacy, is_own_club=is_own):
                 continue
             act = menu.addAction(clbl)
             act.setCheckable(True)
@@ -1547,12 +2904,15 @@ class ClubsWorkspace(QWidget):
         self._zoom_pct: int = 100
         self._height_unit: str = "cm"
         self._pending_refresh: str = ""
+        self._pending_facets_refresh: bool = False
         self._last_save_key: str = ""
         self._shown_count: int = 0
         self._total_count: int = 0
         self._loaded_count: int = 0
+        self._sort_key: str = "total_value"
         self._sort_rust_col: int = 7
         self._sort_desc: bool = True
+        self._club_col_keys: list[str] = _load_club_col_prefs()
         self._last_col_sig: tuple[str, ...] = ()
         self._user_resized_cols: dict[str, int] = {}
         self._suppress_col_resize: bool = False
@@ -1592,10 +2952,7 @@ class ClubsWorkspace(QWidget):
             self.cb_nation.addItem("All Nations", -1)
             self.cb_nation.blockSignals(False)
         if hasattr(self, "cb_league"):
-            self.cb_league.blockSignals(True)
-            self.cb_league.clear()
-            self.cb_league.addItem("All Leagues", "")
-            self.cb_league.blockSignals(False)
+            self.cb_league.clear_leagues()
         if hasattr(self, "cb_gender"):
             self.cb_gender.blockSignals(True)
             self.cb_gender.setCurrentIndex(0)
@@ -1612,6 +2969,7 @@ class ClubsWorkspace(QWidget):
             self.btn_has_mgr.blockSignals(True)
             self.btn_has_mgr.setChecked(False)
             self.btn_has_mgr.blockSignals(False)
+        self._sort_key = "total_value"
         self._sort_rust_col = 7
         self._sort_desc = True
         if hasattr(self, "lbl_count"):
@@ -1670,12 +3028,21 @@ class ClubsWorkspace(QWidget):
         self.btn_has_mgr.setToolTip("Show only clubs with an assigned head manager")
         self.btn_has_mgr.toggled.connect(self._on_filter_changed)
 
+        self.btn_edit_club_cols = QPushButton("Edit Club Columns", row1)
+        self.btn_edit_club_cols.setIcon(club_columns_icon(self._palette, 16))
+        self.btn_edit_club_cols.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_edit_club_cols.setToolTip(
+            "Edit Club Columns — choose & reorder stadium, facilities, avg PA, finances, squad depth & manager columns (also right-click any Clubs column header)"
+        )
+        self.btn_edit_club_cols.clicked.connect(self._open_edit_club_columns)
+
         self.btn_export_csv = QPushButton("Export CSV", row1)
         self.btn_export_csv.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_export_csv.clicked.connect(self._export_csv)
 
         r1.addWidget(self.btn_loaded_only)
         r1.addWidget(self.btn_has_mgr)
+        r1.addWidget(self.btn_edit_club_cols)
         r1.addSpacing(2)
         r1.addWidget(self.btn_export_csv)
         root.addWidget(row1)
@@ -1707,13 +3074,8 @@ class ClubsWorkspace(QWidget):
 
         lbl_lg = QLabel("League", row2)
         lbl_lg.setObjectName("MutedLabel")
-        self.cb_league = QComboBox(row2)
-        self.cb_league.setMinimumWidth(105)
-        self.cb_league.setMaximumWidth(220)
-        self.cb_league.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_league.addItem("All Leagues", "")
-        install_scrollable_combo(self.cb_league, max_visible=16)
-        self.cb_league.currentIndexChanged.connect(self._on_filter_changed)
+        self.cb_league = _LeaguePickerButton(self._palette, row2)
+        self.cb_league.leaguesChanged.connect(lambda _lgs: self._on_filter_changed())
 
         self.cb_gender = QComboBox(row2)
         self.cb_gender.addItem("Men's Clubs", 0)
@@ -1784,9 +3146,12 @@ class ClubsWorkspace(QWidget):
         self.table_model = _ClubsTableModel(self)
         self.table_view = _ClubsTableView(self.stack)
         self.table_view.setModel(self.table_model)
-        self.table_view.horizontalHeader().sectionClicked.connect(self._on_header_clicked)
-        self.table_view.horizontalHeader().sectionResized.connect(self._on_club_section_resized)
-        self.table_view.horizontalHeader().sectionDoubleClicked.connect(self._on_club_header_double_clicked)
+        hh = self.table_view.horizontalHeader()
+        hh.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hh.customContextMenuRequested.connect(self._on_club_header_context)
+        hh.sectionClicked.connect(self._on_header_clicked)
+        hh.sectionResized.connect(self._on_club_section_resized)
+        hh.sectionDoubleClicked.connect(self._on_club_header_double_clicked)
         self.table_view.rowClicked.connect(self._on_row_clicked)
         self.table_view.rowRightClicked.connect(self._on_row_right_clicked)
         self.stack.addWidget(self.table_view)
@@ -1808,13 +3173,22 @@ class ClubsWorkspace(QWidget):
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
-        if self._ready and self._pending_refresh:
+        if self._ready and (self._pending_refresh or self._pending_facets_refresh):
             kind = self._pending_refresh
+            need_facets = self._pending_facets_refresh
             self._pending_refresh = ""
+            self._pending_facets_refresh = False
+            if need_facets:
+                self._populate_facets()
             if kind == "recompute":
                 self._recompute_view()
             else:
-                self.table_model.set_visual_context(palette=self._palette, currency=self._currency, eur_rate=self._eur_rate)
+                self.table_model.set_visual_context(
+                    palette=self._palette,
+                    currency=self._currency,
+                    eur_rate=self._eur_rate,
+                    height_unit=self._height_unit,
+                )
                 self._apply_row_metrics()
                 self._autosize_cols()
 
@@ -1829,36 +3203,56 @@ class ClubsWorkspace(QWidget):
         height_unit: str | None = None,
     ) -> None:
         prev_priv = dict(self._privacy)
+        prev_cur = (self._currency, self._eur_rate)
+        prev_hu = self._height_unit
+        prev_font_pt = self._palette.get("font_pt")
         new_priv = dict(privacy or {})
+        new_hu = ("ft" if str(height_unit).lower() == "ft" else "cm") if height_unit is not None else self._height_unit
         priv_changed = new_priv != prev_priv
+        rep_priv_changed = bool(new_priv.get("hide_reputation")) != bool(prev_priv.get("hide_reputation"))
+        cur_changed = (currency, eur_rate) != prev_cur
+        hu_changed = new_hu != prev_hu
         zoom_changed = zoom_pct is not None and max(50, min(200, int(zoom_pct))) != self._zoom_pct
+        font_changed = palette.get("font_pt") != prev_font_pt
         self._palette = palette
         self._currency = currency
         self._eur_rate = eur_rate
         self._privacy = new_priv
+        self._height_unit = new_hu
         if zoom_pct is not None:
             self._zoom_pct = max(50, min(200, int(zoom_pct)))
-        if height_unit is not None:
-            self._height_unit = "ft" if str(height_unit).lower() == "ft" else "cm"
+        if hasattr(self, "cb_league"):
+            self.cb_league.set_palette(palette, zoom_pct=self._zoom_pct)
         self._apply_row_metrics()
         if priv_changed:
             # Ensure active sort col is still allowed under updated privacy
-            allowed_rcols = {c[2] for c in _CLUB_COL_SPECS if _col_allowed_by_privacy(c[6], self._privacy)}
-            if self._sort_rust_col not in allowed_rcols:
+            cur_spec = _CLUB_COL_BY_KEY.get(self._sort_key)
+            if cur_spec is None or not _col_allowed_by_privacy(cur_spec[6], self._privacy):
+                self._sort_key = "total_value"
                 self._sort_rust_col = 7
                 self._sort_desc = True
         self._sync_toolbar_state()
         if not self._ready:
             return
         if not self.isVisible():
+            if rep_priv_changed:
+                self._pending_facets_refresh = True
             self._pending_refresh = "recompute" if (priv_changed or self._pending_refresh == "recompute") else "visual"
             return
         self._pending_refresh = ""
+        if rep_priv_changed or self._pending_facets_refresh:
+            self._pending_facets_refresh = False
+            self._populate_facets()
         if priv_changed:
             self._recompute_view()
         else:
-            self.table_model.set_visual_context(palette=palette, currency=currency, eur_rate=eur_rate)
-            if zoom_changed:
+            self.table_model.set_visual_context(
+                palette=palette,
+                currency=currency,
+                eur_rate=eur_rate,
+                height_unit=self._height_unit,
+            )
+            if zoom_changed or cur_changed or hu_changed or font_changed:
                 self._autosize_cols()
 
     def set_dataset(self, meta: dict[str, Any]) -> None:
@@ -1876,6 +3270,7 @@ class ClubsWorkspace(QWidget):
             return
         self._last_save_key = skey
         if is_new_save:
+            self._sort_key = "total_value"
             self._sort_rust_col = 7
             self._sort_desc = True
             self._user_resized_cols.clear()
@@ -1888,10 +3283,16 @@ class ClubsWorkspace(QWidget):
         if self._state is None:
             return
         cur_nat = self.cb_nation.currentData()
-        cur_lg = str(self.cb_league.currentData() or "")
         gender = int(self.cb_gender.currentData() or 0)
         min_sq = int(self.sp_min_squad.value())
-        nations, leagues = self._state.clubs_facets(gender=gender, min_squad=min_sq)
+        if hasattr(self._state, "clubs_facets_rich"):
+            nations, rich_leagues = self._state.clubs_facets_rich(gender=gender, min_squad=min_sq)
+        else:
+            nations, raw_lgs = self._state.clubs_facets(gender=gender, min_squad=min_sq)
+            rich_leagues = [
+                {"name": lg, "count": cnt, "nation_key": "", "nation_name": "", "avg_rep": 0.0, "is_loaded": False}
+                for lg, cnt in raw_lgs
+            ]
 
         self.cb_nation.blockSignals(True)
         self.cb_nation.clear()
@@ -1906,14 +3307,7 @@ class ClubsWorkspace(QWidget):
         self.cb_nation.setCurrentIndex(idx_n if idx_n >= 0 else 0)
         self.cb_nation.blockSignals(False)
 
-        self.cb_league.blockSignals(True)
-        self.cb_league.clear()
-        self.cb_league.addItem("All Leagues", "")
-        for lg_name, cnt in leagues:
-            self.cb_league.addItem(f"{lg_name} ({cnt})", lg_name)
-        idx_l = self.cb_league.findData(cur_lg)
-        self.cb_league.setCurrentIndex(idx_l if idx_l >= 0 else 0)
-        self.cb_league.blockSignals(False)
+        self.cb_league.set_leagues(rich_leagues, preserve_selection=True)
 
     def _sync_toolbar_state(self) -> None:
         for btn, rcol, _desc, gate in self._preset_btns:
@@ -1929,16 +3323,21 @@ class ClubsWorkspace(QWidget):
             b.setProperty("variant", "active" if b.isChecked() else "")
             b.style().unpolish(b)
             b.style().polish(b)
+        if hasattr(self, "btn_edit_club_cols"):
+            is_cust = tuple(self._club_col_keys) != _DEFAULT_CLUB_COLS
+            self.btn_edit_club_cols.setIcon(club_columns_icon(self._palette, 16, on_active=is_cust))
+            self.btn_edit_club_cols.setProperty("variant", "active" if is_cust else "")
+            self.btn_edit_club_cols.style().unpolish(self.btn_edit_club_cols)
+            self.btn_edit_club_cols.style().polish(self.btn_edit_club_cols)
 
     def _apply_sort_preset(self, rcol: int, default_desc: bool) -> None:
-        if self._sort_rust_col == rcol:
+        key_for_rcol = next((c[0] for c in _CLUB_COL_SPECS if c[2] == rcol), "total_value")
+        if self._sort_key == key_for_rcol:
             self._sort_desc = not self._sort_desc
         else:
+            self._sort_key = key_for_rcol
             self._sort_rust_col = rcol
             self._sort_desc = default_desc
-        if rcol == 3 and not self.btn_loaded_only.isChecked():
-            # League Position sort is most meaningful with loaded leagues, keep user toggle respectful
-            pass
         self._sync_toolbar_state()
         self._recompute_view()
 
@@ -1959,9 +3358,7 @@ class ClubsWorkspace(QWidget):
         self.cb_nation.blockSignals(True)
         self.cb_nation.setCurrentIndex(0)
         self.cb_nation.blockSignals(False)
-        self.cb_league.blockSignals(True)
-        self.cb_league.setCurrentIndex(0)
-        self.cb_league.blockSignals(False)
+        self.cb_league.set_selected_league("", emit=False)
         self.cb_gender.blockSignals(True)
         self.cb_gender.setCurrentIndex(0)
         self.cb_gender.blockSignals(False)
@@ -1974,6 +3371,7 @@ class ClubsWorkspace(QWidget):
         self.btn_has_mgr.blockSignals(True)
         self.btn_has_mgr.setChecked(False)
         self.btn_has_mgr.blockSignals(False)
+        self._sort_key = "total_value"
         self._sort_rust_col = 7
         self._sort_desc = True
         if self._ready:
@@ -1987,10 +3385,14 @@ class ClubsWorkspace(QWidget):
             return
         nid_raw = self.cb_nation.currentData()
         nid = int(nid_raw) if nid_raw is not None else -1
-        lg = str(self.cb_league.currentData() or "")
+        sel_leagues = self.cb_league.selected_leagues()
+        lg = sel_leagues[0] if len(sel_leagues) == 1 else ""
+        allowed_leagues = set(sel_leagues) if len(sel_leagues) >= 2 else None
         gender = int(self.cb_gender.currentData() or 0)
         min_sq = int(self.sp_min_squad.value())
 
+        rust_sort = self._sort_rust_col if self._sort_rust_col >= 0 else 7
+        rust_desc = self._sort_desc if self._sort_rust_col >= 0 else True
         buf = self._state.query_clubs(
             query=self.le_search.text().strip(),
             nation_id=nid,
@@ -1999,8 +3401,13 @@ class ClubsWorkspace(QWidget):
             min_squad=min_sq,
             loaded_only=self.btn_loaded_only.isChecked(),
             has_manager_only=self.btn_has_mgr.isChecked(),
-            sort_col=self._sort_rust_col,
-            sort_desc=self._sort_desc,
+            sort_col=rust_sort,
+            sort_desc=rust_desc,
+        )
+        extras_map = (
+            self._state.clubs_extras(gender=gender)
+            if hasattr(self._state, "clubs_extras")
+            else {}
         )
         shown, total, loaded_n = self.table_model.set_rust_buffer(
             buf,
@@ -2010,6 +3417,11 @@ class ClubsWorkspace(QWidget):
             privacy=self._privacy,
             sort_rust_col=self._sort_rust_col,
             sort_desc=self._sort_desc,
+            col_keys=self._club_col_keys,
+            extras_by_uid=extras_map,
+            sort_key=self._sort_key,
+            height_unit=self._height_unit,
+            allowed_leagues=allowed_leagues,
         )
         self._shown_count = shown
         self._total_count = total
@@ -2055,7 +3467,7 @@ class ClubsWorkspace(QWidget):
         self._suppress_col_resize = True
         try:
             for ci, spec in enumerate(self.table_model._cols):
-                ck, hdr_lbl, _rc, _desc, def_w, _ar, _gate = spec
+                ck, hdr_lbl, _rc, _desc, def_w, _ar, _gate, _cat, _tip = spec
                 if ck in self._user_resized_cols:
                     self.table_view.setColumnWidth(ci, max(40, int(self._user_resized_cols[ck])))
                     continue
@@ -2087,15 +3499,106 @@ class ClubsWorkspace(QWidget):
         spec = self.table_model.col_spec(col)
         if spec is None:
             return
+        ckey = spec[0]
         rcol = spec[2]
         def_desc = spec[3]
-        if self._sort_rust_col == rcol:
+        if self._sort_key == ckey:
             self._sort_desc = not self._sort_desc
         else:
+            self._sort_key = ckey
             self._sort_rust_col = rcol
             self._sort_desc = def_desc
         self._sync_toolbar_state()
         self._recompute_view()
+
+    def _open_edit_club_columns(self) -> None:
+        from qt_ui.dialogs import EditClubColumnsDialog
+
+        catalog: list[tuple[str, str, str, str]] = [
+            (c[0], c[1], c[7], c[8])
+            for c in _CLUB_COL_SPECS
+            if _col_allowed_by_privacy(c[6], self._privacy)
+        ]
+        presets: list[tuple[str, list[str]]] = [
+            (pname, [k for k in pcols if k in _CLUB_COL_BY_KEY and _col_allowed_by_privacy(_CLUB_COL_BY_KEY[k][6], self._privacy)])
+            for pname, pcols in _CLUB_COL_PRESETS
+        ]
+        hidden_preserved: list[tuple[int, str]] = [
+            (idx_h, k)
+            for idx_h, k in enumerate(self._club_col_keys)
+            if k in _CLUB_COL_BY_KEY and not _col_allowed_by_privacy(_CLUB_COL_BY_KEY[k][6], self._privacy)
+        ]
+        cur_vis = [k for k in self._club_col_keys if k in _CLUB_COL_BY_KEY and _col_allowed_by_privacy(_CLUB_COL_BY_KEY[k][6], self._privacy)]
+        dlg = EditClubColumnsDialog(
+            catalog=catalog,
+            visible_keys=cur_vis,
+            presets=presets,
+            palette=self._palette,
+            parent=self.window() or self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                chosen = list(dlg.result_columns())
+                if chosen:
+                    # Preserve privacy-hidden columns at their saved positions so temporary privacy never wipes preferences
+                    for idx_h, hk in hidden_preserved:
+                        if hk not in chosen:
+                            chosen.insert(min(idx_h, len(chosen)), hk)
+                    self._apply_club_columns(chosen)
+        finally:
+            dlg.hide()
+            dlg.deleteLater()
+
+    def _apply_club_columns(self, col_keys: list[str]) -> None:
+        clean = list(dict.fromkeys(k for k in col_keys if k in _CLUB_COL_BY_KEY))
+        if "club" in clean:
+            clean.remove("club")
+        clean.insert(0, "club")
+        if len(clean) < 2:
+            return
+        self._club_col_keys = clean
+        _save_club_col_prefs(clean)
+        # If the user hid the currently sorted non-preset column, fall back cleanly so a sort indicator stays visible
+        preset_rcols = {p[1] for p in self._SORT_PRESETS}
+        if self._sort_key not in clean and self._sort_rust_col not in preset_rcols:
+            self._sort_key = "total_value"
+            self._sort_rust_col = 7
+            self._sort_desc = True
+        self._last_col_sig = ()
+        self._sync_toolbar_state()
+        if self._ready:
+            self._recompute_view()
+        else:
+            self.table_model.set_visible_columns(self._privacy, self._club_col_keys)
+
+    def _on_club_header_context(self, pos: QPoint) -> None:
+        hh = self.table_view.horizontalHeader()
+        logical = hh.logicalIndexAt(pos)
+        spec = self.table_model.col_spec(logical) if logical >= 0 else None
+        menu = QMenu(self)
+        try:
+            a_edit = menu.addAction(club_columns_icon(self._palette, 15), "Edit Club Columns…")
+            a_hide = None
+            if spec is not None and spec[0] != "club" and len(self.table_model._cols) > 2:
+                menu.addSeparator()
+                a_hide = menu.addAction(f"Hide '{spec[1]}' Column")
+            menu.addSeparator()
+            a_fit = menu.addAction("Auto-Fit Club Columns")
+            a_reset = menu.addAction("Reset Default Club Columns")
+            a_reset.setEnabled(tuple(self._club_col_keys) != _DEFAULT_CLUB_COLS)
+            chosen = menu.exec(hh.mapToGlobal(pos))
+            if chosen == a_edit:
+                self._open_edit_club_columns()
+            elif a_hide is not None and chosen == a_hide and spec is not None:
+                self._apply_club_columns([k for k in self._club_col_keys if k != spec[0]])
+            elif chosen == a_fit:
+                self._user_resized_cols.clear()
+                self._autosize_cols()
+            elif chosen == a_reset:
+                self._apply_club_columns(list(_DEFAULT_CLUB_COLS))
+        finally:
+            menu.hide()
+            menu.deleteLater()
 
     def _open_club_detail(self, club: dict[str, Any]) -> None:
         dlg = ClubDetailDialog(
@@ -2183,7 +3686,7 @@ class ClubsWorkspace(QWidget):
         if not dest:
             return
         cols = self.table_model._cols
-        headers = [f"{c[1]} ({self._currency})" if c[0] in ("total_value", "avg_value", "wage_yr", "balance", "transfer_budget") else c[1] for c in cols]
+        headers = [f"{c[1]} ({self._currency})" if c[0] in _CLUB_MONEY_COL_KEYS else c[1] for c in cols]
         try:
             with open(dest, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)

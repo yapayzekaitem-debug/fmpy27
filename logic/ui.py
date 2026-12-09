@@ -515,6 +515,38 @@ _EXTRA_FLAG_SVGS: dict[str, bytes] = {
         '<path d="M0 160L220 0" stroke="#000000" stroke-width="20"/>'
         '</svg>'
     ).encode("utf-8"),
+    "VN": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">'
+        '<rect width="640" height="480" fill="#da251d"/>'
+        '<polygon points="320,96 355,204 468,204 377,270 412,378 320,312 228,378 263,270 172,204 285,204" fill="#ffff00"/>'
+        '</svg>'
+    ).encode("utf-8"),
+    "NI": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">'
+        '<rect width="640" height="160" fill="#0067c6"/>'
+        '<rect y="160" width="640" height="160" fill="#ffffff"/>'
+        '<rect y="320" width="640" height="160" fill="#0067c6"/>'
+        '<polygon points="320,185 370,285 270,285" fill="#9cd2f5" stroke="#d4af37" stroke-width="10"/>'
+        '</svg>'
+    ).encode("utf-8"),
+    "RE": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">'
+        '<rect width="640" height="480" fill="#0055a4"/>'
+        '<polygon points="0,480 320,240 640,480" fill="#ef4135"/>'
+        '<polygon points="320,240 0,210 0,270" fill="#ffd700"/>'
+        '<polygon points="320,240 640,210 640,270" fill="#ffd700"/>'
+        '<polygon points="320,240 0,0 70,0" fill="#ffd700"/>'
+        '<polygon points="320,240 640,0 570,0" fill="#ffd700"/>'
+        '<polygon points="320,240 295,0 345,0" fill="#ffd700"/>'
+        '</svg>'
+    ).encode("utf-8"),
+    "YT": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">'
+        '<rect width="213.3" height="480" fill="#0055a4"/>'
+        '<rect x="213.3" width="213.4" height="480" fill="#ffffff"/>'
+        '<rect x="426.7" width="213.3" height="480" fill="#ef4135"/>'
+        '</svg>'
+    ).encode("utf-8"),
 }
 
 
@@ -1488,6 +1520,8 @@ class AnalyzerState:
         self._stats_history_supported: bool = True
         self._stats_available_years: list[dict[str, Any]] = []
         self._stats_season_bundles_z: dict[str, tuple[bytes, bytes, int, int]] = {}
+        self._clubs_save_extras: dict[int, dict[str, Any]] = {}
+        self._clubs_extras_key: str = ""
         self._query_cancel_lock = threading.Lock()
         self._active_query_token: CancelToken | None = None
         self._meta_lock = threading.RLock()
@@ -1998,6 +2032,8 @@ class AnalyzerState:
             self._loaded_source_key = None
             self._clear_role_cache()
             self._clear_stats_season_cache_locked()
+            self._clubs_save_extras = {}
+            self._clubs_extras_key = ""
             self._facepack.clear()
             if self._parallel is not None:
                 self._parallel.close()
@@ -2093,6 +2129,8 @@ class AnalyzerState:
             self.managed_club_nation_id = None
             self._clear_role_cache()
             self._clear_stats_season_cache_locked()
+            self._clubs_save_extras = {}
+            self._clubs_extras_key = ""
             if self._parallel is not None:
                 self._parallel.release_idle_workers()
             _trim_working_set()
@@ -2246,6 +2284,8 @@ class AnalyzerState:
             self.managed_club_nation_id = nation_id
             self._clear_role_cache()
             self._clear_stats_season_cache_locked()
+            self._clubs_save_extras = {}
+            self._clubs_extras_key = ""
             _trim_working_set()
 
     def export_database(self, dest_path: Path) -> dict[str, Any]:
@@ -2299,6 +2339,8 @@ class AnalyzerState:
         self._slab = None
         self._clear_role_cache()
         self._clear_stats_season_cache_locked()
+        self._clubs_save_extras = {}
+        self._clubs_extras_key = ""
         game_date = cached.get("game_date", "")
         parsed_gdate = None
         if game_date not in ("", "None"):
@@ -3122,18 +3164,187 @@ class AnalyzerState:
                 target.unlink()
             return {"ok": True, "deleted": safe, "weighings": self.weighings_payload()}
 
+    @staticmethod
+    def _qf_bound_text(val: Any) -> str:
+        if val is None or isinstance(val, bool):
+            return ""
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                return ""
+            return str(val).strip()
+        if isinstance(val, (int, str)):
+            return str(val).strip()
+        return ""
+
+    @staticmethod
+    def _qf_is_parseable_stat_bound(raw: str, stat_key: str, *, is_pct: bool) -> bool:
+        s = str(raw or "").strip()
+        if not s:
+            return False
+        if not is_pct:
+            try:
+                import stats_engine as _se
+                sd = _se.STAT_BY_KEY.get(stat_key)
+                if sd is not None and sd.fmt == "money":
+                    from qt_ui.columns import parse_money_bound
+                    return parse_money_bound(s, "EUR", 1.18) is not None
+            except Exception:
+                pass
+        s = s.replace(" ", "").replace("\u00a0", "").replace("\u2212", "-")
+        if s.endswith("%"):
+            s = s[:-1].strip()
+        if is_pct and len(s) > 2 and s[-2:].lower() in ("st", "nd", "rd", "th"):
+            s = s[:-2].strip()
+        if "," in s:
+            if "." in s:
+                if s.rfind(",") > s.rfind("."):
+                    s = s.replace(".", "").replace(",", ".")
+                else:
+                    s = s.replace(",", "")
+            else:
+                parts = s.split(",")
+                p0 = parts[0].lstrip("+-")
+                if len(parts) >= 2 and p0.isascii() and p0.isdigit() and p0 != "0" and 1 <= len(p0) <= 3 and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
+                    s = "".join(parts)
+                else:
+                    s = s.replace(",", ".")
+        elif s.count(".") > 1:
+            parts = s.split(".")
+            p0 = parts[0].lstrip("+-")
+            if p0.isascii() and p0.isdigit() and p0 != "0" and 1 <= len(p0) <= 3 and all(len(p) == 3 and p.isascii() and p.isdigit() for p in parts[1:]):
+                s = "".join(parts)
+        try:
+            fv = float(s)
+            return math.isfinite(fv)
+        except ValueError:
+            return False
+
+    @classmethod
+    def _sanitize_adv_filters(cls, raw_adv: Any) -> dict[str, Any]:
+        if not isinstance(raw_adv, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for k, v in raw_adv.items():
+            ks = str(k or "").strip()
+            if not ks or v is None:
+                continue
+            if isinstance(v, bool):
+                if v:
+                    out[ks] = True
+            elif isinstance(v, (int, float)):
+                if isinstance(v, float) and not math.isfinite(v):
+                    continue
+                if v != 0:
+                    out[ks] = v
+            elif isinstance(v, str):
+                sv = v.strip()
+                if not sv:
+                    continue
+                if ks in ("free_transfer", "on_loan", "exclude_loan", "eu_only", "non_eu_only", "hg_nat", "hg_club", "has_clause", "no_clause"):
+                    if sv.lower() in ("1", "true", "yes", "on"):
+                        out[ks] = True
+                else:
+                    out[ks] = sv
+            elif isinstance(v, list):
+                cleaned_l = [x for x in v if x is not None and str(x).strip()]
+                if cleaned_l:
+                    out[ks] = cleaned_l
+            elif isinstance(v, dict):
+                if v:
+                    out[ks] = v
+        return out
+
+    @classmethod
+    def _count_qf_field_pairs(cls, fields: dict[str, Any]) -> int:
+        bases: set[str] = set()
+        for fk, val in fields.items():
+            if not cls._qf_bound_text(val):
+                continue
+            k = str(fk)
+            if k.endswith("_min") or k.endswith("_max") or k.endswith(":min") or k.endswith(":max"):
+                bases.add(k[:-4])
+            elif len(k) > 3 and (k.endswith("Min") or k.endswith("Max")) and k[-4].islower():
+                bases.add(k[:-3])
+            else:
+                bases.add(k)
+        return len(bases)
+
     def list_quick_filters(self) -> list[dict[str, Any]]:
         QUICK_FILTERS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            import stats_engine as _se
+            valid_stat_keys: set[str] | None = set(_se.STAT_BY_KEY.keys())
+        except Exception:
+            valid_stat_keys = None
         out: list[dict[str, Any]] = []
         for f in sorted(QUICK_FILTERS_DIR.glob("*.json"), key=lambda x: x.stem.lower()):
             try:
                 st = f.stat()
                 raw = json.loads(f.read_text(encoding="utf-8"))
-                fields = raw.get("fields", {}) if isinstance(raw, dict) else {}
-                adv = raw.get("adv_filters", {}) if isinstance(raw, dict) else {}
+                if not isinstance(raw, dict):
+                    continue
+                fields = raw.get("fields")
+                fields = fields if isinstance(fields, dict) else {}
+                adv = self._sanitize_adv_filters(raw.get("adv_filters"))
+                st_raw = raw.get("stat_filters")
+                st_raw = st_raw if isinstance(st_raw, dict) else {}
+                st_pct = raw.get("stat_pct_filters")
+                st_pct = st_pct if isinstance(st_pct, dict) else {}
+                club_txt = str(raw.get("club_text") or "").strip()
+                nat_codes = raw.get("nation_codes")
+                scope_v = str(raw.get("scope") or "").strip()
+                pos_v = str(raw.get("pos") or "").strip()
+                src_tab = str(raw.get("source_tab") or "").strip().lower()
+                if src_tab == "stats":
+                    ign_genders = ("all", "")
+                elif src_tab == "players":
+                    ign_genders = ("exclude_women", "")
+                else:
+                    ign_genders = ("exclude_women", "all", "")
+                raw_st_cnt = 0
+                for sk, spec in st_raw.items():
+                    if not isinstance(spec, dict):
+                        continue
+                    if valid_stat_keys is not None and sk not in valid_stat_keys:
+                        continue
+                    lo_s = self._qf_bound_text(spec.get("min"))
+                    hi_s = self._qf_bound_text(spec.get("max"))
+                    if (lo_s and self._qf_is_parseable_stat_bound(lo_s, str(sk), is_pct=False)) or (
+                        hi_s and self._qf_is_parseable_stat_bound(hi_s, str(sk), is_pct=False)
+                    ):
+                        raw_st_cnt += 1
+                pct_st_cnt = 0
+                for sk, spec in st_pct.items():
+                    if not isinstance(spec, dict):
+                        continue
+                    if valid_stat_keys is not None and sk not in valid_stat_keys:
+                        continue
+                    lo_s = self._qf_bound_text(spec.get("min"))
+                    hi_s = self._qf_bound_text(spec.get("max"))
+                    if (lo_s and self._qf_is_parseable_stat_bound(lo_s, str(sk), is_pct=True)) or (
+                        hi_s and self._qf_is_parseable_stat_bound(hi_s, str(sk), is_pct=True)
+                    ):
+                        pct_st_cnt += 1
+                has_valid_pos = bool(pos_v and core_analyze.parse_position_specs(pos_v))
+                is_stats_preset = (
+                    src_tab == "stats"
+                    or bool(st_raw)
+                    or bool(st_pct)
+                    or bool(club_txt)
+                    or (isinstance(nat_codes, list) and any(str(x or "").strip() for x in nat_codes))
+                )
                 rule_count = (
-                    sum(1 for v in fields.values() if str(v or "").strip())
-                    + sum(1 for k, v in adv.items() if v and not (k == "gender_mode" and v == "exclude_women") and k != "skill_mode")
+                    self._count_qf_field_pairs(fields)
+                    + sum(
+                        1 for k, v in adv.items()
+                        if v and not (k == "gender_mode" and str(v) in ign_genders) and k != "skill_mode"
+                    )
+                    + raw_st_cnt
+                    + pct_st_cnt
+                    + (1 if (is_stats_preset and scope_v == "my_club") else 0)
+                    + (1 if (is_stats_preset and has_valid_pos) else 0)
+                    + (1 if club_txt else 0)
+                    + (1 if isinstance(nat_codes, list) and any(str(x or "").strip() for x in nat_codes) else 0)
                 )
                 out.append({
                     "name": f.stem,
@@ -3152,15 +3363,47 @@ class AnalyzerState:
                 return {"ok": False, "exists": True, "name": safe, "error": f"Quick filter '{safe}' already exists."}
             if not isinstance(data, dict):
                 raise ValueError("Invalid quick filter payload")
-            bundle = {
+            raw_fields = data.get("fields") if isinstance(data.get("fields"), dict) else {}
+            clean_fields = {
+                str(k): txt
+                for k, v in raw_fields.items()
+                if (txt := self._qf_bound_text(v))
+            }
+            raw_scope = str(data.get("scope") or "").strip().lower()
+            clean_scope = raw_scope if raw_scope in ("all", "my_club", "club") else "all"
+            clean_adv = self._sanitize_adv_filters(data.get("adv_filters"))
+            bundle: dict[str, Any] = {
                 "format": "fmpy27_quick_filter_v1",
                 "name": safe,
                 "saved_at": dt.datetime.now().isoformat(timespec="seconds"),
-                "adv_filters": data.get("adv_filters") if isinstance(data.get("adv_filters"), dict) else {},
-                "fields": data.get("fields") if isinstance(data.get("fields"), dict) else {},
-                "scope": str(data.get("scope") or "my_club"),
-                "pos": str(data.get("pos") or ""),
+                "adv_filters": clean_adv,
+                "fields": clean_fields,
+                "scope": clean_scope,
+                "pos": str(data.get("pos") or "").strip(),
             }
+            src_tab = str(data.get("source_tab") or "").strip().lower()
+            if src_tab in ("players", "stats"):
+                bundle["source_tab"] = src_tab
+            for sfield in ("stat_filters", "stat_pct_filters"):
+                raw_s = data.get(sfield)
+                if isinstance(raw_s, dict) and raw_s:
+                    cleaned_s: dict[str, dict[str, str]] = {}
+                    for sk, spec in raw_s.items():
+                        if isinstance(spec, dict):
+                            lo_s = self._qf_bound_text(spec.get("min"))
+                            hi_s = self._qf_bound_text(spec.get("max"))
+                            if lo_s or hi_s:
+                                cleaned_s[str(sk)] = {"min": lo_s, "max": hi_s}
+                    if cleaned_s:
+                        bundle[sfield] = cleaned_s
+            if isinstance(data.get("club_text"), str) and data["club_text"].strip():
+                bundle["club_text"] = data["club_text"].strip()
+            if isinstance(data.get("nation_codes"), list) and data["nation_codes"]:
+                clean_nats = list(dict.fromkeys(str(x).strip().upper() for x in data["nation_codes"] if str(x or "").strip()))
+                if clean_nats:
+                    bundle["nation_codes"] = clean_nats
+            if data.get("vs_same_pos") is not None:
+                bundle["vs_same_pos"] = bool(data["vs_same_pos"])
             _write_json(target, bundle)
             return {"ok": True, "name": safe, "quick_filters": self.list_quick_filters()}
 
@@ -3871,87 +4114,190 @@ class AnalyzerState:
         return flags
 
     def ensure_clubs_data(self) -> dict[str, Any]:
-        """Lazily attach club metadata (in isolated subprocess when possible so fmsave + game_db never enter GUI RAM!)."""
+        """Lazily attach club metadata & extras (lock-free isolated subprocess so fmsave + game_db never freeze or bloat GUI RAM!)."""
+        # Phase 1: Snapshot state under self._lock
         with self._lock:
             store = self._store
-            if store is None or self.save_path is None:
+            save_path = self.save_path
+            if store is None or save_path is None:
                 return {"ready": False, "save_key": "", "club_count": 0}
-            skey = self._loaded_source_key or str(self.save_path)
+            skey = self._loaded_source_key or str(save_path)
+            if store.meta.get("stats_ready") == "0":
+                try:
+                    self._ensure_store_season_stats()
+                except Exception:
+                    pass
             self._ensure_stats_derived_locked(store)
-            if not store.has_clubs_meta():
-                is_db_save = self.save_path.suffix.lower() in (".db", ".sqlite", ".sqlite3")
-                if is_db_save:
+            need_meta = (not store.has_clubs_meta()) or (self._clubs_extras_key != skey)
+            if not need_meta:
+                return {
+                    "ready": True,
+                    "save_key": skey,
+                    "has_meta": store.has_clubs_meta(),
+                    "club_count": store.club_count,
+                }
+            is_db_save = save_path.suffix.lower() in (".db", ".sqlite", ".sqlite3")
+            if is_db_save:
+                if not store.has_clubs_meta():
                     try:
                         store.attach_clubs_meta(_save_importer.build_fallback_clubs_meta_blob(self.managed_club_uid))
                     except Exception:
                         pass
+                self._clubs_save_extras = {}
+                self._clubs_extras_key = skey
+                return {
+                    "ready": True,
+                    "save_key": skey,
+                    "has_meta": store.has_clubs_meta(),
+                    "club_count": store.club_count,
+                }
+            meta_source_key = str(store.meta.get("source_key", skey))
+            managed_uid_snap = self.managed_club_uid
+            py_cli = self._cli_python_executable()
+
+        # Phase 2: Extract club metadata & extras WITHOUT holding self._lock so GUI queries stay responsive
+        use_isolated_worker = (
+            isinstance(fmsave, _LazyFmsaveProxy)
+            and fmsave.open is _LazyFmsaveProxy.open
+            and "fmsave" not in sys.modules
+            and save_path.is_file()
+        )
+        meta_blob: bytes = b""
+        extras_map: dict[int, dict[str, Any]] = {}
+        pipe_err = ""
+        if use_isolated_worker:
+            try:
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                env = dict(os.environ)
+                env.pop("PYTHONDONTWRITEBYTECODE", None)
+                mc_arg = str(managed_uid_snap) if managed_uid_snap is not None else "-1"
+                res = subprocess.run(
+                    [
+                        str(py_cli),
+                        str(LOGIC_DIR / "save_importer.py"),
+                        "--clubs-meta-v2-pipe",
+                        str(save_path),
+                        meta_source_key,
+                        mc_arg,
+                    ],
+                    capture_output=True,
+                    env=env,
+                    creationflags=flags,
+                    timeout=90,
+                )
+                if res.returncode == 0 and res.stdout:
+                    meta_blob, extras_map = _save_importer.unpack_clubs_meta_v2_wire(res.stdout)
+                    if not meta_blob:
+                        pipe_err = "Corrupt or truncated Clubs metadata payload from worker."
                 else:
-                    use_isolated_worker = (
-                        isinstance(fmsave, _LazyFmsaveProxy)
-                        and fmsave.open is _LazyFmsaveProxy.open
-                        and "fmsave" not in sys.modules
-                        and self.save_path.is_file()
-                    )
-                    attached = False
-                    pipe_err = ""
-                    if use_isolated_worker:
-                        try:
-                            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                            env = dict(os.environ)
-                            env.pop("PYTHONDONTWRITEBYTECODE", None)
-                            py_cli = self._cli_python_executable()
-                            mc_arg = str(self.managed_club_uid) if self.managed_club_uid is not None else "-1"
-                            res = subprocess.run(
-                                [
-                                    str(py_cli),
-                                    str(LOGIC_DIR / "save_importer.py"),
-                                    "--clubs-meta-pipe",
-                                    str(self.save_path),
-                                    str(store.meta.get("source_key", skey)),
-                                    mc_arg,
-                                ],
-                                capture_output=True,
-                                env=env,
-                                creationflags=flags,
-                                timeout=90,
-                            )
-                            if res.returncode == 0 and res.stdout:
-                                rc_att = store.attach_clubs_meta(res.stdout)
-                                if rc_att >= 0:
-                                    attached = True
-                                else:
-                                    pipe_err = f"Failed to attach clubs metadata (rc={rc_att})."
-                            else:
-                                pipe_err = (res.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
-                                pipe_err = pipe_err[-1] if pipe_err else f"Clubs metadata worker exited ({res.returncode})."
-                        except Exception as exc:
-                            pipe_err = str(exc)
-                    if not attached and not use_isolated_worker:
-                        rc_att = _save_importer.attach_clubs_meta_to_store(
-                            store,
-                            self.save_path,
-                            store.meta.get("source_key", skey),
-                            managed_club_uid=self.managed_club_uid,
-                            reader=fmsave,
-                        )
-                        if rc_att >= 0:
-                            attached = True
-                    if not attached:
-                        raise RuntimeError(pipe_err or "Could not extract Clubs metadata from save. Reload the save and try again.")
+                    err_lines = (res.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+                    pipe_err = err_lines[-1] if err_lines else f"Clubs metadata worker exited ({res.returncode})."
+            except Exception as exc:
+                pipe_err = str(exc)
+        else:
+            meta_blob, extras_map = _save_importer.build_clubs_meta_and_extras(
+                save_path,
+                meta_source_key,
+                managed_club_uid=managed_uid_snap,
+                reader=fmsave,
+            )
+
+        # Phase 3: Re-acquire self._lock, verify save/store identity, and attach symmetrically
+        with self._lock:
+            cur_store = self._store
+            cur_skey = self._loaded_source_key or str(self.save_path or "")
+            if cur_store is not store or cur_skey != skey:
+                return {"ready": False, "save_key": "", "club_count": 0}
+            if not meta_blob:
+                raise RuntimeError(pipe_err or "Could not extract Clubs metadata from save. Reload the save and try again.")
+            rc_att = cur_store.attach_clubs_meta(meta_blob)
+            if rc_att < 0:
+                raise RuntimeError(f"Failed to attach clubs metadata (rc={rc_att}).")
+            self._clubs_save_extras = extras_map
+            self._clubs_extras_key = skey
             return {
                 "ready": True,
                 "save_key": skey,
-                "has_meta": store.has_clubs_meta(),
-                "club_count": store.club_count,
+                "has_meta": cur_store.has_clubs_meta(),
+                "club_count": cur_store.club_count,
             }
 
     def release_clubs_cache(self) -> None:
-        store = self._store
-        if store is not None:
-            try:
-                store.release_clubs_cache()
-            except Exception:
-                pass
+        with self._lock:
+            store = self._store
+            if store is not None:
+                try:
+                    store.release_clubs_cache()
+                except Exception:
+                    pass
+
+    def clubs_extras(self, *, gender: int = 0) -> dict[int, dict[str, Any]]:
+        """Return merged per-club extras (stadiums, facilities, finances, parent club + fast squad aggregates)."""
+        with self._lock:
+            store = self._store
+            if store is None:
+                return {}
+            skey = self._loaded_source_key or str(self.save_path or "")
+            if store.meta.get("stats_ready") == "0":
+                try:
+                    self._ensure_store_season_stats()
+                except Exception:
+                    pass
+            self._ensure_stats_derived_locked(store)
+            priv = _normalize_privacy_config(self.config.get("privacy"))
+            ref_iso = str(store.meta.get("game_date") or "").strip()
+            if ref_iso in ("", "None") and self.save_info is not None and getattr(self.save_info, "game_date", None) is not None:
+                try:
+                    ref_iso = self.save_info.game_date.isoformat()
+                except Exception:
+                    ref_iso = ""
+            if ref_iso == "None":
+                ref_iso = ""
+            gap_aware = bool((self.config.get("development") or {}).get("gap_aware", False))
+            sq_agg = store.club_squad_aggregates(gender=gender, ref_date_iso=ref_iso, gap_aware=gap_aware)
+            save_ex = self._clubs_save_extras if self._clubs_extras_key == skey else {}
+            hide_ca = bool(priv.get("hide_ca"))
+            hide_pa = bool(priv.get("hide_pa"))
+            hide_dev = bool(priv.get("hide_dev_pct"))
+            hide_rep = bool(priv.get("hide_reputation"))
+            all_cuids = set(sq_agg.keys()) | set(save_ex.keys())
+            merged: dict[int, dict[str, Any]] = {}
+            for cuid in all_cuids:
+                d: dict[str, Any] = {}
+                se_d = save_ex.get(cuid)
+                if se_d:
+                    d.update(se_d)
+                sq_d = sq_agg.get(cuid)
+                if sq_d:
+                    d.update(sq_d)
+                if hide_ca:
+                    d.pop("max_ca", None)
+                if hide_pa:
+                    d.pop("max_pa", None)
+                if hide_dev:
+                    d.pop("avg_dev_pct", None)
+                if hide_rep:
+                    d.pop("avg_player_rep", None)
+                if d:
+                    merged[cuid] = d
+            return merged
+
+    def clubs_facets_rich(
+        self,
+        *,
+        gender: int = 0,
+        min_squad: int = 1,
+    ) -> tuple[list[tuple[int, str, str, int]], list[dict[str, Any]]]:
+        with self._lock:
+            store = self._store
+            if store is None:
+                return [], []
+            self._ensure_stats_derived_locked(store)
+            return store.clubs_facets_rich(
+                gender=gender,
+                min_squad=min_squad,
+                privacy_flags=self._clubs_privacy_flags(),
+            )
 
     def query_clubs(
         self,
@@ -3970,8 +4316,15 @@ class AnalyzerState:
             store = self._store
             if store is None:
                 return b""
+            if store.meta.get("stats_ready") == "0":
+                try:
+                    self._ensure_store_season_stats()
+                except Exception:
+                    pass
             self._ensure_stats_derived_locked(store)
-            return store.clubs_query(
+            priv = _normalize_privacy_config(self.config.get("privacy"))
+            pflags = self._clubs_privacy_flags()
+            buf = store.clubs_query(
                 query=query,
                 nation_id=nation_id,
                 league=league,
@@ -3981,8 +4334,55 @@ class AnalyzerState:
                 has_manager_only=has_manager_only,
                 sort_col=sort_col,
                 sort_desc=sort_desc,
-                privacy_flags=self._clubs_privacy_flags(),
+                privacy_flags=pflags,
             )
+            # When Fog-of-War hides unscouted DWRS ratings (bit 8) but allows own club, preserve managed club's avg_ip/avg_oop
+            if (pflags & 8) and priv.get("mask_allow_own_club", True) and len(buf) >= 16:
+                try:
+                    _tot, n_m, _n_ld, _pad = struct.unpack_from("<IIII", buf, 0)
+                    rec_sz = struct.Struct("<6q3i3I8f3hH4B2I").size
+                    if 16 + n_m * rec_sz <= len(buf):
+                        own_rows: list[tuple[int, int]] = []
+                        for r in range(int(n_m)):
+                            ro = 16 + r * rec_sz
+                            if buf[ro + 115] & 1:
+                                cuid = int(struct.unpack_from("<q", buf, ro)[0])
+                                own_rows.append((ro, cuid))
+                        if own_rows:
+                            ubuf = store.clubs_query(
+                                query=query,
+                                nation_id=nation_id,
+                                league=league,
+                                gender=gender,
+                                min_squad=min_squad,
+                                loaded_only=loaded_only,
+                                has_manager_only=has_manager_only,
+                                sort_col=0,
+                                sort_desc=False,
+                                privacy_flags=pflags & ~8,
+                            )
+                            if len(ubuf) >= 16:
+                                _ut, un_m, _ul, _up = struct.unpack_from("<IIII", ubuf, 0)
+                                if 16 + un_m * rec_sz <= len(ubuf):
+                                    want_cuids = {c for _ro, c in own_rows}
+                                    own_ratings: dict[int, tuple[float, float]] = {}
+                                    for ur in range(int(un_m)):
+                                        uro = 16 + ur * rec_sz
+                                        if ubuf[uro + 115] & 1:
+                                            ucuid = int(struct.unpack_from("<q", ubuf, uro)[0])
+                                            if ucuid in want_cuids:
+                                                ip_v, oop_v = struct.unpack_from("<ff", ubuf, uro + 92)
+                                                own_ratings[ucuid] = (ip_v, oop_v)
+                                    if own_ratings:
+                                        ba = bytearray(buf)
+                                        for ro, cuid in own_rows:
+                                            pair = own_ratings.get(cuid)
+                                            if pair is not None:
+                                                struct.pack_into("<ff", ba, ro + 92, pair[0], pair[1])
+                                        return bytes(ba)
+                except Exception:
+                    pass
+            return buf
 
     def clubs_facets(
         self,
@@ -4192,6 +4592,8 @@ class AnalyzerState:
                 nation_codes_filter = {str(x).strip().upper() for x in spec["codes"] if str(x).strip()}
             bmin = _parse_bound(spec.get("min"))
             bmax = _parse_bound(spec.get("max"))
+            if bmin is not None and bmax is not None and bmin > bmax:
+                bmin, bmax = bmax, bmin
             if bmin is not None or bmax is not None:
                 num_filters[col_key] = (bmin, bmax)
             txt = str(spec.get("text") or "").strip().lower()
@@ -4318,34 +4720,8 @@ class AnalyzerState:
         default_min_pos = max(1, min(20, int(self.config["dwrs"].get("min_position_rating", 15))))
 
         def _parse_pos_specs(tokens: list[str]) -> list[tuple[int, int]]:
-            specs: list[tuple[int, int]] = []
-            seen_pos: dict[int, int] = {}
-            for raw_tok in tokens:
-                tok = str(raw_tok or "").strip()
-                if not tok:
-                    continue
-                min_v = default_min_pos
-                label_part = tok
-                if ":" in tok:
-                    left, right = tok.rsplit(":", 1)
-                    try:
-                        parsed_min = int(right.strip())
-                        if 1 <= parsed_min <= 20:
-                            label_part = left.strip()
-                            min_v = parsed_min
-                    except ValueError:
-                        pass
-                idx = POS_INDEX.get(label_part)
-                if idx is not None:
-                    seen_pos[idx] = min(seen_pos[idx], min_v) if idx in seen_pos else min_v
-                else:
-                    for lbl, _ in POSITION_TO_FMSAVE:
-                        if core_analyze.matches_pos_filter([lbl], label_part):
-                            lidx = POS_INDEX[lbl]
-                            seen_pos[lidx] = min(seen_pos[lidx], min_v) if lidx in seen_pos else min_v
-            for idx, mv in seen_pos.items():
-                specs.append((idx, mv))
-            return specs
+            parsed = core_analyze.parse_position_specs(tokens, default_min=default_min_pos)
+            return [(POS_INDEX[lbl], mv) for lbl, mv in parsed.items() if lbl in POS_INDEX]
 
         position_spec_groups: list[list[tuple[int, int]]] = []
         if pos_q:

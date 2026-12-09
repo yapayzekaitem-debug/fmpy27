@@ -4,12 +4,13 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 import tempfile
+import time
 from typing import Any
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QMouseEvent, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QApplication, QToolTip, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QToolTip, QWidget
 
 THEMES: dict[str, dict[str, str]] = {
     "oled": {
@@ -772,12 +773,12 @@ def flag_pixmap(code: str, width: int = 26, height: int = 19) -> QPixmap:
     import ui as core_ui
 
     raw = core_ui._get_flag_svg_bytes(code.upper())
+    if not raw:
+        return QPixmap()
     dpr = 2
     pm = QPixmap(width * dpr, height * dpr)
     pm.setDevicePixelRatio(float(dpr))
     pm.fill(Qt.GlobalColor.transparent)
-    if not raw:
-        return pm
     renderer = QSvgRenderer(QByteArray(raw))
     if renderer.isValid():
         painter = QPainter(pm)
@@ -1105,6 +1106,8 @@ def clear_pixmap_caches() -> None:
     """Release all cached QPixmap objects safely before QApplication teardown."""
     flag_pixmap.cache_clear()
     _club_badge_pixmap_cached.cache_clear()
+    _club_emblem_pixmap.cache_clear()
+    _stats_bars_pixmap.cache_clear()
 
 
 _COMBO_ARROW_SB_CLS: Any = None
@@ -1255,10 +1258,127 @@ class ReactiveTooltipFilter(QObject):
         return False
 
 
+class PopupDismissSwallowFilter(QObject):
+    """App-wide event filter ensuring clicks outside any open dropdown/popup only dismiss it, never activating what lies underneath."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._swallowed_buttons: set[Qt.MouseButton] = set()
+        self._swallow_context_until: float = 0.0
+
+    @staticmethod
+    def _is_point_in_any_visible_popup(gpos: Any) -> bool:
+        for tl in QApplication.topLevelWidgets():
+            try:
+                if not tl.isVisible():
+                    continue
+                if tl.windowType() != Qt.WindowType.Popup:
+                    continue
+                if tl.metaObject().className() == "QTipLabel":
+                    continue
+                if tl.frameGeometry().contains(gpos):
+                    return True
+            except RuntimeError:
+                pass
+        return False
+
+    @staticmethod
+    def _close_open_popups() -> None:
+        seen: set[int] = set()
+        for _ in range(8):
+            p = QApplication.activePopupWidget()
+            if p is None:
+                break
+            pid = id(p)
+            if pid in seen:
+                break
+            seen.add(pid)
+            try:
+                p.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+                pw = p.parentWidget()
+                if pw is not None and hasattr(pw, "hidePopup") and callable(pw.hidePopup):
+                    pw.hidePopup()
+                else:
+                    p.hide()
+            except RuntimeError:
+                break
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        et = event.type()
+        if et == QEvent.Type.Show:
+            if isinstance(obj, QWidget):
+                try:
+                    if obj.windowType() == Qt.WindowType.Popup and obj.metaObject().className() != "QTipLabel":
+                        obj.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+                except RuntimeError:
+                    pass
+            return False
+
+        if et in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            popup = QApplication.activePopupWidget()
+            if popup is None:
+                self._swallowed_buttons.clear()
+                return False
+            try:
+                if not popup.isVisible() or popup.metaObject().className() == "QTipLabel":
+                    self._swallowed_buttons.clear()
+                    return False
+            except RuntimeError:
+                self._swallowed_buttons.clear()
+                return False
+            if isinstance(event, QMouseEvent):
+                gpos = event.globalPosition().toPoint()
+            else:
+                gpos = QCursor.pos()
+            if self._is_point_in_any_visible_popup(gpos):
+                return False
+            btn = event.button() if isinstance(event, QMouseEvent) else Qt.MouseButton.LeftButton
+            self._swallowed_buttons.add(btn)
+            if btn == Qt.MouseButton.RightButton:
+                self._swallow_context_until = time.monotonic() + 0.25
+            hide_tooltip_now()
+            try:
+                popup.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+            except RuntimeError:
+                pass
+            if isinstance(popup, QDialog):
+                # Dialog-backed popups (e.g. PositionPitchPopup) run reject() in mousePressEvent with WA_NoMouseReplay=True
+                return False
+            self._close_open_popups()
+            return True
+
+        if et == QEvent.Type.MouseButtonRelease:
+            if self._swallowed_buttons and isinstance(event, QMouseEvent):
+                btn = event.button()
+                if btn in self._swallowed_buttons:
+                    self._swallowed_buttons.discard(btn)
+                    if btn == Qt.MouseButton.RightButton:
+                        self._swallow_context_until = time.monotonic() + 0.15
+                    return True
+            return False
+
+        if et == QEvent.Type.ContextMenu:
+            if time.monotonic() < self._swallow_context_until:
+                self._swallow_context_until = 0.0
+                return True
+            return False
+
+        if et == QEvent.Type.ApplicationDeactivate:
+            self._swallowed_buttons.clear()
+            self._swallow_context_until = 0.0
+            return False
+
+        return False
+
+
 def install_reactive_tooltip_filter(app: QApplication | None) -> ReactiveTooltipFilter | None:
-    """Install ReactiveTooltipFilter once on QApplication (idempotent, zero idle cost)."""
+    """Install ReactiveTooltipFilter and PopupDismissSwallowFilter once on QApplication (idempotent, zero idle cost)."""
     if app is None:
         return None
+    if not isinstance(getattr(app, "_fm27_popup_dismiss_filter", None), PopupDismissSwallowFilter):
+        pflt = PopupDismissSwallowFilter(app)
+        app.installEventFilter(pflt)
+        setattr(app, "_fm27_popup_dismiss_filter", pflt)
     existing = getattr(app, "_fm27_reactive_tip_filter", None)
     if isinstance(existing, ReactiveTooltipFilter):
         return existing
@@ -1388,3 +1508,97 @@ def paint_name_with_loan_badge(
         painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, badge_txt)
     finally:
         painter.restore()
+
+
+@lru_cache(maxsize=16)
+def _club_emblem_pixmap(accent_hex: str, fg_hex: str, size: int = 16) -> QPixmap:
+    """Crisp 2x HiDPI Club Shield/Crest vector badge distinguishing Club Columns from Player Columns."""
+    dpr = 2
+    pm = QPixmap(size * dpr, size * dpr)
+    pm.setDevicePixelRatio(float(dpr))
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    s = float(size)
+    shield = QPainterPath()
+    shield.moveTo(s * 0.50, s * 0.08)
+    shield.lineTo(s * 0.88, s * 0.22)
+    shield.lineTo(s * 0.84, s * 0.58)
+    shield.quadTo(s * 0.78, s * 0.80, s * 0.50, s * 0.93)
+    shield.quadTo(s * 0.22, s * 0.80, s * 0.16, s * 0.58)
+    shield.lineTo(s * 0.12, s * 0.22)
+    shield.closeSubpath()
+
+    accent = QColor(accent_hex)
+    fg = QColor(fg_hex)
+    fill_c = QColor(accent)
+    fill_c.setAlpha(48)
+    p.setBrush(fill_c)
+    p.setPen(QPen(accent, 1.35))
+    p.drawPath(shield)
+
+    # Diagonal crest stripe + subtle horizontal bar inside shield
+    p.save()
+    p.setClipPath(shield)
+    stripe = QColor(accent)
+    stripe.setAlpha(115)
+    p.fillRect(QRectF(s * 0.50, s * 0.08, s * 0.42, s * 0.88), stripe)
+    p.setPen(QPen(fg, 1.15))
+    p.drawLine(int(round(s * 0.30)), int(round(s * 0.44)), int(round(s * 0.70)), int(round(s * 0.44)))
+    p.drawLine(int(round(s * 0.34)), int(round(s * 0.62)), int(round(s * 0.66)), int(round(s * 0.62)))
+    p.restore()
+    p.end()
+    return pm
+
+
+def club_columns_icon(pal: dict[str, Any] | None, size: int = 16, *, on_active: bool = False) -> QIcon:
+    """Return a crisp Club Shield/Crest QIcon for the Clubs tab Edit Club Columns button & dialog."""
+    p = pal or {}
+    is_light = str(p.get("key") or "").lower() == "daylight"
+    if on_active and is_light:
+        accent = "#ffffff"
+        fg = "#dbeafe"
+    else:
+        accent = str(p.get("accent") or "#60a5fa")
+        fg = str(p.get("text_strong") or "#ffffff")
+    return QIcon(_club_emblem_pixmap(accent, fg, size))
+
+
+@lru_cache(maxsize=16)
+def _stats_bars_pixmap(accent_hex: str, fg_hex: str, size: int = 16) -> QPixmap:
+    """Crisp 2x HiDPI Statistics Bar-Chart vector badge for Edit Stats Columns."""
+    dpr = 2
+    pm = QPixmap(size * dpr, size * dpr)
+    pm.setDevicePixelRatio(float(dpr))
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    s = float(size)
+    accent = QColor(accent_hex)
+    fg = QColor(fg_hex)
+    muted = QColor(fg)
+    muted.setAlpha(155)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(muted)
+    p.drawRoundedRect(QRectF(s * 0.12, s * 0.50, s * 0.20, s * 0.38), 1.5, 1.5)
+    p.setBrush(accent)
+    p.drawRoundedRect(QRectF(s * 0.40, s * 0.22, s * 0.20, s * 0.66), 1.5, 1.5)
+    p.setBrush(fg)
+    p.drawRoundedRect(QRectF(s * 0.68, s * 0.36, s * 0.20, s * 0.52), 1.5, 1.5)
+    p.setPen(QPen(muted, 1.1))
+    p.drawLine(int(round(s * 0.08)), int(round(s * 0.90)), int(round(s * 0.92)), int(round(s * 0.90)))
+    p.end()
+    return pm
+
+
+def stats_columns_icon(pal: dict[str, Any] | None, size: int = 16, *, on_active: bool = False) -> QIcon:
+    """Return a crisp Statistics Bar-Chart QIcon for the Statistics tab Edit Stats Columns button & dialog."""
+    p = pal or {}
+    is_light = str(p.get("key") or "").lower() == "daylight"
+    if on_active and is_light:
+        accent = "#bfdbfe"
+        fg = "#ffffff"
+    else:
+        accent = str(p.get("accent") or "#60a5fa")
+        fg = str(p.get("text_strong") or "#ffffff")
+    return QIcon(_stats_bars_pixmap(accent, fg, size))
