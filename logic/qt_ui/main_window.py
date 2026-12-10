@@ -81,7 +81,7 @@ from qt_ui.theme import (
     resolve_palette,
 )
 from setup_helper import resolve_exports_dir, resolve_games_dir
-from updater import spawn_library_upgrade_and_restart, spawn_restarted_app
+from updater import spawn_restarted_app
 
 
 # Keep still-running QThreads alive across closeEvent so Qt never aborts with "Destroyed while thread is still running"
@@ -1555,7 +1555,7 @@ class ScoutMainWindow(QMainWindow):
         else:
             self.btn_updates.setText("Updates")
             self.btn_updates.setStyleSheet("")
-            self.btn_updates.setToolTip("Check for FMPY27 (GitHub) and Python library updates")
+            self.btn_updates.setToolTip("Check local update and dependency files")
 
     def _show_startup_update_notice(self, upd: dict[str, Any]) -> None:
         parts: list[str] = []
@@ -3507,7 +3507,6 @@ class ScoutMainWindow(QMainWindow):
         self.update_banner.dismiss()
         dlg = UpdatesDialog(self.state, self)
         dlg.restartRequested.connect(self._restart_app_now)
-        dlg.libraryUpgradeRestartRequested.connect(self._upgrade_libs_and_restart)
         try:
             dlg.exec()
         finally:
@@ -3537,21 +3536,12 @@ class ScoutMainWindow(QMainWindow):
         finally:
             self._dispose_dialog(dlg)
 
-    def _restart_app_now(self, sync_requirements: bool = False) -> None:
+    def _restart_app_now(self) -> None:
         self._persist_view_state()
         try:
-            spawn_restarted_app(sync_requirements=bool(sync_requirements))
+            spawn_restarted_app()
         except Exception as exc:
             QMessageBox.warning(self, "Restart Failed", f"Could not relaunch automatically:\n{exc}\n\nPlease reopen app.py manually.")
-            return
-        self.close()
-
-    def _upgrade_libs_and_restart(self, packages: list[str]) -> None:
-        self._persist_view_state()
-        try:
-            spawn_library_upgrade_and_restart(packages)
-        except Exception as exc:
-            QMessageBox.warning(self, "Upgrade Failed", str(exc))
             return
         self.close()
 

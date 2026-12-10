@@ -5381,7 +5381,7 @@ const SETUP_BEPINEX_GUIDES = {
     <ol class="setup-guide-list">
       <li><strong>Full <code>.fm</code> save scouting works 100% natively on macOS</strong> (Apple Silicon &amp; Intel) without any mod.</li>
       <li><strong>CrossOver / Whisky / Parallels (Windows FM27):</strong> point to your Windows FM27 folder containing <code>fm.exe</code>, add a <code>winhttp</code> override (<code>native,builtin</code>), then write the fast-scan config (mapped automatically to Wine's <code>Z:\\Users\\...</code>).</li>
-      <li><strong>Native macOS FM27 (<code>.app</code>):</strong> FM View Exporter depends on Windows <code>user32.dll</code> hotkeys and cannot run inside the native macOS <code>.app</code> bundle — use native <code>.fm</code> save scouting or CrossOver/Whisky for in-game <code>F8</code> exports.</li>
+      <li><strong>Native macOS FM27:</strong> Select your FM27 app or Steam game folder. Setup includes a native x64 loader and supports an existing compatible BepInEx loader.</li>
     </ol>`,
 };
 
@@ -5805,8 +5805,18 @@ function renderSetupModal(setup, { preserveInputs = false } = {}) {
     el.className = ok ? "pill ok" : "pill warn";
   };
   setCheck("chkFmDir", setup.bepinex.fm_exists, "FM27 Folder", "FM27 Folder");
-  setCheck("chkBepDir", setup.bepinex.has_bepinex, "BepInEx", "BepInEx Missing");
-  setCheck("chkPlugin", setup.bepinex.has_plugin, "FMViewExporter", "Plugin Missing");
+  for (const [id, installed, label] of [
+    ["chkBepDir", setup.bepinex.has_bepinex_core, "BepInEx Missing"],
+    ["chkPlugin", setup.bepinex.has_plugin, "FM View Exporter Missing"],
+  ]) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = Boolean(installed);
+    if (!installed) setCheck(id, false, "", label);
+  }
+  const bundledInstaller = document.getElementById("setupInstallBundledExporter");
+  if (bundledInstaller) {
+    bundledInstaller.hidden = Boolean(setup.bepinex.has_bepinex_core && setup.bepinex.has_plugin);
+  }
   setCheck("chkCfgSync", setup.bepinex.cfg_matches_exports, "Config Synced", "Config Pending");
   updateSetupCfgPreview();
 
@@ -5960,6 +5970,27 @@ function copyRecommendedCfg() {
   if (txt) copySetupText(txt, "FM View Exporter config");
 }
 
+async function installBundledExporterAction() {
+  const button = document.getElementById("setupInstallBundledExporter");
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  setSetupMsg("Installing missing exporter components from bundled files…");
+  try {
+    const res = await api("/api/setup/auto_install_bepinex", {
+      fm_game_dir: document.getElementById("setupFmGameDir")?.value?.trim() || "",
+      exports_dir: document.getElementById("setupExportsDir")?.value?.trim() || "logic/exports",
+      games_dir: document.getElementById("setupGamesDir")?.value?.trim() || "",
+      hotkey: document.getElementById("setupHotkey")?.value?.trim() || "F8",
+    });
+    renderSetupModal(res.setup);
+    setSetupMsg("Bundled exporter setup complete. Restart FM27 to load it.");
+  } catch (err) {
+    setSetupMsg(err.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function writeBepinexConfigAction() {
   const fmGameDir = document.getElementById("setupFmGameDir")?.value?.trim() || "";
   const exportsDir = document.getElementById("setupExportsDir")?.value?.trim() || "logic/exports";
@@ -6028,7 +6059,7 @@ async function skipSetupWizard() {
   closeSetupModal();
 }
 
-/* Bloat-Free Manual Update Checker (GitHub Release + PyPI Libraries) */
+/* Local update and dependency checks */
 let UPDATES_STATE = null;
 
 function setUpdatesIndicator(hasUpdates, count = 0) {
@@ -6046,153 +6077,76 @@ function renderUpdatesModal(upd) {
   UPDATES_STATE = upd;
   setUpdatesIndicator(Boolean(upd.has_updates), upd.update_count || 0);
 
-  const overall = document.getElementById("updOverallPill");
-  if (overall) {
-    if (upd.checking) {
-      overall.textContent = "Checking...";
-      overall.className = "pill";
-    } else if (upd.has_updates) {
-      overall.textContent = `${upd.update_count} Update${upd.update_count === 1 ? "" : "s"} Available`;
-      overall.className = "pill ok";
-    } else if (upd.checked) {
-      overall.textContent = "Everything Up to Date";
-      overall.className = "pill ok";
-    } else {
-      overall.textContent = "Manual · Never Forced";
-      overall.className = "pill";
-    }
-  }
-
   const app = upd.app || {};
-  const appBadge = document.getElementById("updAppStatus");
-  if (appBadge) {
-    const labelMap = {
-      update_available: ["Update Available", "pill ok"],
-      up_to_date: ["Up to Date", "pill ok"],
-      placeholder: ["GitHub Placeholder", "pill"],
-      no_releases: ["No Releases Yet", "pill"],
-      offline: ["Offline / Skipped", "pill warn"],
-      error: ["Check Failed", "pill warn"],
-      unchecked: ["Not Checked", "pill"],
-    };
-    const [txt, cls] = labelMap[app.status] || ["Ready", "pill"];
-    appBadge.textContent = txt;
-    appBadge.className = cls;
-  }
-  const appCur = document.getElementById("updAppCur");
-  if (appCur) appCur.textContent = app.current_version ? `v${app.current_version}` : "-";
-  const appLat = document.getElementById("updAppLatest");
-  if (appLat) appLat.textContent = app.latest_version ? `v${app.latest_version}` : (app.configured ? "—" : "Placeholder");
-  const appMsg = document.getElementById("updAppMsg");
-  if (appMsg) appMsg.textContent = app.message || "";
-  const appLink = document.getElementById("updAppLink");
-  if (appLink) {
-    if (app.release_url) {
-      appLink.href = app.release_url;
-      appLink.hidden = false;
-    } else {
-      appLink.hidden = true;
-    }
-  }
-  const appNotes = document.getElementById("updAppNotes");
-  if (appNotes) {
-    if (app.release_notes) {
-      appNotes.textContent = app.release_notes;
-      appNotes.hidden = false;
-    } else {
-      appNotes.hidden = true;
-    }
-  }
+  const appMessage = document.getElementById("updAppMsg");
+  if (appMessage) appMessage.textContent = app.message || "Checking local files…";
+  const installed = document.getElementById("updAppCur");
+  if (installed) installed.textContent = app.current_version || "Missing";
+  const staged = document.getElementById("updAppLatest");
+  if (staged) staged.textContent = app.latest_version || "None";
+  const installApp = document.getElementById("updInstallApp");
+  if (installApp) installApp.hidden = !app.update_available || Boolean(upd.restart_recommended);
 
-  const libs = upd.libraries || [];
-  const outdated = libs.filter(l => l.update_available).map(l => l.name);
-  const allBtn = document.getElementById("btnUpgradeAllLibs");
-  if (allBtn) allBtn.hidden = outdated.length === 0;
-
-  const listEl = document.getElementById("updLibList");
-  if (listEl) {
-    listEl.innerHTML = libs.map(lib => {
-      const badgeCls = lib.update_available ? "pill warn" : (lib.status === "up_to_date" ? "pill ok" : "pill");
-      const badgeTxt = lib.update_available ? "Update Available" : (lib.status === "up_to_date" ? "Up to Date" : (lib.status === "offline" ? "Offline" : "Ready"));
-      const updBtn = lib.update_available
-        ? `<button type="button" class="mini-btn primary" onclick="upgradeLibrariesAction(['${esc(lib.name)}'])">Update</button>`
-        : "";
-      return `<div class="upd-lib-row">
-        <div>
-          <strong>${esc(lib.name)}</strong>
-          <span class="upd-lib-ver"> · installed ${esc(lib.installed || "—")}${lib.latest ? ` · latest ${esc(lib.latest)}` : ""}</span>
-        </div>
-        <div class="group">
-          <span class="${badgeCls}">${esc(badgeTxt)}</span>
-          ${updBtn}
-        </div>
-      </div>`;
-    }).join("");
+  const dependencies = upd.dependencies || {};
+  const fmsave = dependencies.fmsave;
+  const installFmsave = document.getElementById("updInstallFmsave");
+  if (installFmsave) {
+    installFmsave.hidden = !fmsave || fmsave.installed;
+    installFmsave.disabled = !fmsave?.available;
   }
-
-  const restartEl = document.getElementById("updRestartNote");
-  if (restartEl) restartEl.hidden = !upd.restart_recommended;
-
-  const meta = document.getElementById("updMetaLine");
-  if (meta) {
-    if (upd.checking) meta.textContent = "Checking GitHub & PyPI...";
-    else if (upd.checked_at) meta.textContent = `Last checked: ${new Date(upd.checked_at * 1000).toLocaleTimeString()} (manual only — never forced)`;
-    else meta.textContent = "Checked once on launch (manual only — never forced)";
+  const exporter = dependencies.exporter;
+  const installExporter = document.getElementById("updInstallExporter");
+  if (installExporter) {
+    installExporter.hidden = !exporter || (exporter.installed && dependencies.bepinex?.installed);
+    installExporter.disabled = !exporter?.can_install;
   }
+  const restart = document.getElementById("updRestartNote");
+  if (restart) restart.hidden = !upd.restart_recommended;
 }
 
 async function openUpdatesModal() {
   document.getElementById("updateModalBackdrop")?.classList.add("open");
   if (UPDATES_STATE) renderUpdatesModal(UPDATES_STATE);
   try {
-    const upd = await api("/api/updates");
-    renderUpdatesModal(upd);
-    if (!upd.checked && !upd.checking) {
-      await manualCheckUpdates();
-    }
-  } catch (_) {}
+    const current = await api("/api/updates");
+    renderUpdatesModal(current);
+    if (!current.checked && !current.checking) await manualCheckUpdates();
+  } catch (err) {
+    const meta = document.getElementById("updMetaLine");
+    if (meta) meta.textContent = err.message;
+  }
 }
 
 function closeUpdatesModal() {
   document.getElementById("updateModalBackdrop")?.classList.remove("open");
 }
 
-async function manualCheckUpdates() {
-  const btn = document.getElementById("btnCheckUpdatesNow");
-  if (btn) btn.disabled = true;
-  if (UPDATES_STATE) renderUpdatesModal({ ...UPDATES_STATE, checking: true });
+async function localUpdateAction(action) {
+  const meta = document.getElementById("updMetaLine");
+  const actions = ["btnCheckUpdatesNow", "updInstallApp", "updInstallFmsave", "updInstallExporter"]
+    .map(id => document.getElementById(id)).filter(Boolean);
+  actions.forEach(button => { button.disabled = true; });
+  if (meta) meta.textContent = "Reading local files…";
+  let result = null;
   try {
-    const upd = await api("/api/updates/check", {});
-    renderUpdatesModal(upd);
+    result = await api("/api/updates/" + action, {});
+    if (meta) {
+      meta.textContent = ({
+        install_app: "Local update applied.",
+        install_fmsave: "Bundled FMSave installed.",
+        install_exporter: "Exporter setup complete. Restart FM27.",
+      })[action] || "";
+    }
   } catch (err) {
-    const meta = document.getElementById("updMetaLine");
-    if (meta) meta.textContent = "Check error: " + err.message;
+    if (meta) meta.textContent = err.message;
   } finally {
-    if (btn) btn.disabled = false;
+    actions.forEach(button => { button.disabled = false; });
+    renderUpdatesModal(result?.updates || (action === "check" ? result : null) || UPDATES_STATE);
   }
 }
 
-async function upgradeLibrariesAction(pkgList) {
-  const targets = Array.isArray(pkgList) && pkgList.length
-    ? pkgList
-    : (UPDATES_STATE?.libraries || []).filter(l => l.update_available).map(l => l.name);
-  if (!targets.length) return;
-  const meta = document.getElementById("updMetaLine");
-  const allBtn = document.getElementById("btnUpgradeAllLibs");
-  const checkBtn = document.getElementById("btnCheckUpdatesNow");
-  if (allBtn) allBtn.disabled = true;
-  if (checkBtn) checkBtn.disabled = true;
-  if (meta) meta.textContent = `Updating ${targets.join(", ")} (--no-cache-dir)...`;
-  try {
-    const res = await api("/api/updates/upgrade_libs", { packages: targets });
-    if (res.updates) renderUpdatesModal(res.updates);
-    if (meta) meta.textContent = `Updated ${targets.join(", ")} cleanly. Restart when convenient.`;
-  } catch (err) {
-    if (meta) meta.textContent = "Upgrade failed: " + err.message;
-  } finally {
-    if (allBtn) allBtn.disabled = false;
-    if (checkBtn) checkBtn.disabled = false;
-  }
+async function manualCheckUpdates() {
+  await localUpdateAction("check");
 }
 
 (async () => {

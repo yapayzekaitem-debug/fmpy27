@@ -1,4 +1,4 @@
-# language: Python 3.11+, file: app.py, target: Cross-platform single-entry launcher for FMPY27 with preflight Python/venv/pip/version/VC++ checks
+# language: Python 3.12+, file: app.py, target: Cross-platform single-entry launcher for FMPY27 with preflight Python/venv/pip/version/VC++ checks
 from __future__ import annotations
 
 import importlib.util
@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from logic.vital_assets import install_missing_fmsave, vitals_root
+
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent
@@ -17,7 +19,7 @@ LOGIC = ROOT / "logic"
 VENV_DIR = LOGIC / ".venv"
 REQ_FILE = LOGIC / "requirements.txt"
 UI_SCRIPT = LOGIC / "ui.py"
-MIN_PYTHON = (3, 11)
+MIN_PYTHON = (3, 12)
 PYTHON_DOWNLOAD_URL = "https://www.python.org/downloads/"
 VCREDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
 REQUIRED_IMPORTS: tuple[tuple[str, str], ...] = (
@@ -489,15 +491,31 @@ def slim_venv_bloat(venv_dir: Path = VENV_DIR, *, drop_pip: bool = True) -> int:
 
 
 def _install_requirements(venv_py: Path) -> bool:
-    """Install/upgrade required packages (fmsave, PySide6-Essentials) cleanly via pip."""
+    """Install missing application dependencies, using local wheels for FMSave."""
     if not _ensure_venv_pip(venv_py):
         return False
-    cmd = (
-        [str(venv_py), "-B", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "-r", str(REQ_FILE)]
-        if REQ_FILE.is_file()
-        else [str(venv_py), "-B", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "fmsave>=0.17.1", "PySide6-Essentials>=6.7.0"]
-    )
-    print("[FMPY27] Installing/updating required packages (fmsave, PySide6-Essentials)...", flush=True)
+    missing, _ = _probe_runtime_packages(venv_py)
+    if "fmsave" in missing:
+        print("[FMPY27] Installing FMSave from bundled wheels...", flush=True)
+        try:
+            install_missing_fmsave(venv_py, LOGIC)
+        except (OSError, RuntimeError) as exc:
+            _show_error("FMSave Installation Failed", str(exc))
+            return False
+    if "PySide6-Essentials" not in missing:
+        return not _missing_runtime_packages(venv_py)
+
+    qt_version = ".".join(str(n) for n in _required_min_versions()["PySide6-Essentials"])
+    wheelhouse = vitals_root(LOGIC) / "qt"
+    if not wheelhouse.is_dir():
+        _show_error("PySide6-Essentials Missing", f"Place compatible PySide6-Essentials and shiboken6 wheels in {wheelhouse}, then run app.py again.")
+        return False
+    cmd = [
+        str(venv_py), "-B", "-m", "pip", "--isolated", "install", "--no-index",
+        "--disable-pip-version-check", "--only-binary=:all:", "--no-cache-dir",
+        "--find-links", str(wheelhouse), f"PySide6-Essentials>={qt_version}",
+    ]
+    print("[FMPY27] Installing PySide6-Essentials from local wheels...", flush=True)
     tail_lines: list[str] = []
     proc = None
     try:
@@ -538,9 +556,9 @@ def _install_requirements(venv_py: Path) -> bool:
         extra = f"\n\nDetails:\n{detail}" if detail else ""
         _show_error(
             "Package Installation Failed",
-            "Could not install required libraries (fmsave, PySide6-Essentials).\n\n"
+            "Could not install PySide6-Essentials.\n\n"
             "Please check:\n"
-            "  1. Your internet connection is active (PyPI access required on first launch).\n"
+            "  1. The local Qt wheel folder contains compatible PySide6-Essentials and shiboken6 wheels.\n"
             "  2. No antivirus/firewall is blocking pip or logic/.venv.\n"
             f"  3. Python 3.11+ is installed cleanly from {PYTHON_DOWNLOAD_URL}."
             f"{extra}\n\n"
@@ -765,6 +783,7 @@ def _resolve_direct_venv_launch(venv_exe: Path, venv_dir: Path) -> tuple[Path, d
 
 
 def main() -> int:
+    vitals_root(LOGIC)
     args = sys.argv[1:]
     env_pair = _ensure_environment()
     if env_pair is None:

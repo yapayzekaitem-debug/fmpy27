@@ -5,16 +5,19 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
-import urllib.error
-import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
+
+from vital_assets import vitals_root
 
 LOGIC_DIR = Path(__file__).resolve().parent
 APP_ROOT = LOGIC_DIR.parent
@@ -27,9 +30,24 @@ UID_VIEW_SRC = VIEWS_DIR / UID_VIEW_FILENAME if (VIEWS_DIR / UID_VIEW_FILENAME).
 BEPINEX_CFG_REL = Path("BepInEx") / "config" / "de.electrohugin.fmviewexporter.cfg"
 BEPINEX_PLUGIN_REL = Path("BepInEx") / "plugins" / "FMViewExporter" / "FMViewExporter.dll"
 BEPINEX_PLUGIN_FLAT_REL = Path("BepInEx") / "plugins" / "FMViewExporter.dll"
-FM_VIEW_EXPORTER_REPO = "ElectroHugin/FM-View-Exporter"
-FM_VIEW_EXPORTER_RELEASES_API = f"https://api.github.com/repos/{FM_VIEW_EXPORTER_REPO}/releases/latest"
-FM_VIEW_EXPORTER_RELEASES_URL = f"https://github.com/{FM_VIEW_EXPORTER_REPO}/releases"
+_BUNDLED_EXPORTER_VERSION = "1.0.2"
+_BUNDLED_BEPINEX_BUILD = 755
+_BUNDLED_EXPORTER_SHA256 = "047cc72a7c81253baef6a92d241886436f7d1de13d5056550bbd139f1463ba51"
+_UPGRADABLE_EXPORTER_SHA256 = frozenset({
+    "6817eb9e8c6dd7f2e8d76e010dc2465177cf496818d83c7951cee17ca5cd00e2",  # v1.0.1
+    "71d4c39d7640a1e6d335859e9eb4a7d1ad7b55eef7bc96330d6444c6109e82b8",  # v1.0.0
+    "2462d2d8757f2363d432e3d9912196eecb731d6be49e8f5a16fbf5d86932982e",  # v0.0.2-test.2
+    "99a7f52d44fcb860f1518a9e87680015fa0f9ab8c6ae6d179e5e382c69476488",  # v0.0.2-test.1
+    "3a7134fd3d2260da8b89f51e565f62023177536d5b03a3844e4baf63ad0eb822",  # v0.0.1-erkundung.1
+    "793b96d03753deede729e534c15585c81d52fe8a6df0377bfa03f133b369f8ef",  # Local 1.0.1.1 column-order build
+})
+_EXPORTER_UPGRADE_LOCK = threading.Lock()
+_BUNDLED_BEPINEX_SHA256 = {
+    "win-x64": "3616d6a67f5f595973ec4aa7bd7edaf7f799d5bb9926f7146a6dcc7b4abf478f",
+    "linux-x64": "b83bfeaf736f4b4807d08b50f3c62910c8d765b0e37ce7909edefbca1f21615c",
+    "macos-x64": "0e9147d0d3ca88607bfc11b771a771ac2c83224d349ede2c12aed8859172349e",
+}
+_UID_FIX_APP_VERSION = "1.0.20"
 FACE_EXTS = (".png", ".webp", ".jpg", ".jpeg")
 FACE_MIME = {
     ".png": "image/png",
@@ -510,11 +528,32 @@ def detect_fm_game_dir(os_key: str | None = None) -> Path | None:
     return None
 
 
-def format_bepinex_output_folder(exports_dir: Path, os_key: str | None = None) -> str:
+def _windows_game_runtime(game: Path, os_key: str) -> bool:
+    return os_key == "windows" or any((game / name).is_file() for name in ("fm.exe", "GameAssembly.dll"))
+
+
+def _native_game_bundle(game: Path) -> Path | None:
+    if game.suffix.lower() == ".app" and (game / "Contents" / "MacOS").is_dir():
+        return game
+    return next((app for app in game.glob("*.app") if (app / "Contents" / "MacOS").is_dir()), None)
+
+
+def _loader_root(game: Path, os_key: str) -> Path:
+    if os_key == "macos" and (bundle := _native_game_bundle(game)) is not None:
+        for root in (bundle.parent, bundle, bundle / "Contents" / "MacOS"):
+            if has_bepinex_core(root):
+                return root
+        return bundle.parent
+    return game.parent if game.name.casefold() == "bepinex" else game
+
+
+def format_bepinex_output_folder(
+    exports_dir: Path, os_key: str | None = None, *, game_dir: Path | None = None
+) -> str:
     """Format OutputFolder for de.electrohugin.fmviewexporter.cfg (handles Linux Proton & macOS CrossOver/Whisky Z:\\ mapping)."""
     key = os_key or detect_os_key()
     resolved = exports_dir.resolve()
-    if key in ("linux", "macos"):
+    if key in ("linux", "macos") and (game_dir is None or _windows_game_runtime(game_dir, key)):
         posix = resolved.as_posix()
         if posix.startswith("/"):
             return "Z:" + posix.replace("/", "\\")
@@ -568,23 +607,15 @@ def _read_cfg_key(cfg_text: str, section: str, key: str) -> str | None:
 
 
 def write_bepinex_cfg(fm_game_dir: Path, exports_dir: Path, hotkey: str = "F8", os_key: str | None = None) -> Path:
-    if fm_game_dir and fm_game_dir.is_file() and fm_game_dir.name.lower() in ("fm.exe", "gameassembly.dll", "winhttp.dll"):
-        fm_game_dir = fm_game_dir.parent
-    if not fm_game_dir.is_dir():
-        raise FileNotFoundError(f"FM27 game folder not found: {fm_game_dir}")
-    if fm_game_dir.suffix.lower() == ".app":
-        raise ValueError(
-            "FM View Exporter (BepInEx plugin) uses Windows APIs (user32.dll) and cannot run inside native macOS Football Manager 27 (.app).\n\n"
-            "Select a Windows FM27 folder containing fm.exe (e.g. via CrossOver / Whisky / Parallels) to write a BepInEx config."
-        )
-    if not (_fm_dir_looks_valid(fm_game_dir) or (fm_game_dir / "BepInEx").is_dir()):
-        raise ValueError(
-            f"Selected folder does not look like a Football Manager 27 install folder:\n{fm_game_dir}\n\n"
-            "Expected fm.exe, GameAssembly.dll, fm_Data, or an existing BepInEx folder inside this directory.\n"
-            "(Make sure you selected the game install folder, NOT Documents\\Sports Interactive\\Football Manager 27\\games.)"
-        )
+    fm_game_dir = normalize_fm_game_dir(fm_game_dir)
+    key = os_key or detect_os_key()
+    if fm_game_dir is None or not fm_game_dir.is_dir():
+        raise FileNotFoundError(f"FM27 installation folder not found: {fm_game_dir}")
+    loader_root = _loader_root(fm_game_dir, key)
+    if not (_fm_dir_looks_valid(fm_game_dir) or _native_game_bundle(fm_game_dir) or (loader_root / "BepInEx").is_dir()):
+        raise ValueError(f"Select the FM27 installation folder: {fm_game_dir}")
     exports_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = fm_game_dir / BEPINEX_CFG_REL
+    cfg_path = loader_root / BEPINEX_CFG_REL
     try:
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
     except PermissionError as exc:
@@ -592,7 +623,7 @@ def write_bepinex_cfg(fm_game_dir: Path, exports_dir: Path, hotkey: str = "F8", 
             f"No write permission in:\n{fm_game_dir}\n\n"
             "Close Football Manager 27 if it is running, or run FMPY27 as Administrator to write the BepInEx config."
         ) from exc
-    out_folder = format_bepinex_output_folder(exports_dir, os_key)
+    out_folder = format_bepinex_output_folder(exports_dir, key, game_dir=fm_game_dir)
     clean_hotkey = (hotkey or "F8").strip() or "F8"
 
     def _save_cfg(content: str) -> None:
@@ -712,13 +743,15 @@ def install_uid_view(cfg: dict[str, Any], os_key: str | None = None) -> Path:
 def has_bepinex_core(fm_dir: Path) -> bool:
     if not (fm_dir / "BepInEx" / "core").is_dir():
         return False
+    if (fm_dir / "BepInEx" / "core" / "BepInEx.Unity.IL2CPP.dll").is_file():
+        return True
     if (fm_dir / "winhttp.dll").is_file():
         return (fm_dir / "doorstop_config.ini").is_file() and (fm_dir / "dotnet").is_dir()
     return (fm_dir / "libdoorstop.dylib").is_file() or (fm_dir / "run_bepinex.sh").is_file()
 
 
 def has_fmviewexporter_plugin(fm_dir: Path) -> bool:
-    return (fm_dir / BEPINEX_PLUGIN_REL).is_file() or (fm_dir / BEPINEX_PLUGIN_FLAT_REL).is_file()
+    return any(path.is_file() for path in (fm_dir / "BepInEx" / "plugins").rglob("FMViewExporter.dll"))
 
 
 _fm_dir_has_bepinex_core = has_bepinex_core
@@ -732,121 +765,145 @@ def _fm_dir_looks_valid(fm_dir: Path) -> bool:
     )
 
 
-def _parse_sha256sums(text: str) -> dict[str, str]:
-    sums: dict[str, str] = {}
-    for line in str(text or "").splitlines():
-        m = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?(?:\./)?(.+?)\s*$", line)
-        if m:
-            sums[Path(m.group(2)).name.lower()] = m.group(1).lower()
-    return sums
-
-
-def _fetch_fm_view_exporter_release(timeout: float = 15.0) -> dict[str, Any]:
-    """Fetch latest FM View Exporter release metadata (with redirect fallback if GitHub API rate-limits)."""
-    req = urllib.request.Request(
-        FM_VIEW_EXPORTER_RELEASES_API,
-        headers={"User-Agent": "FMPY27-Setup", "Accept": "application/vnd.github+json"},
+def check_local_exporter(fm_game_dir: str | Path | None = None) -> dict[str, Any]:
+    """Inspect installed and bundled loader/plugin files without accessing the network."""
+    key = detect_os_key()
+    game = normalize_fm_game_dir(fm_game_dir)
+    if game is None or not game.is_dir():
+        try:
+            game = detect_fm_game_dir(key)
+        except (OSError, RuntimeError):
+            game = None
+    valid_game = bool(game and game.is_dir() and (
+        _fm_dir_looks_valid(game) or _native_game_bundle(game) or has_bepinex_core(game)
+    ))
+    root = _loader_root(game, key) if valid_game and game else None
+    core = bool(root and has_bepinex_core(root))
+    plugin = bool(root and has_fmviewexporter_plugin(root))
+    windows_game = bool(game and _windows_game_runtime(game, key))
+    archive_key = "win-x64" if windows_game else f"{key}-x64"
+    assets = vitals_root(LOGIC_DIR)
+    loader_ready = bool(
+        archive_key in _BUNDLED_BEPINEX_SHA256
+        and (windows_game or platform.machine().lower() in ("amd64", "x86_64"))
+        and (assets / "bepinex" / f"{archive_key}.zip").is_file()
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        tag = str(data.get("tag_name") or "").strip()
-        assets = [a for a in (data.get("assets") or []) if isinstance(a, dict)]
-        full_asset = next(
-            (a for a in assets if str(a.get("name") or "").lower().endswith(".zip") and "komplett" in str(a.get("name") or "").lower()),
-            None,
-        )
-        plugin_asset = next(
-            (a for a in assets if str(a.get("name") or "").lower().endswith(".zip") and "plugin" in str(a.get("name") or "").lower()),
-            None,
-        )
-        if full_asset is None:
-            zips = [a for a in assets if str(a.get("name") or "").lower().endswith(".zip") and a is not plugin_asset]
-            zips.sort(key=lambda a: int(a.get("size") or 0), reverse=True)
-            full_asset = zips[0] if zips else None
-        sha_asset = next(
-            (a for a in assets if str(a.get("name") or "").lower() == "sha256sums.txt"),
-            None,
-        )
-        if not tag or (full_asset is None and plugin_asset is None):
-            raise RuntimeError("FM View Exporter release did not contain an installable .zip bundle.")
-        return {
-            "tag": tag,
-            "full_asset": full_asset,
-            "plugin_asset": plugin_asset,
-            "sha256_asset": sha_asset,
-            "html_url": str(data.get("html_url") or FM_VIEW_EXPORTER_RELEASES_URL),
-        }
-    except urllib.error.HTTPError as exc:
-        if exc.code not in (403, 429):
-            raise RuntimeError(f"Could not query GitHub releases (HTTP {exc.code}).") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"No internet connection or GitHub is unreachable: {exc.reason}") from exc
+    exporter_ready = (assets / "fmviewexporter" / "FMViewExporter.dll").is_file()
 
-    # Fallback when GitHub REST API hits unauthenticated rate limit: resolve /releases/latest redirect.
-    try:
-        fb_req = urllib.request.Request(
-            f"{FM_VIEW_EXPORTER_RELEASES_URL}/latest",
-            headers={"User-Agent": "FMPY27-Setup"},
-        )
-        with urllib.request.urlopen(fb_req, timeout=timeout) as resp:
-            final_url = str(resp.geturl() or "")
-        tag = final_url.rstrip("/").rsplit("/", 1)[-1].strip()
-        if not tag or tag.lower() in ("latest", "releases"):
-            raise RuntimeError("Could not determine latest FM View Exporter release tag.")
-        base = f"{FM_VIEW_EXPORTER_RELEASES_URL}/download/{tag}"
-        full_name = f"FMViewExporter-{tag}-komplettpaket.zip"
-        plug_name = f"FMViewExporter-{tag}-plugin.zip"
-        return {
-            "tag": tag,
-            "full_asset": {"name": full_name, "size": 0, "browser_download_url": f"{base}/{full_name}"},
-            "plugin_asset": {"name": plug_name, "size": 0, "browser_download_url": f"{base}/{plug_name}"},
-            "sha256_asset": {"name": "SHA256SUMS.txt", "size": 0, "browser_download_url": f"{base}/SHA256SUMS.txt"},
-            "html_url": final_url or FM_VIEW_EXPORTER_RELEASES_URL,
-        }
-    except Exception as exc:
-        raise RuntimeError(f"Could not fetch latest FM View Exporter release from GitHub: {exc}") from exc
+    build = None
+    plugin_hash = ""
+    if core and root:
+        loader_log = root / "BepInEx" / "LogOutput.log"
+        try:
+            with loader_log.open(encoding="utf-8", errors="replace") as stream:
+                match = re.search(r"BepInEx\s+\d+(?:\.\d+)*-be\.(\d+)", stream.read(4096))
+                if match:
+                    build = int(match[1])
+        except OSError:
+            pass
+        if plugin:
+            paths = sorted((root / "BepInEx" / "plugins").rglob("FMViewExporter.dll"))
+            if len(paths) == 1 and paths[0].is_file():
+                try:
+                    plugin_hash = hashlib.sha256(paths[0].read_bytes()).hexdigest()
+                except OSError:
+                    pass
+
+    return {
+        "bepinex": {
+            "installed": core, "installed_build": build, "available": loader_ready,
+            "bundled_build": _BUNDLED_BEPINEX_BUILD if loader_ready else None,
+            "update_available": bool(loader_ready and build is not None and build < _BUNDLED_BEPINEX_BUILD),
+        },
+        "exporter": {
+            "installed": plugin, "available": exporter_ready,
+            "bundled_version": _BUNDLED_EXPORTER_VERSION if exporter_ready else "",
+            "update_available": bool(exporter_ready and plugin_hash in _UPGRADABLE_EXPORTER_SHA256),
+            "can_install": bool(valid_game and (core or loader_ready) and exporter_ready and not (core and plugin)),
+        },
+    }
 
 
-def _download_bytes_with_progress(
-    url: str,
-    *,
-    expected_size: int = 0,
-    timeout: float = 45.0,
-    on_progress: Callable[[str, int], None] | None = None,
-    stage_label: str = "Downloading",
-    pct_start: int = 8,
-    pct_end: int = 72,
-) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "FMPY27-Setup"})
-    buf = bytearray()
+def _read_bundled_exporter() -> bytes:
+    dll = vitals_root(LOGIC_DIR) / "fmviewexporter" / "FMViewExporter.dll"
+    replacement = dll.read_bytes()
+    if hashlib.sha256(replacement).hexdigest() != _BUNDLED_EXPORTER_SHA256:
+        raise ValueError("Bundled FM View Exporter checksum mismatch")
+    return replacement
+
+
+def upgrade_bundled_exporter(fm_game_dir: str | Path | None = None) -> bool:
+    """Update a recognized exporter DLL in an existing BepInEx 6 IL2CPP installation."""
+    game = normalize_fm_game_dir(fm_game_dir)
+    if game is None or not game.is_dir():
+        game = detect_fm_game_dir()
+    if game is None:
+        return False
+
+    roots = [game]
+    if game.name.casefold() == "bepinex":
+        roots.append(game.parent)
+    if game.suffix.casefold() == ".app":
+        roots.extend((game.parent, game / "Contents" / "MacOS"))
+    else:
+        roots.extend(bundle / "Contents" / "MacOS" for bundle in game.glob("*.app"))
+
+    destinations = set()
+    for root in roots:
+        bepinex = root / "BepInEx"
+        if (bepinex / "core" / "BepInEx.Unity.IL2CPP.dll").is_file():
+            destinations.update(
+                file.resolve()
+                for file in (bepinex / "plugins").rglob("FMViewExporter.dll")
+                if file.is_file() and not file.is_symlink()
+            )
+    if len(destinations) != 1:
+        return False
+    destination = destinations.pop()
+
+    with _EXPORTER_UPGRADE_LOCK:
+        installed = destination.read_bytes()
+        installed_hash = hashlib.sha256(installed).hexdigest()
+        if installed_hash not in _UPGRADABLE_EXPORTER_SHA256:
+            return False
+        replacement = _read_bundled_exporter()
+
+        backup = destination.with_name(f"{destination.name}.fmpy27-{installed_hash[:12]}.bak")
+        try:
+            with backup.open("xb") as stream:
+                stream.write(installed)
+        except FileExistsError:
+            pass
+
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent, prefix=".fmviewexporter-", suffix=".tmp", delete=False
+        ) as staged:
+            pending = Path(staged.name)
+            try:
+                staged.write(replacement)
+                staged.close()
+                shutil.copymode(destination, pending)
+                # An external installer may have updated the DLL while this copy was staged.
+                if destination.read_bytes() != installed:
+                    return False
+                pending.replace(destination)
+            finally:
+                pending.unlink(missing_ok=True)
+    return True
+
+
+def refresh_bundled_exporter(fm_game_dir: str | Path | None = None) -> None:
+    """Run the Unique ID migration once for the app release that shipped it."""
+    marker = LOGIC_DIR / ".fmviewexporter-uid-fix-1.0.20"
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            hdr_len = resp.headers.get("Content-Length")
-            total = int(hdr_len) if (hdr_len and hdr_len.isdigit()) else int(expected_size or 0)
-            last_pct = -1
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if on_progress is not None:
-                    if total > 0:
-                        frac = min(1.0, len(buf) / float(total))
-                        pct = pct_start + int(round(frac * (pct_end - pct_start)))
-                        if pct != last_pct:
-                            last_pct = pct
-                            mb_done = len(buf) / (1024.0 * 1024.0)
-                            mb_tot = total / (1024.0 * 1024.0)
-                            on_progress(f"{stage_label}… {mb_done:.1f} / {mb_tot:.1f} MB ({int(round(frac * 100))}%)", pct)
-                    else:
-                        mb_done = len(buf) / (1024.0 * 1024.0)
-                        on_progress(f"{stage_label}… {mb_done:.1f} MB", pct_start)
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Download failed ({stage_label}): {exc.reason}") from exc
-    except (TimeoutError, OSError, Exception) as exc:
-        raise RuntimeError(f"Download interrupted ({stage_label}): {exc}") from exc
-    return bytes(buf)
+        if marker.exists() or (APP_ROOT / "VERSION").read_text(encoding="utf-8").strip() != _UID_FIX_APP_VERSION:
+            return
+        upgraded = upgrade_bundled_exporter(fm_game_dir)
+        marker.touch()
+        if upgraded:
+            print(f"[FMPY27] Updated FM View Exporter to {_BUNDLED_EXPORTER_VERSION}.", flush=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[FMPY27] Exporter update will be retried next launch: {exc}", file=sys.stderr, flush=True)
 
 
 def _safe_extract_zip_bytes(
@@ -914,137 +971,70 @@ def auto_install_bepinex(
     install_view: bool = True,
     on_progress: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Download, SHA-256 verify, extract, and configure BepInEx 6 + FMViewExporter into FM27 with zero temp leftovers."""
+    """Install the bundled loader and exporter components that are missing."""
     key = os_key or detect_os_key()
 
     def _emit(msg: str, pct: int) -> None:
         if on_progress is not None:
             on_progress(msg, pct)
 
-    if fm_game_dir and fm_game_dir.is_file() and fm_game_dir.name.lower() in ("fm.exe", "gameassembly.dll", "winhttp.dll"):
-        fm_game_dir = fm_game_dir.parent
+    fm_game_dir = normalize_fm_game_dir(fm_game_dir)
+    if fm_game_dir is None or not fm_game_dir.is_dir():
+        raise FileNotFoundError(f"FM27 installation folder not found: {fm_game_dir}")
+    if not (_fm_dir_looks_valid(fm_game_dir) or _native_game_bundle(fm_game_dir) or has_bepinex_core(fm_game_dir)):
+        raise ValueError(f"Select the FM27 installation folder containing the game executable: {fm_game_dir}")
 
-    if not fm_game_dir or not fm_game_dir.is_dir():
-        raise FileNotFoundError(
-            f"FM27 install folder not found: {fm_game_dir}\n\n"
-            "Click Browse… and select the folder containing fm.exe (e.g. Steam\\steamapps\\common\\Football Manager 27)."
-        )
+    windows_game = _windows_game_runtime(fm_game_dir, key)
+    root = _loader_root(fm_game_dir, key)
+    has_core = has_bepinex_core(root)
+    _emit("Checking bundled FM View Exporter…", 8)
+    plugin_target = root / BEPINEX_PLUGIN_REL
+    if not has_fmviewexporter_plugin(root):
+        replacement = _read_bundled_exporter()
+    else:
+        replacement = None
 
-    if fm_game_dir.suffix.lower() == ".app" or (key == "macos" and not (fm_game_dir / "fm.exe").is_file()):
-        raise RuntimeError(
-            "FM View Exporter (BepInEx plugin) uses Windows APIs (user32.dll) and cannot run inside native macOS Football Manager 27 (.app).\n\n"
-            "• Full .fm save scouting works 100% natively on macOS without BepInEx.\n"
-            "• If you run Windows FM27 on macOS via CrossOver, Whisky, or Parallels, select the folder containing fm.exe and click Auto-Setup again."
-        )
-
-    if not _fm_dir_looks_valid(fm_game_dir):
-        raise ValueError(
-            f"Selected folder does not look like a Football Manager 27 install folder:\n{fm_game_dir}\n\n"
-            "Expected fm.exe or GameAssembly.dll inside this folder.\n"
-            "(Make sure you selected the game install folder, NOT Documents\\Sports Interactive\\Football Manager 27\\games.)"
-        )
-
-    _emit("Checking FM27 folder permissions…", 2)
-    probe = fm_game_dir / ".fmpy27_write_probe"
-    try:
-        probe.write_bytes(b"ok")
-    except PermissionError as exc:
-        raise PermissionError(
-            f"No write permission in:\n{fm_game_dir}\n\n"
-            "Close Football Manager 27 if it is running, or run FMPY27 as Administrator to install BepInEx into this folder."
-        ) from exc
-    finally:
+    files_extracted = 0
+    if not has_core:
+        if not windows_game and platform.machine().lower() not in ("amd64", "x86_64"):
+            raise RuntimeError("The bundled native BepInEx loader requires an x64 game process. Use an existing compatible BepInEx loader for this FM installation.")
+        archive_key = "win-x64" if windows_game else f"{key}-x64"
+        archive = vitals_root(LOGIC_DIR) / "bepinex" / f"{archive_key}.zip"
         try:
-            if probe.exists():
-                probe.unlink()
-        except OSError:
+            zip_bytes = archive.read_bytes()
+        except OSError as exc:
+            raise FileNotFoundError(f"Bundled BepInEx loader missing: {archive}") from exc
+        if hashlib.sha256(zip_bytes).hexdigest() != _BUNDLED_BEPINEX_SHA256[archive_key]:
+            raise ValueError(f"Bundled BepInEx checksum mismatch: {archive.name}")
+        _emit("Installing bundled BepInEx loader…", 78)
+        files_extracted = _safe_extract_zip_bytes(
+            zip_bytes, root, skip_rel_paths={BEPINEX_CFG_REL.as_posix()}, on_progress=_emit,
+        )
+        unity_archive = vitals_root(LOGIC_DIR) / "bepinex" / "unity" / "6000.3.18.zip"
+        unity_cache = root / "BepInEx" / "unity-libs" / unity_archive.name
+        if unity_archive.is_file() and not unity_cache.exists():
+            unity_bytes = unity_archive.read_bytes()
+            if hashlib.sha256(unity_bytes).hexdigest() != "e84bedd41486a682cf3482e7dd029eca950f733b0f193c7d4581eab875adcc9e":
+                raise ValueError("Bundled Unity base libraries checksum mismatch")
+            unity_cache.parent.mkdir(parents=True, exist_ok=True)
+            with unity_cache.open("xb") as stream:
+                stream.write(unity_bytes)
+        script = root / "run_bepinex.sh"
+        if not windows_game and script.is_file():
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+    if replacement is not None:
+        _emit("Installing bundled FM View Exporter…", 93)
+        plugin_target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with plugin_target.open("xb") as stream:
+                stream.write(replacement)
+        except FileExistsError:
             pass
+        else:
+            files_extracted += 1
 
-    _emit("Checking latest FM View Exporter release on GitHub…", 5)
-    rel = _fetch_fm_view_exporter_release()
-    has_core = has_bepinex_core(fm_game_dir)
-    use_plugin_only = bool(has_core and not force_full and rel.get("plugin_asset") is not None)
-
-    # Detect locked DLLs early (FM27 currently running) before downloading.
-    lock_targets = (
-        (fm_game_dir / BEPINEX_PLUGIN_REL, fm_game_dir / BEPINEX_PLUGIN_FLAT_REL)
-        if use_plugin_only
-        else (fm_game_dir / "winhttp.dll", fm_game_dir / BEPINEX_PLUGIN_REL, fm_game_dir / BEPINEX_PLUGIN_FLAT_REL)
-    )
-    for locked_cand in lock_targets:
-        if locked_cand.is_file():
-            try:
-                with locked_cand.open("r+b"):
-                    pass
-            except PermissionError as exc:
-                raise PermissionError(
-                    f"'{locked_cand.name}' is currently locked by another process.\n\n"
-                    "Please close Football Manager 27 completely, then click Auto-Setup again."
-                ) from exc
-
-    asset = rel["plugin_asset"] if use_plugin_only else (rel["full_asset"] or rel["plugin_asset"])
-    if not asset or not asset.get("browser_download_url"):
-        raise RuntimeError("No downloadable FM View Exporter zip archive was found in the latest GitHub release.")
-
-    asset_name = str(asset.get("name") or "FMViewExporter.zip")
-    asset_url = str(asset["browser_download_url"])
-    asset_size = int(asset.get("size") or 0)
-
-    zip_bytes = _download_bytes_with_progress(
-        asset_url,
-        expected_size=asset_size,
-        on_progress=_emit,
-        stage_label=f"Downloading {asset_name}",
-        pct_start=8,
-        pct_end=72,
-    )
-
-    sha_verified = False
-    sha_asset = rel.get("sha256_asset")
-    if sha_asset and sha_asset.get("browser_download_url"):
-        _emit("Verifying SHA-256 checksum…", 75)
-        expected_sha: str | None = None
-        try:
-            sha_raw = _download_bytes_with_progress(
-                str(sha_asset["browser_download_url"]),
-                timeout=15.0,
-                on_progress=None,
-                stage_label="SHA256SUMS.txt",
-            )
-            sums = _parse_sha256sums(sha_raw.decode("utf-8", errors="replace"))
-            expected_sha = sums.get(asset_name.lower())
-        except Exception:
-            expected_sha = None
-        if expected_sha:
-            actual_sha = hashlib.sha256(zip_bytes).hexdigest().lower()
-            if actual_sha != expected_sha:
-                raise RuntimeError(
-                    f"SHA-256 verification failed for {asset_name}.\n"
-                    f"Expected: {expected_sha}\nActual:   {actual_sha}\n\n"
-                    "Aborted cleanly without modifying your FM27 folder."
-                )
-            sha_verified = True
-
-    _emit("Extracting BepInEx & FMViewExporter into FM27…", 78)
-    skip_existing = set()
-    if (fm_game_dir / BEPINEX_CFG_REL).is_file():
-        skip_existing.add(BEPINEX_CFG_REL.as_posix())
-    files_extracted = _safe_extract_zip_bytes(
-        zip_bytes,
-        fm_game_dir,
-        skip_rel_paths=skip_existing,
-        on_progress=_emit,
-    )
-
-    # Remove any stray manual flat copy at BepInEx/plugins/FMViewExporter.dll so BepInEx never loads duplicate GUIDs.
-    flat_plugin = fm_game_dir / BEPINEX_PLUGIN_FLAT_REL
-    if (fm_game_dir / BEPINEX_PLUGIN_REL).is_file() and flat_plugin.is_file():
-        try:
-            flat_plugin.unlink()
-        except OSError:
-            pass
-
-    _emit("Writing BepInEx Exporter config (pointing to logic/exports)…", 94)
+    _emit("Writing FM View Exporter config…", 94)
     cfg_path = write_bepinex_cfg(fm_game_dir, exports_dir, hotkey=hotkey, os_key=key)
 
     view_installed = False
@@ -1063,16 +1053,16 @@ def auto_install_bepinex(
     _emit("BepInEx & FMViewExporter installed cleanly!", 100)
     return {
         "ok": True,
-        "version": str(rel.get("tag") or ""),
-        "package_name": asset_name,
-        "mode": "plugin_only" if use_plugin_only else "full_bundle",
-        "sha256_verified": sha_verified,
+        "version": _BUNDLED_EXPORTER_VERSION,
+        "package_name": "Bundled BepInEx and FM View Exporter",
+        "mode": "plugin_only" if has_core else "full_bundle",
+        "sha256_verified": replacement is not None or not has_core,
         "files_extracted": files_extracted,
         "fm_game_dir": str(fm_game_dir),
         "cfg_path": str(cfg_path),
         "view_installed": view_installed,
         "view_path": view_path_str,
-        "needs_proton_override": key == "linux",
+        "needs_proton_override": key == "linux" and windows_game,
     }
 
 
@@ -1109,13 +1099,14 @@ def probe_setup_status(
     fm_raw = clean_path_text(cfg.get("fm_game_dir"))
     fm_resolved = normalize_fm_game_dir(fm_raw) if fm_raw else detected_game
     fm_exists = bool(fm_resolved and fm_resolved.is_dir())
-    has_fm_exe = bool(fm_exists and fm_resolved and _fm_dir_looks_valid(fm_resolved))
-    has_bepinex_core = bool(fm_exists and fm_resolved and _fm_dir_has_bepinex_core(fm_resolved))
-    has_plugin = bool(fm_exists and fm_resolved and has_fmviewexporter_plugin(fm_resolved))
+    has_fm_exe = bool(fm_exists and fm_resolved and (_fm_dir_looks_valid(fm_resolved) or _native_game_bundle(fm_resolved)))
+    loader_root = _loader_root(fm_resolved, key) if fm_exists and fm_resolved else None
+    has_bepinex_core = bool(loader_root and _fm_dir_has_bepinex_core(loader_root))
+    has_plugin = bool(loader_root and has_fmviewexporter_plugin(loader_root))
     has_bepinex = bool(has_bepinex_core or has_plugin)
-    cfg_path = (fm_resolved / BEPINEX_CFG_REL) if fm_resolved else None
+    cfg_path = (loader_root / BEPINEX_CFG_REL) if loader_root else None
     cfg_exists = bool(cfg_path and cfg_path.is_file())
-    expected_out = format_bepinex_output_folder(exports_resolved, key)
+    expected_out = format_bepinex_output_folder(exports_resolved, key, game_dir=fm_resolved)
     cfg_output = ""
     cfg_hotkey = str(cfg.get("bepinex_hotkey") or "F8").strip() or "F8"
     cfg_matches = False

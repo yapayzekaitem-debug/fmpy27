@@ -5,6 +5,7 @@ import copy
 import html as _html
 import math
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -377,7 +378,7 @@ _BEPINEX_OS_GUIDES: dict[str, str] = {
     "windows": (
         "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
         "<li><b>1-Click Install:</b> Select your FM27 folder above (auto-detected for Steam/Epic/Xbox) and click <b>⚡ Auto-Setup &amp; Install BepInEx For Me</b>. FMPY27 installs BepInEx + FM View Exporter, applies all fast-scan tweaks (<code>RowsPerStep=400</code>, <code>CsvOnly</code>, <code>F8</code> → <code>logic/exports</code>), and installs the 1-Column UID view automatically.</li>"
-        "<li><b>Already have BepInEx?</b> Clicking Auto-Setup lets you update just the plugin &amp; fast-scan config without overwriting your existing BepInEx version, or click <b>Write Config Only</b> to apply FMPY27's speed tweaks.</li>"
+        "<li><b>Existing BepInEx:</b> If the exporter is missing, Setup installs it from bundled files. Use <b>Write Config Only</b> to apply the export path and hotkey.</li>"
         "<li><b>First FM27 launch:</b> Start FM27 once (first launch initializes BepInEx in ~1–2 min). Then open FM27's Player Database, apply your in-game Transferable / Loanable filters, select the 1-column UID view, and press <b>F8</b> (see Tab 3 for 6 visual slides).</li>"
         "</ol>"
     ),
@@ -392,7 +393,7 @@ _BEPINEX_OS_GUIDES: dict[str, str] = {
         "<ol style='margin:4px 0 4px 18px; line-height:1.5;'>"
         "<li><b>Full <code>.fm</code> save scouting works 100% natively on macOS</b> (Apple Silicon &amp; Intel) without BepInEx — attributes, CA/PA, clubs, and stats all work out of the box.</li>"
         "<li><b>CrossOver / Whisky / Parallels (Windows FM27):</b> Select your Windows FM27 folder containing <code>fm.exe</code> and click <b>⚡ Auto-Setup &amp; Install BepInEx For Me</b> above (your macOS exports path is automatically mapped to Wine's <code>Z:\\Users\\...</code>), then add a <code>winhttp</code> DLL override (<code>native,builtin</code>).</li>"
-        "<li><b>Native macOS FM27 (<code>.app</code>):</b> The FM View Exporter BepInEx plugin relies on Windows <code>user32.dll</code> hotkeys and does not run inside the native macOS <code>.app</code> bundle — use native <code>.fm</code> save scouting or CrossOver/Whisky if you need in-game <code>F8</code> transferable list exports.</li>"
+        "<li><b>Native macOS FM27:</b> Select your FM27 app or Steam game folder. The bundled native BepInEx loader targets x64. An existing compatible loader can use the bundled exporter. Launch Steam FM27 with the BepInEx run script to enable the loader.</li>"
         "</ol>"
     ),
 }
@@ -5609,7 +5610,7 @@ class SetupWizardDialog(QDialog):
         self.le_hotkey.setPlaceholderText("F8")
         self.le_hotkey.textEdited.connect(self._schedule_reprobe)
         self.le_hotkey.editingFinished.connect(self._reprobe_live_paths)
-        self.btn_auto_bep = QPushButton("⚡ Auto-Setup && Install BepInEx For Me", ac)
+        self.btn_auto_bep = QPushButton("⚡ Install Bundled BepInEx && Exporter", ac)
         self.btn_auto_bep.setProperty("variant", "primary")
         self.btn_auto_bep.setMinimumHeight(34)
         self.btn_auto_bep.clicked.connect(self._auto_install_bepinex)
@@ -6280,19 +6281,20 @@ class SetupWizardDialog(QDialog):
         cfg_matches = bool(bep.get("cfg_matches_exports"))
         cfg_fast = bool(bep.get("cfg_fast_tweaks"))
         fully_ready = bool(bep.get("fully_ready"))
-        bep_ok = has_core
         checks = [
             f"FM27 Folder: {'✓' if bep.get('fm_exists') else '✕'}",
-            f"BepInEx Loader: {'✓' if bep_ok else '✕'}",
-            f"FMViewExporter Plugin: {'✓' if has_plugin else '✕'}",
             f"Exports Path: {'✓' if cfg_matches else 'Pending'}",
             f"Fast-Scan Tweaks (400 rows · CsvOnly): {'✓' if cfg_fast else 'Pending'}",
             f"1-Col UID View: {'✓' if uv.get('installed') else 'Pending'}",
         ]
+        if not has_core:
+            checks.append("BepInEx loader missing")
+        if not has_plugin:
+            checks.append("FM View Exporter missing")
         self.lbl_bep_pills.setText("   ·   ".join(checks))
+        self.btn_auto_bep.setVisible(not (has_core and has_plugin))
         if hasattr(self, "btn_auto_bep") and hasattr(self, "btn_write_cfg") and not self._bep_installing:
             if fully_ready:
-                self.btn_auto_bep.setText("✓ Update Plugin / Reinstall BepInEx")
                 self.btn_auto_bep.setProperty("variant", "")
                 self.btn_write_cfg.setText("Write Config Only")
                 self.btn_write_cfg.setProperty("variant", "")
@@ -6302,7 +6304,6 @@ class SetupWizardDialog(QDialog):
                     self.lbl_bep_progress.style().unpolish(self.lbl_bep_progress)
                     self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
             elif has_core and has_plugin:
-                self.btn_auto_bep.setText("✓ Update Plugin / Reinstall BepInEx")
                 self.btn_auto_bep.setProperty("variant", "")
                 self.btn_write_cfg.setText("⚡ Write Fast-Scan Config Now")
                 self.btn_write_cfg.setProperty("variant", "primary")
@@ -6320,7 +6321,7 @@ class SetupWizardDialog(QDialog):
                 self.lbl_bep_progress.style().polish(self.lbl_bep_progress)
                 self.lbl_bep_progress.show()
             elif has_core:
-                self.btn_auto_bep.setText("⚡ Install FMViewExporter Plugin && Fast Config")
+                self.btn_auto_bep.setText("⚡ Install Bundled FM View Exporter")
                 self.btn_auto_bep.setProperty("variant", "primary")
                 self.btn_write_cfg.setText("Write Config Only")
                 self.btn_write_cfg.setProperty("variant", "")
@@ -6507,7 +6508,6 @@ class SetupWizardDialog(QDialog):
         if fm_raw != prev_fm_txt:
             self._reprobe_live_paths()
 
-        force_full = False
         fm_path = normalize_fm_game_dir(fm_raw) or resolve_app_path(fm_raw)
         if fm_path != resolve_app_path(fm_raw):
             fm_raw = str(fm_path)
@@ -6516,34 +6516,17 @@ class SetupWizardDialog(QDialog):
         existing_core = has_bepinex_core(fm_path)
         existing_plugin = has_fmviewexporter_plugin(fm_path)
         if existing_core and existing_plugin:
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Question)
-            box.setWindowTitle("BepInEx & Plugin Already Installed")
-            box.setText("BepInEx and FMViewExporter are already installed in your FM27 folder.")
-            box.setInformativeText(
-                "Choose 'Update Plugin & Config Only' to safely update FMViewExporter.dll + speed settings while keeping your existing BepInEx version and other mods untouched, "
-                "or 'Full Reinstall' to replace the entire BepInEx bundle."
-            )
-            b_upd = box.addButton("Update Plugin && Config Only (Recommended)", QMessageBox.ButtonRole.AcceptRole)
-            b_full = box.addButton("Full Reinstall (BepInEx + Plugin)", QMessageBox.ButtonRole.DestructiveRole)
-            b_can = box.addButton(QMessageBox.StandardButton.Cancel)
-            box.setDefaultButton(b_upd)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked is b_can or clicked is None:
-                return
-            force_full = clicked is b_full
+            return
 
         payload = {
             "fm_game_dir": fm_raw,
             "exports_dir": self.le_exports.text().strip(),
             "games_dir": self.le_games.text().strip(),
             "hotkey": self.le_hotkey.text().strip() or "F8",
-            "force_full": force_full,
         }
         start_msg = (
             "Existing BepInEx detected — placing FMViewExporter.dll cleanly into BepInEx/plugins/…"
-            if (existing_core and not force_full)
+            if existing_core
             else "Starting automatic BepInEx + FM View Exporter setup…"
         )
         self._set_bep_busy(True, start_msg, 2)
@@ -6696,7 +6679,7 @@ class SetupWizardDialog(QDialog):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# 6. Manual Updates Dialog (GitHub App Updater + PyPI Runtime Libraries)
+# 6. Local Updates Dialog
 # ─────────────────────────────────────────────────────────────────────
 _ACTIVE_UPDATE_WORKERS: set["_UpdateTaskWorker"] = set()
 
@@ -6729,415 +6712,142 @@ class _UpdateTaskWorker(QThread):
 
 
 class UpdatesDialog(QDialog):
-    restartRequested = Signal(bool)                # sync_requirements
-    libraryUpgradeRestartRequested = Signal(list)  # list of package names (Windows DLL-safe upgrade)
+    restartRequested = Signal()
 
     def __init__(self, state: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Updates — FMPY27 & Runtime Libraries")
-        self.resize(600, 460)
+        self.setWindowTitle("Local Updates")
+        self.resize(580, 300)
         self.state = state
         self._worker: _UpdateTaskWorker | None = None
-        self._release_url = ""
-        self._sync_reqs_on_restart = False
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(10)
+        layout = QVBoxLayout(self)
+        self.app_status = QLabel(self)
+        self.app_status.setWordWrap(True)
+        layout.addWidget(self.app_status)
 
-        # ── Card 1: FMPY27 (GitHub) ──
-        app_card = QFrame(self)
-        app_card.setObjectName("Card")
-        al = QVBoxLayout(app_card)
-        al.setContentsMargins(12, 10, 12, 10)
-        al.setSpacing(6)
+        self.btn_folder = QPushButton("Open Update Folder", self)
+        self.btn_folder.clicked.connect(self._open_folder)
+        self.btn_install_app = QPushButton("Install Local FMPY27 Update", self)
+        self.btn_install_app.clicked.connect(self._install_app)
+        app_actions = QHBoxLayout()
+        app_actions.addWidget(self.btn_folder)
+        app_actions.addWidget(self.btn_install_app)
+        app_actions.addStretch()
+        layout.addLayout(app_actions)
 
-        app_hdr = QHBoxLayout()
-        app_title = QLabel("FMPY27 (GitHub)", app_card)
-        app_title.setObjectName("CardTitle")
-        self.lbl_app_pill = QLabel("Checking…", app_card)
-        self.lbl_app_pill.setObjectName("Pill")
-        app_hdr.addWidget(app_title)
-        app_hdr.addStretch(1)
-        app_hdr.addWidget(self.lbl_app_pill)
-        al.addLayout(app_hdr)
+        self.btn_fmsave = QPushButton("Install Missing FMSave", self)
+        self.btn_fmsave.clicked.connect(
+            lambda: self._run_bg("install_fmsave", "Installing bundled FMSave…", self.state.install_local_fmsave)
+        )
+        layout.addWidget(self.btn_fmsave)
+        self.exporter_status = QLabel(self)
+        self.exporter_status.setWordWrap(True)
+        layout.addWidget(self.exporter_status)
+        self.btn_exporter = QPushButton("Install Missing Exporter Components", self)
+        self.btn_exporter.clicked.connect(
+            lambda: self._run_bg("install_exporter", "Installing bundled exporter…", self.state.install_local_exporter)
+        )
+        layout.addWidget(self.btn_exporter)
 
-        self.lbl_app = QLabel("", app_card)
-        self.lbl_app.setWordWrap(True)
-        al.addWidget(self.lbl_app)
-
-        self.lbl_notes = QLabel("", app_card)
-        self.lbl_notes.setObjectName("MutedLabel")
-        self.lbl_notes.setWordWrap(True)
-        self.lbl_notes.hide()
-        al.addWidget(self.lbl_notes)
-
-        app_btns = QHBoxLayout()
-        app_btns.setSpacing(8)
-        self.btn_install_app = QPushButton("Install App Update", app_card)
-        self.btn_install_app.setProperty("variant", "primary")
-        self.btn_install_app.clicked.connect(self._install_app_update)
-        self.btn_restart = QPushButton("Restart Now to Apply", app_card)
-        self.btn_restart.setProperty("variant", "primary")
-        self.btn_restart.clicked.connect(self._trigger_restart)
-        self.btn_release = QPushButton("Open GitHub", app_card)
-        self.btn_release.clicked.connect(self._open_release)
-        app_btns.addWidget(self.btn_install_app)
-        app_btns.addWidget(self.btn_restart)
-        app_btns.addStretch(1)
-        app_btns.addWidget(self.btn_release)
-        al.addLayout(app_btns)
-        lay.addWidget(app_card)
-
-        # ── Card 2: Runtime Libraries (PyPI) ──
-        lib_card = QFrame(self)
-        lib_card.setObjectName("Card")
-        ll = QVBoxLayout(lib_card)
-        ll.setContentsMargins(12, 10, 12, 10)
-        ll.setSpacing(6)
-
-        lib_hdr = QHBoxLayout()
-        lib_title = QLabel("Python Runtime Libraries (PyPI)", lib_card)
-        lib_title.setObjectName("CardTitle")
-        self.lbl_lib_pill = QLabel("", lib_card)
-        self.lbl_lib_pill.setObjectName("Pill")
-        lib_hdr.addWidget(lib_title)
-        lib_hdr.addStretch(1)
-        lib_hdr.addWidget(self.lbl_lib_pill)
-        ll.addLayout(lib_hdr)
-
-        self.lib_list = ClickCheckListWidget(lib_card)
-        self.lib_list.setMinimumHeight(96)
-        ll.addWidget(self.lib_list, 1)
-
-        lib_btns = QHBoxLayout()
-        self.btn_upg = QPushButton("Upgrade Selected Libraries", lib_card)
-        self.btn_upg.clicked.connect(self._upgrade_selected)
-        lib_btns.addWidget(self.btn_upg)
-        lib_btns.addStretch(1)
-        ll.addLayout(lib_btns)
-        lay.addWidget(lib_card, 1)
-
-        # ── Save Parser Compatibility ──
-        parser_card = QFrame(self)
-        parser_card.setObjectName("Card")
-        pl = QHBoxLayout(parser_card)
-        pl.setContentsMargins(10, 7, 10, 7)
-        self.lbl_parser_compat = QLabel("Save Parser: Checking compatibility…", parser_card)
-        self.lbl_parser_compat.setWordWrap(True)
-        self.lbl_parser_pill = QLabel("", parser_card)
-        self.lbl_parser_pill.setObjectName("Pill")
-        pl.addWidget(self.lbl_parser_compat, 1)
-        pl.addWidget(self.lbl_parser_pill)
-        lay.addWidget(parser_card)
-
-        # ── Status + Footer ──
-        self.lbl_status = QLabel("", self)
-        self.lbl_status.setObjectName("MutedLabel")
+        self.lbl_status = QLabel(self)
         self.lbl_status.setWordWrap(True)
-        lay.addWidget(self.lbl_status)
+        layout.addWidget(self.lbl_status)
+        footer = QHBoxLayout()
+        self.btn_check = QPushButton("Check Local Files", self)
+        self.btn_check.clicked.connect(lambda: self._run_bg("check", "Checking local files…", self.state.check_updates_now))
+        self.btn_restart = QPushButton("Restart FMPY27", self)
+        self.btn_restart.clicked.connect(self.restartRequested.emit)
+        close = QPushButton("Close", self)
+        close.clicked.connect(self.accept)
+        footer.addWidget(self.btn_check)
+        footer.addStretch()
+        footer.addWidget(self.btn_restart)
+        footer.addWidget(close)
+        layout.addLayout(footer)
 
-        foot = QHBoxLayout()
-        self.btn_chk = QPushButton("Check Now", self)
-        self.btn_close = QPushButton("Close", self)
-        self.btn_chk.clicked.connect(self._check_now)
-        self.btn_close.clicked.connect(self.accept)
-        foot.addWidget(self.btn_chk)
-        foot.addStretch(1)
-        foot.addWidget(self.btn_close)
-        lay.addLayout(foot)
+        current = self.state.updates_status()
+        self._render(current)
+        if not current.get("checked") and not current.get("checking"):
+            self._run_bg("check", "Checking local files…", self.state.check_updates_now)
 
-        cur_st = self.state.updates_status()
-        self._render(cur_st)
-        if not cur_st.get("checked") and not cur_st.get("checking"):
-            self._check_now()
+    def _render(self, snapshot: dict[str, Any]) -> None:
+        app = snapshot.get("app", {})
+        version = app.get("current_version") or ""
+        message = app.get("message") or "Checking local files…"
+        self.app_status.setText(f"FMPY27 {version}\n{message}")
+        self.btn_install_app.setVisible(bool(app.get("update_available")) and not snapshot.get("restart_recommended"))
+        self.btn_install_app.setText("Install Local FMPY27 Update" if app.get("installed") else "Install FMPY27 from Local ZIP")
+        self.btn_restart.setVisible(bool(snapshot.get("restart_recommended")))
 
-    def _set_busy(self, busy: bool, msg: str = "") -> None:
-        self.btn_chk.setEnabled(not busy)
-        self.btn_upg.setEnabled(not busy)
-        self.btn_install_app.setEnabled(not busy and self.btn_install_app.isVisible())
-        self.btn_restart.setEnabled(not busy)
-        self.lbl_status.setText(msg)
+        dependencies = snapshot.get("dependencies", {})
+        fmsave = dependencies.get("fmsave", {})
+        fmsave_missing = bool(fmsave) and not fmsave.get("installed")
+        self.btn_fmsave.setVisible(fmsave_missing)
+        self.btn_fmsave.setEnabled(bool(fmsave.get("available")))
 
-    def _run_bg(self, task: str, busy_msg: str, fn: Any) -> None:
+        bepinex = dependencies.get("bepinex", {})
+        exporter = dependencies.get("exporter", {})
+        missing = bool(exporter) and not (bepinex.get("installed") and exporter.get("installed"))
+        self.exporter_status.setVisible(missing)
+        self.btn_exporter.setVisible(missing)
+        if missing:
+            self.exporter_status.setText("FM View Exporter is missing." if bepinex.get("installed") else "BepInEx is missing.")
+            self.btn_exporter.setEnabled(bool(exporter.get("can_install")))
+            if not exporter.get("can_install"):
+                self.exporter_status.setText(self.exporter_status.text() + " Select the FM27 folder in Setup and check the local bundle.")
+
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        for button in (self.btn_check, self.btn_install_app, self.btn_fmsave, self.btn_exporter, self.btn_restart):
+            button.setEnabled(not busy)
+        self.lbl_status.setText(message)
+
+    def _run_bg(self, task: str, message: str, work: Any) -> None:
         if self._worker is not None:
-            try:
-                if self._worker.isRunning():
-                    return
-            except RuntimeError:
-                pass
-            self._worker = None
-        self._set_busy(True, busy_msg)
-        w = _UpdateTaskWorker(task, fn)
-        w.finishedOk.connect(self._on_task_done)
-        w.failed.connect(self._on_task_failed)
-        _ACTIVE_UPDATE_WORKERS.add(w)
-        self._worker = w
-        w.start()
+            return
+        self._set_busy(True, message)
+        worker = _UpdateTaskWorker(task, work)
+        self._worker = worker
+        _ACTIVE_UPDATE_WORKERS.add(worker)
+        worker.finishedOk.connect(self._finished)
+        worker.failed.connect(self._failed)
+        worker.start()
 
-    def _detach_worker(self) -> None:
-        w = self._worker
+    def _finished(self, task: str, result: Any) -> None:
         self._worker = None
-        if w is not None:
-            try:
-                w.finishedOk.disconnect(self._on_task_done)
-            except (RuntimeError, TypeError):
-                pass
-            try:
-                w.failed.disconnect(self._on_task_failed)
-            except (RuntimeError, TypeError):
-                pass
+        messages = {
+            "install_app": "Local update installed. Restart FMPY27 to load it.",
+            "install_fmsave": "FMSave installed from local files.",
+            "install_exporter": "Exporter setup complete. Restart FM27 to load it.",
+        }
+        self._set_busy(False, messages.get(task, ""))
+        self._render(result.get("updates", result))
 
-    def _on_task_done(self, task: str, res: Any) -> None:
-        self._detach_worker()
-        self._set_busy(False, "")
-        if task == "check" and isinstance(res, dict):
-            self._render(res)
-            self.lbl_status.setText("Update check finished.")
-        elif task == "install_app" and isinstance(res, dict):
-            self._sync_reqs_on_restart = bool(res.get("requirements_changed") and not res.get("requirements_synced"))
-            self._render(res.get("updates", self.state.updates_status()))
-            new_v = res.get("new_version") or ""
-            n_files = int(res.get("files_updated") or 0)
-            self.lbl_status.setText(
-                f"Installed FMPY27 v{new_v} cleanly ({n_files} files synced, your config & saves preserved). Restart to apply."
-            )
-            ans = QMessageBox.question(
-                self,
-                "App Update Installed",
-                f"FMPY27 v{new_v} has been installed cleanly (your config, saves, and exports were preserved).\n\nRestart FMPY27 now to apply the update?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if ans == QMessageBox.StandardButton.Yes:
-                self._trigger_restart()
-        elif task == "upgrade_libs" and isinstance(res, dict):
-            self._render(res.get("updates", self.state.updates_status()))
-            self.lbl_status.setText("Library upgrade completed cleanly. Restart FMPY27 to apply.")
-            ans = QMessageBox.question(
-                self,
-                "Libraries Upgraded",
-                "Selected Python libraries were upgraded cleanly.\n\nRestart FMPY27 now to apply changes?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if ans == QMessageBox.StandardButton.Yes:
-                self._trigger_restart()
+    def _failed(self, task: str, error: str) -> None:
+        self._worker = None
+        self._set_busy(False, error)
+        self._render(self.state.updates_status())
 
-    def _on_task_failed(self, task: str, err: str) -> None:
-        self._detach_worker()
-        self._set_busy(False, f"Error: {err}")
-        title = "Update Failed" if task == "install_app" else ("Upgrade Failed" if task == "upgrade_libs" else "Check Failed")
-        QMessageBox.warning(self, title, err)
+    def _open_folder(self) -> None:
+        try:
+            self.state.open_local_update_folder()
+        except OSError as exc:
+            self.lbl_status.setText(str(exc))
 
-    def _render(self, st: dict[str, Any]) -> None:
-        app = st.get("app", {})
-        cur_v = app.get("current_version", "1.0.0")
-        lat_v = app.get("latest_version") or cur_v
-        status = str(app.get("status") or "unchecked")
-        avail = bool(app.get("update_available"))
-        can_install = avail and bool(app.get("download_url"))
-        self._release_url = str(app.get("release_url") or "")
-        self._sync_reqs_on_restart = bool(st.get("requirements_changed", self._sync_reqs_on_restart))
-        self.btn_release.setVisible(bool(self._release_url))
-        self.btn_install_app.setVisible(can_install)
-        self.btn_install_app.setEnabled(can_install)
-        self.btn_restart.setVisible(bool(st.get("restart_recommended")))
+    def _install_app(self) -> None:
+        app = self.state.updates_status().get("app", {})
+        package = app.get("archive_name", "")
+        answer = QMessageBox.question(self, "Install Local Update", f"Apply {package} to FMPY27?")
+        if answer == QMessageBox.StandardButton.Yes:
+            self._run_bg("install_app", "Applying local FMPY27 update…", self.state.install_app_update)
 
-        is_light = self.palette().window().color().lightness() > 140
-        pill_ok_css = (
-            "color: #15803d; border: 1px solid #16a34a; background-color: rgba(22, 163, 74, 0.12); "
-            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-            if is_light
-            else "color: #4ade80; border: 1px solid #22c55e; background-color: rgba(34, 197, 94, 0.12); "
-            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-        )
-        pill_warn_css = (
-            "color: #b45309; border: 1px solid #d97706; background-color: rgba(217, 119, 6, 0.12); "
-            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-            if is_light
-            else "color: #fbbf24; border: 1px solid #f59e0b; background-color: rgba(245, 158, 11, 0.14); "
-            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-        )
-        pill_info_css = (
-            "color: #1d4ed8; border: 1px solid #2563eb; background-color: rgba(37, 99, 235, 0.10); "
-            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-            if is_light
-            else "color: #93c5fd; border: 1px solid #3b82f6; background-color: rgba(59, 130, 246, 0.12); "
-            "font-weight: 700; border-radius: 10px; padding: 2px 9px;"
-        )
-        muted_col = "#475569" if is_light else "#94a3b8"
-
-        cur_v_esc = _html.escape(cur_v)
-        if st.get("checking"):
-            self.lbl_app_pill.setText("Checking…")
-            self.lbl_app_pill.setStyleSheet("")
-            self.lbl_app.setText(f"<b>FMPY27 v{cur_v_esc}</b> — Checking GitHub…")
-            self.lbl_notes.hide()
-        elif avail:
-            rel_name = _html.escape(str(app.get("release_name") or f"v{lat_v}"))
-            self.lbl_app_pill.setText("Update Available")
-            self.lbl_app_pill.setStyleSheet(pill_warn_css)
-            self.lbl_app.setText(
-                f"<b>New FMPY27 update available:</b> {rel_name} (installed: v{cur_v_esc})<br>"
-                f"<span style='color:{muted_col};'>Updates app code cleanly from GitHub while keeping your config, profiles, saves, and exports intact.</span>"
-            )
-            notes = str(app.get("release_notes") or "").strip()
-            if notes:
-                short_notes = notes if len(notes) <= 360 else notes[:360].rstrip() + "…"
-                self.lbl_notes.setText(f"Notes: {short_notes}")
-                self.lbl_notes.show()
-            else:
-                self.lbl_notes.hide()
-        elif status in ("offline", "error", "not_published", "placeholder"):
-            self.lbl_app_pill.setText("Offline" if status == "offline" else ("Not Published" if status == "not_published" else "Info"))
-            self.lbl_app_pill.setStyleSheet("")
-            msg_esc = _html.escape(str(app.get("message") or status))
-            self.lbl_app.setText(f"<b>FMPY27 v{cur_v_esc}</b> — {msg_esc}")
-            self.lbl_notes.hide()
-        else:
-            self.lbl_app_pill.setText("Up to date")
-            self.lbl_app_pill.setStyleSheet(pill_ok_css)
-            self.lbl_app.setText(f"<b>FMPY27 v{cur_v_esc}</b> — Up to date.")
-            self.lbl_notes.hide()
-
-        self.lib_list.clear()
-        lib_updates = 0
-        for lib in st.get("libraries", []):
-            name = str(lib.get("name") or "")
-            inst = str(lib.get("installed") or "not installed")
-            lat = str(lib.get("latest") or "")
-            has_u = bool(lib.get("update_available"))
-            if has_u:
-                lib_updates += 1
-                label = f"{name}   {inst} → {lat}   [Update Available]"
-            elif lat:
-                label = f"{name}   {inst}   [Up to date]"
-            else:
-                label = f"{name}   {inst}   [{lib.get('message') or lib.get('status') or 'Unchecked'}]"
-            it = QListWidgetItem(label)
-            it.setData(Qt.ItemDataRole.UserRole, name)
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(Qt.CheckState.Checked if has_u else Qt.CheckState.Unchecked)
-            it.setToolTip(str(lib.get("message") or ""))
-            self.lib_list.addItem(it)
-
-        if lib_updates:
-            self.lbl_lib_pill.setText(f"{lib_updates} Update{'s' if lib_updates > 1 else ''}")
-            self.lbl_lib_pill.setStyleSheet(pill_warn_css)
-            self.btn_upg.setProperty("variant", "primary")
-        else:
-            self.lbl_lib_pill.setText("Up to date" if st.get("checked") else "Checking…")
-            self.lbl_lib_pill.setStyleSheet(pill_ok_css if st.get("checked") else "")
-            self.btn_upg.setProperty("variant", "")
-        self.btn_upg.style().unpolish(self.btn_upg)
-        self.btn_upg.style().polish(self.btn_upg)
-
-        sp = st.get("save_parser") if isinstance(st.get("save_parser"), dict) else {}
-        if sp:
-            eff = str(sp.get("effective_mode") or "rust").lower()
-            req = str(sp.get("configured_mode") or eff).lower()
-            compat_ok = bool(sp.get("compatible", False))
-            auto_sw = bool(sp.get("auto_switched", False))
-            reason = _html.escape(str(sp.get("reason") or "").strip())
-            fm_ver = _html.escape(str(sp.get("fmsave_version") or ""))
-            core_ver = _html.escape(str(sp.get("rust_core_version") or ""))
-            ver_txt = f" (core v{core_ver}" + (f", fmsave {fm_ver})" if fm_ver else ")") if core_ver else ""
-            if eff == "rust" and compat_ok:
-                self.lbl_parser_pill.setText("Rust Multi-Core")
-                self.lbl_parser_pill.setStyleSheet(pill_ok_css)
-                self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Rust Multi-Core Native active{ver_txt}.")
-            elif auto_sw:
-                self.lbl_parser_pill.setText("Auto-Fallback: Python")
-                self.lbl_parser_pill.setStyleSheet(pill_warn_css)
-                msg = f" — {reason}" if reason else ""
-                self.lbl_parser_compat.setText(
-                    f"<b>Save Parser:</b> Auto-switched to Python fmsave compatibility mode{ver_txt}{msg}."
-                )
-            elif req == "python":
-                self.lbl_parser_pill.setText("Python (Manual)")
-                self.lbl_parser_pill.setStyleSheet(pill_info_css)
-                hint = (
-                    " Rust native core is compatible and available in Settings."
-                    if compat_ok
-                    else (f" ({reason})" if reason else "")
-                )
-                self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Python fmsave mode selected manually.{hint}")
-            else:
-                self.lbl_parser_pill.setText("Python Fallback")
-                self.lbl_parser_pill.setStyleSheet(pill_warn_css)
-                msg = f" — {reason}" if reason else ""
-                self.lbl_parser_compat.setText(f"<b>Save Parser:</b> Using Python fmsave{msg}.")
-
-    def _open_release(self) -> None:
-        if self._release_url:
-            QDesktopServices.openUrl(QUrl(self._release_url))
-
-    def _check_now(self) -> None:
-        self._run_bg("check", "Checking GitHub & PyPI for updates…", self.state.check_updates_now)
-
-    def _install_app_update(self) -> None:
-        ans = QMessageBox.question(
-            self,
-            "Install FMPY27 Update",
-            "Download and install the latest FMPY27 update from GitHub?\n\n"
-            "Your config, custom profiles, quick filters, saves, and exports will NOT be touched.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
+    def closeEvent(self, event) -> None:
+        if self._worker is not None:
+            event.ignore()
             return
-        self._run_bg(
-            "install_app",
-            "Downloading & installing update from GitHub (zero temp leftovers)…",
-            self.state.install_app_update,
-        )
-
-    def _upgrade_selected(self) -> None:
-        pkgs = []
-        for i in range(self.lib_list.count()):
-            it = self.lib_list.item(i)
-            if it.checkState() == Qt.CheckState.Checked:
-                pkgs.append(str(it.data(Qt.ItemDataRole.UserRole)))
-        if not pkgs:
-            QMessageBox.information(self, "Nothing Selected", "Check at least one library to upgrade.")
-            return
-        if os.name == "nt":
-            # On Windows, loaded Qt6 / fmsave DLLs cannot be overwritten in-process; hand off cleanly to post-exit pip + relaunch!
-            ans = QMessageBox.question(
-                self,
-                "Upgrade & Relaunch",
-                f"Upgrade {', '.join(pkgs)} cleanly?\n\n"
-                "FMPY27 will briefly close so Windows can safely replace loaded library files, "
-                "then automatically reopen as soon as the upgrade completes.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-            self.libraryUpgradeRestartRequested.emit(pkgs)
-            self.accept()
-            return
-        self._run_bg(
-            "upgrade_libs",
-            f"Upgrading {', '.join(pkgs)} via pip --no-cache-dir…",
-            lambda: self.state.upgrade_libraries(pkgs),
-        )
-
-    def _trigger_restart(self) -> None:
-        self.restartRequested.emit(self._sync_reqs_on_restart)
-        self.accept()
-
-    def done(self, r: int) -> None:
-        self._detach_worker()
-        super().done(r)
-
-    def closeEvent(self, event: Any) -> None:
-        self._detach_worker()
         super().closeEvent(event)
 
 
-# ─────────────────────────────────────────────────────────────────────
 # 7. Report Bug Dialog (Direct GitHub Issue via Cloudflare Worker + Offline Fallback)
 # ─────────────────────────────────────────────────────────────────────
 _ACTIVE_BUG_WORKERS: set[QThread] = set()

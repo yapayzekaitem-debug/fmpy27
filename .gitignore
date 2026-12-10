@@ -1,4 +1,4 @@
-﻿# Python, Rust build artifacts & virtual environment
+# Python, Rust build artifacts & virtual environment
 __pycache__/
 *.py[cod]
 *$py.class
@@ -12,6 +12,7 @@ logic/rust_compact_store/target/
 logic/config.json
 logic/shortlist.json
 logic/.update_meta.json
+logic/.fmviewexporter-uid-fix-1.0.20
 logic/save.db
 logic/save.db-wal
 logic/save.db-shm
@@ -29,6 +30,10 @@ exports/*/*
 # Release archives & temporary / OS files
 *.rar
 *.zip
+!logic/data/vitals-bootstrap/bepinex/*.zip
+!logic/vitals/bepinex/*.zip
+!logic/data/vitals-bootstrap/bepinex/unity/*.zip
+!logic/vitals/bepinex/unity/*.zip
 *.upd_tmp
 *.tmp
 *.bak
@@ -36,3 +41,7 @@ exports/*/*
 *.etl
 .DS_Store
 Thumbs.db
+
+# User-supplied local update ZIPs and optional Qt wheelhouse
+logic/vitals/updates/
+logic/vitals/qt/

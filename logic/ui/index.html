@@ -27,7 +27,7 @@
       <button id="btnSetup" type="button" onclick="openSetupModal(1)" data-tip-title="Setup, Paths &amp; BepInEx Guide"
         data-tip-body="Configure Windows/macOS/Linux save, facepack &amp; self-contained CSV paths, set up FM View Exporter (BepInEx), and open the annotated 6-step CSV walkthrough.">Setup</button>
       <button id="btnUpdates" type="button" onclick="openUpdatesModal()" data-tip-title="Check for Updates (Manual)"
-        data-tip-body="View FMPY27 release status (GitHub) and Python library versions (fmsave, pywebview). Checked once at launch; never forces an update.">Updates<span id="updatesDot" class="upd-dot" hidden></span></button>
+        data-tip-body="Check local FMPY27 and dependency files.">Updates<span id="updatesDot" class="upd-dot" hidden></span></button>
       <button id="btnProfiles" onclick="toggleProfileModal()"
         data-tip-title="Saved Configs &amp; Layouts (logic/profiles)"
         data-tip-body="Save, load, overwrite, rename, delete, or set Auto-Load for columns, widths, filters, currency, formulas, and settings.">Configs
@@ -957,7 +957,7 @@
                   <button type="button" class="mini-btn setup-os-btn" data-os="macos" onclick="selectSetupGuideOs('macos')">macOS</button>
                   <button type="button" class="mini-btn setup-os-btn" data-os="linux" onclick="selectSetupGuideOs('linux')">Linux</button>
                 </div>
-                <a class="setup-ext-btn" href="https://github.com/ElectroHugin/FM-View-Exporter/releases" target="_blank" rel="noopener noreferrer">Download Mod ↗</a>
+                <button type="button" id="setupInstallBundledExporter" class="mini-btn" onclick="installBundledExporterAction()" hidden>Install Bundled Exporter</button>
               </div>
             </div>
             <div id="setupBepinexOsGuide"></div>
@@ -1067,44 +1067,33 @@
     </div>
   </div>
 
-  <!-- Manual Updates Modal (GitHub Release + Python Libraries) -->
+  <!-- Local Updates -->
   <div id="updateModalBackdrop" onclick="if (event.target === this) closeUpdatesModal()">
-    <div id="updateModal" role="dialog" aria-label="Check for Updates">
+    <div id="updateModal" role="dialog" aria-label="Local Updates">
       <div class="modal-head">
-        <div class="group">
-          <h2>Updates &amp; Library Status</h2>
-          <span class="pill" id="updOverallPill">Manual · Never Forced</span>
-        </div>
+        <h2>Local Updates</h2>
         <button class="close-x" onclick="closeUpdatesModal()" title="Close" aria-label="Close">✕</button>
       </div>
       <div class="upd-body">
         <div class="setup-card">
-          <div class="setup-card-head">
-            <h3>FMPY27 Application (GitHub)</h3>
-            <span class="pill" id="updAppStatus">Checking...</span>
-          </div>
-          <div class="upd-row">
-            <span>Installed: <strong id="updAppCur">-</strong> · Latest: <strong id="updAppLatest">-</strong></span>
-            <a id="updAppLink" class="mini-link-btn" href="#" target="_blank" rel="noopener noreferrer" hidden>Open Release ↗</a>
-          </div>
+          <h3>FMPY27</h3>
+          <p>Installed: <strong id="updAppCur">—</strong> · Local ZIP: <strong id="updAppLatest">—</strong></p>
           <p class="setup-desc" id="updAppMsg"></p>
-          <pre class="setup-cfg-pre" id="updAppNotes" hidden></pre>
-        </div>
-
-        <div class="setup-card">
-          <div class="setup-card-head">
-            <h3>Python Runtime Libraries (PyPI)</h3>
-            <button type="button" class="mini-btn primary" id="btnUpgradeAllLibs" onclick="upgradeLibrariesAction(null)" hidden>Update Outdated</button>
+          <div class="group">
+            <button type="button" onclick="localUpdateAction('open_folder')">Open Update Folder</button>
+            <button type="button" id="updInstallApp" class="primary" onclick="localUpdateAction('install_app')" hidden>Install Local ZIP</button>
           </div>
-          <p class="setup-desc">Checked automatically on startup. Updates are never installed automatically — click update only when you want to upgrade.</p>
-          <div class="upd-lib-list" id="updLibList"></div>
-          <div class="upd-restart-note" id="updRestartNote" hidden>Update complete. Restart FMPY27 whenever convenient to use the new version.</div>
+          <div class="group">
+            <button type="button" id="updInstallFmsave" onclick="localUpdateAction('install_fmsave')" hidden>Install Missing FMSave</button>
+            <button type="button" id="updInstallExporter" onclick="localUpdateAction('install_exporter')" hidden>Install Missing Exporter Components</button>
+          </div>
+          <p id="updRestartNote" hidden>Restart FMPY27 to load the updated version.</p>
         </div>
       </div>
       <div class="fm-foot">
-        <span class="muted" id="updMetaLine">Checked once on launch</span>
+        <span class="muted" id="updMetaLine"></span>
         <div class="group">
-          <button type="button" id="btnCheckUpdatesNow" onclick="manualCheckUpdates()">Check Again</button>
+          <button type="button" id="btnCheckUpdatesNow" onclick="manualCheckUpdates()">Check Local Files</button>
           <button type="button" class="primary" onclick="closeUpdatesModal()">Close</button>
         </div>
       </div>

@@ -66,7 +66,8 @@ from bug_stats import (
     record_error as _record_bug_error,
     submit_bug_report as _submit_bug_report,
 )
-from updater import UpdateManager
+from updater import UpdateManager, update_folder
+from vital_assets import check_local_fmsave, install_missing_fmsave
 
 
 class _LazyFmsaveProxy:
@@ -110,6 +111,7 @@ from setup_helper import (
     VIEWS_DIR,
     FacepackResolver,
     auto_install_bepinex,
+    check_local_exporter,
     clean_path_text,
     detect_fm_game_dir,
     install_uid_view,
@@ -1527,7 +1529,7 @@ class AnalyzerState:
         self._meta_lock = threading.RLock()
         self._facepack = FacepackResolver()
         self._last_drawer_vec: tuple[str, int, tuple[int, ...], tuple[int, ...], bool, int | None, int | None] | None = None
-        self._updater = UpdateManager()
+        self._updater = UpdateManager(dependency_status=self._local_dependencies)
         self._session_stats = SessionStatsTracker(
             install_id=str(self.config.get("stats_client_id") or "").strip(),
         )
@@ -1635,6 +1637,14 @@ class AnalyzerState:
     def start_startup_update_check(self) -> None:
         self._updater.check_once_async()
         self._auto_slim_venv_once_async()
+        from setup_helper import refresh_bundled_exporter
+
+        threading.Thread(
+            target=refresh_bundled_exporter,
+            args=(self.config.get("fm_game_dir"),),
+            daemon=True,
+            name="fm27-exporter-upgrade",
+        ).start()
         threading.Thread(
             target=self._run_startup_parser_compat_check_bg,
             daemon=True,
@@ -1891,33 +1901,40 @@ class AnalyzerState:
 
         threading.Thread(target=_bg_slim, daemon=True, name="fm27-venv-autoslim").start()
 
+    def _local_dependencies(self) -> dict[str, Any]:
+        return {
+            "fmsave": check_local_fmsave(LOGIC_DIR),
+            **check_local_exporter(self.config.get("fm_game_dir")),
+        }
+
     def set_on_updates_changed(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
         self._updater.set_on_status_changed(callback)
 
     def updates_status(self) -> dict[str, Any]:
-        st = dict(self._updater.status())
-        st["save_parser"] = self.save_parser_status()
-        return st
+        return self._updater.status()
 
     def check_updates_now(self) -> dict[str, Any]:
-        self._run_startup_parser_compat_check(persist=True, allow_subproc=True, check_layouts=True)
-        st = dict(self._updater.check_now())
-        st["save_parser"] = self.save_parser_status()
-        return st
+        return self._updater.check_now()
+
+    def open_local_update_folder(self) -> None:
+        folder = update_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        open_folder_in_os(folder)
 
     def install_app_update(self) -> dict[str, Any]:
-        res = self._updater.manual_install_app_update()
-        self._run_startup_parser_compat_check(persist=True, allow_subproc=True, check_layouts=True)
-        if isinstance(res, dict) and isinstance(res.get("updates"), dict):
-            res["updates"]["save_parser"] = self.save_parser_status()
-        return res
+        return self._updater.manual_install_app_update()
 
-    def upgrade_libraries(self, packages: list[str]) -> dict[str, Any]:
-        res = self._updater.manual_upgrade_libraries(packages)
-        self._run_startup_parser_compat_check(persist=True, allow_subproc=True, check_layouts=True)
-        if isinstance(res, dict) and isinstance(res.get("updates"), dict):
-            res["updates"]["save_parser"] = self.save_parser_status()
-        return res
+    def install_local_fmsave(self) -> dict[str, Any]:
+        if not check_local_fmsave(LOGIC_DIR)["installed"]:
+            install_missing_fmsave(Path(sys.executable), LOGIC_DIR)
+        return {"updates": self._updater.check_now()}
+
+    def install_local_exporter(self) -> dict[str, Any]:
+        snapshot = self._local_dependencies()
+        if snapshot["bepinex"]["installed"] and snapshot["exporter"]["installed"]:
+            return {"updates": self._updater.check_now()}
+        install = self.auto_install_bepinex({})
+        return {**install, "updates": self._updater.check_now()}
 
     def _clear_role_cache(self) -> None:
         self._role_score_cache.clear()
@@ -2612,7 +2629,7 @@ class AnalyzerState:
             if detected is not None:
                 raw_game = str(detected)
         if not raw_game:
-            raise ValueError("Please select your Football Manager 27 install folder first (contains fm.exe).")
+            raise ValueError("Please select your Football Manager 27 installation folder first.")
         raw_exports = clean_path_text(payload.get("exports_dir") or cfg_snap.get("exports_dir")) or DEFAULT_EXPORTS_REL
         raw_games = clean_path_text(payload.get("games_dir") or cfg_snap.get("games_dir"))
         hotkey = str(payload.get("hotkey") or cfg_snap.get("bepinex_hotkey") or "F8").strip() or "F8"
@@ -2625,7 +2642,7 @@ class AnalyzerState:
             raw_game = str(fm_dir)
         exp_dir = resolve_app_path(raw_exports, DEFAULT_EXPORTS_REL)
 
-        # Perform network download & extraction outside self._lock so UI/queries stay responsive.
+        # Install bundled components outside self._lock so UI and queries stay responsive.
         res = auto_install_bepinex(
             fm_dir,
             exp_dir,
@@ -5538,19 +5555,15 @@ def make_handler(
                     self._send_json(state.save_setup_config(payload))
                 elif parsed.path == "/api/updates/check":
                     self._send_json(state.check_updates_now())
-                elif parsed.path == "/api/updates/upgrade_libs":
-                    pkgs = payload.get("packages")
-                    if not isinstance(pkgs, list):
-                        self._send_json({"error": "Expected packages list."}, 400)
-                    else:
-                        try:
-                            res = state.upgrade_libraries(pkgs)
-                        except ValueError as exc:
-                            self._send_json({"error": str(exc)}, 400)
-                        except Exception as exc:
-                            self._send_json({"error": str(exc)}, 500)
-                        else:
-                            self._send_json(res)
+                elif parsed.path == "/api/updates/install_app":
+                    self._send_json(state.install_app_update())
+                elif parsed.path == "/api/updates/install_fmsave":
+                    self._send_json(state.install_local_fmsave())
+                elif parsed.path == "/api/updates/install_exporter":
+                    self._send_json(state.install_local_exporter())
+                elif parsed.path == "/api/updates/open_folder":
+                    state.open_local_update_folder()
+                    self._send_json({"ok": True})
                 elif parsed.path == "/api/setup/browse_dir":
                     kind = str(payload.get("kind") or "games_dir")
                     titles = {

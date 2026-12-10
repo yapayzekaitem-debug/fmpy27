@@ -1,4 +1,4 @@
-﻿name: Build Multi-OS Rust Cores & Attach Release RAR
+name: Build and Attach FMPY27 Release ZIP and RAR
 
 on:
   release:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & attach RAR for (e.g. v1.0.9)"
+        description: "Published release tag to package (e.g. v1.0.21)"
         required: true
         type: string
 
@@ -21,6 +21,7 @@ jobs:
         include:
           - os: windows-latest
             artifact_name: native-win-x64
+            prebuilt: fm_rust_core.dll fm_compact_store.dll
             build_cmd: |
               mkdir -p stage_native
               (cd rust_core && cargo build --release --target x86_64-pc-windows-msvc)
@@ -29,6 +30,7 @@ jobs:
               cp logic/rust_compact_store/target/x86_64-pc-windows-msvc/release/fm_compact_store.dll stage_native/fm_compact_store.dll
           - os: ubuntu-22.04
             artifact_name: native-linux-x64
+            prebuilt: libfm_rust_core.so libfm_compact_store.so
             build_cmd: |
               mkdir -p stage_native
               (cd rust_core && cargo build --release --target x86_64-unknown-linux-gnu)
@@ -37,6 +39,7 @@ jobs:
               cp logic/rust_compact_store/target/x86_64-unknown-linux-gnu/release/libfm_compact_store.so stage_native/libfm_compact_store.so
           - os: macos-latest
             artifact_name: native-macos-universal2
+            prebuilt: libfm_rust_core.dylib libfm_compact_store.dylib
             build_cmd: |
               rustup target add x86_64-apple-darwin aarch64-apple-darwin
               mkdir -p stage_native
@@ -58,8 +61,8 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           TAG="${RELEASE_TAG:-$INPUT_TAG}"
-          if [ -z "$TAG" ]; then
-            echo "No release tag provided." >&2
+          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Select a three-part release tag such as v1.0.21." >&2
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -67,22 +70,51 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+
+      - name: Check for Rust sources
+        id: rust
+        shell: bash
+        run: |
+          if [[ -f rust_core/Cargo.toml && -f logic/rust_compact_store/Cargo.toml ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [[ -f rust_core/Cargo.toml || -f logic/rust_compact_store/Cargo.toml ]]; then
+            echo "The release needs both Rust crates or a complete set of bundled binaries." >&2
+            exit 1
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install Rust stable toolchain
+        if: steps.rust.outputs.build == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Compile native Rust cores
+        if: steps.rust.outputs.build == 'true'
         shell: bash
         run: ${{ matrix.build_cmd }}
+
+      - name: Stage bundled native binaries
+        if: steps.rust.outputs.build == 'false'
+        shell: bash
+        env:
+          PREBUILT: ${{ matrix.prebuilt }}
+        run: |
+          read -r -a BINARIES <<< "$PREBUILT"
+          mkdir -p stage_native
+          for BINARY in "${BINARIES[@]}"; do
+            test -s "logic/data/native/$BINARY"
+            cp "logic/data/native/$BINARY" stage_native/
+          done
 
       - name: Upload native binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: stage_native/*
+          if-no-files-found: error
 
-  package-rar:
+  package-release:
     needs: build-native
     runs-on: ubuntu-latest
     steps:
@@ -93,13 +125,18 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           TAG="${RELEASE_TAG:-$INPUT_TAG}"
+          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Select a three-part release tag such as v1.0.21." >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "asset=FMPY27-${TAG}.rar" >> "$GITHUB_OUTPUT"
+          echo "zip=FMPY27-${TAG}.zip" >> "$GITHUB_OUTPUT"
+          echo "rar=FMPY27-${TAG}.rar" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
           fetch-depth: 0
 
       - name: Download compiled Windows, Linux & macOS Universal2 native binaries
@@ -108,30 +145,80 @@ jobs:
           path: native_artifacts
           merge-multiple: true
 
+      - name: Stage release files and native binaries
+        id: stage
+        run: |
+          STAGE="$(mktemp -d)"
+          git archive --format=tar --prefix=FMPY27/ HEAD | tar -x -C "$STAGE"
+          mkdir -p "$STAGE/FMPY27/logic/data/native"
+          cp -f native_artifacts/* "$STAGE/FMPY27/logic/data/native/"
+          rm -rf "$STAGE/FMPY27/.github" "$STAGE/FMPY27/.gitattributes"
+          echo "path=$STAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Build and validate the local update ZIP
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          STAGE: ${{ steps.stage.outputs.path }}
+          ASSET: ${{ steps.meta.outputs.zip }}
+        run: |
+          PYTHONPATH="$STAGE/FMPY27/logic" python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          import zipfile
+
+          import updater
+
+          stage = Path(os.environ["STAGE"])
+          source = stage / "FMPY27"
+          version = updater.read_local_app_version(source)
+          if not version or version != os.environ["TAG"].removeprefix("v"):
+              raise SystemExit("The GitHub tag must match the release VERSION file.")
+
+          assets = (source / "logic/vitals", source / "logic/data/vitals-bootstrap")
+          if not any(
+              any(zipfile.is_zipfile(wheel) for wheel in (base / "fmsave").glob("fmsave-*-py3-none-any.whl"))
+              and all(zipfile.is_zipfile(base / "bepinex" / name) for name in (
+                  "win-x64.zip", "linux-x64.zip", "macos-x64.zip", "unity/6000.3.18.zip"
+              ))
+              and (base / "fmviewexporter/FMViewExporter.dll").read_bytes()[:2] == b"MZ"
+              for base in assets
+              if (base / "fmviewexporter/FMViewExporter.dll").is_file()
+          ):
+              raise SystemExit("The release is missing its offline FMSave, BepInEx, or FM View Exporter bundle.")
+
+          output = Path(os.environ["GITHUB_WORKSPACE"]) / os.environ["ASSET"]
+          shutil.make_archive(str(output.with_suffix("")), "zip", root_dir=stage, base_dir=source.name)
+          if updater._archive_version(output) != version:
+              raise SystemExit("The update ZIP version does not match the release.")
+          with zipfile.ZipFile(output) as archive:
+              if sum(item.file_size for item in archive.infolist()) > updater._MAX_EXTRACT_BYTES:
+                  raise SystemExit("The ZIP would exceed the updater's extracted size limit.")
+          print(f"Validated local update ZIP: {output.name} ({output.stat().st_size} bytes)")
+          PY
+
+      - name: Upload ZIP to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.zip }}
+        run: gh release upload "$TAG" "$ASSET" --clobber
+
       - name: Install rar archiver
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq rar
 
-      - name: Package clean universal FMPY27 folder into RAR
+      - name: Package the release RAR
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          ASSET: ${{ steps.meta.outputs.asset }}
+          STAGE: ${{ steps.stage.outputs.path }}
+          ASSET: ${{ steps.meta.outputs.rar }}
         run: |
-          STAGE="$(mktemp -d)"
-          git archive --format=tar --prefix=FMPY27/ "$TAG" | tar -x -C "$STAGE"
-          mkdir -p "$STAGE/FMPY27/logic/data/native"
-          cp -f native_artifacts/* "$STAGE/FMPY27/logic/data/native/"
-          rm -rf "$STAGE/FMPY27/.git" "$STAGE/FMPY27/.github" "$STAGE/FMPY27/.gitattributes"
-          ls -lh "$STAGE/FMPY27/logic/data/native/"
           (cd "$STAGE" && rar a -r -m5 -idq "$GITHUB_WORKSPACE/$ASSET" FMPY27)
-          ls -lh "$GITHUB_WORKSPACE/$ASSET"
-          rm -rf "$STAGE"
 
       - name: Upload RAR to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
-          ASSET: ${{ steps.meta.outputs.asset }}
-        run: |
-          gh release upload "$TAG" "$ASSET" --clobber
+          ASSET: ${{ steps.meta.outputs.rar }}
+        run: gh release upload "$TAG" "$ASSET" --clobber

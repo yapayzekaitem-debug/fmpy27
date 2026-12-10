@@ -4,9 +4,11 @@ Football Manager 2027 scout tool. Works on Windows, macOS, and Linux.
 
 Self-contained tool that uses almost zero system resources.
 
+FMPY27 checks updates from local files only. Put a newer FMPY27 release or source ZIP in `logic/vitals/updates` and open **Updates** to install it. Missing FMSave and BepInEx components install from `logic/vitals`. Put compatible PySide6-Essentials and shiboken6 wheels in `logic/vitals/qt` if Qt needs to be installed. The FMPY27 1.0.20 update also applies the `Unique ID` exporter fix once to recognized older installations. Restart FM27 to load the replacement DLL.
+
 ## Requirements
 
-You need Python 3.11 or newer: https://www.python.org/downloads/
+You need Python 3.12 or newer: https://www.python.org/downloads/
 
 On Windows, check "Add python.exe to PATH" during installation, then run app.py.
 

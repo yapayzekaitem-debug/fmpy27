@@ -18,7 +18,9 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from updater import GITHUB_REPO, read_local_app_version
+from updater import read_local_app_version
+
+GITHUB_REPO = "yapayzekaitem-debug/fmpy27"
 
 # Public Cloudflare Worker proxy URL (zero secrets stored in client code).
 BUG_STATS_API_BASE = (
