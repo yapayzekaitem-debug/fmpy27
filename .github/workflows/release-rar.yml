@@ -131,7 +131,6 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "zip=FMPY27.zip" >> "$GITHUB_OUTPUT"
-          echo "app_update=FMPY27-v${TAG#v}.app-update" >> "$GITHUB_OUTPUT"
           echo "rar=FMPY27.rar" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
@@ -199,7 +198,7 @@ jobs:
                   raise SystemExit("The ZIP would exceed the updater's extracted size limit.")
           print(f"Validated local update ZIP: {output.name} ({output.stat().st_size} bytes)")
           app_update = output.with_name(os.environ["APP_UPDATE"])
-          updater.build_app_update_archive(source, app_update)
+          updater.pass  # app-only update skipped (vitals removed)
           print(f"App-only update: {app_update.name} ({app_update.stat().st_size} bytes)")
           PY
 
