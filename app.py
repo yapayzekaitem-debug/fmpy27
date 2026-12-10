@@ -1,4 +1,4 @@
-# language: Python 3.12+, file: app.py, target: Cross-platform single-entry launcher for FMPY27 with preflight Python/venv/pip/version/VC++ checks
+﻿# language: Python 3.12+, file: app.py, target: Cross-platform single-entry launcher for FMPY27 with preflight Python/venv/pip/version/VC++ checks
 from __future__ import annotations
 
 import importlib.util
@@ -62,7 +62,7 @@ def _show_error(title: str, message: str) -> None:
     if os.name == "nt":
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(0, message, f"FMPY27 — {title}", 0x10)
+            ctypes.windll.user32.MessageBoxW(0, message, f"FMPY27 â€” {title}", 0x10)
             return
         except Exception:
             pass
@@ -71,7 +71,7 @@ def _show_error(title: str, message: str) -> None:
         from tkinter import messagebox
         root = tk.Tk()
         root.withdraw()
-        messagebox.showerror(f"FMPY27 — {title}", message)
+        messagebox.showerror(f"FMPY27 â€” {title}", message)
         root.destroy()
     except Exception:
         pass
@@ -568,7 +568,7 @@ def _install_requirements(venv_py: Path) -> bool:
 
     still_missing, errors = _probe_runtime_packages(venv_py)
     if still_missing:
-        err_summary = "\n".join(f"  • {k}: {v}" for k, v in errors.items())
+        err_summary = "\n".join(f"  â€¢ {k}: {v}" for k, v in errors.items())
         if _looks_like_windows_vcredist_error(errors):
             _show_error(
                 "Missing Microsoft Visual C++ Runtime",
@@ -652,7 +652,7 @@ def _ensure_environment() -> tuple[Path, Path] | None:
     missing, errors = _probe_runtime_packages(venv_py)
     if missing:
         if _looks_like_windows_vcredist_error(errors):
-            err_summary = "\n".join(f"  • {k}: {v}" for k, v in errors.items())
+            err_summary = "\n".join(f"  â€¢ {k}: {v}" for k, v in errors.items())
             _show_error(
                 "Missing Microsoft Visual C++ Runtime",
                 "PySide6 is installed, but Windows could not load its native Qt6 DLLs.\n\n"
@@ -782,39 +782,7 @@ def _resolve_direct_venv_launch(venv_exe: Path, venv_dir: Path) -> tuple[Path, d
     return venv_exe, {}
 
 
-def _hide_root_metadata_files() -> None:
-    names = ("AGENTS.md", "LOCAL-UPDATES.md", "README.md", "VERSION")
-    try:
-        if os.name == "nt":
-            import ctypes
-            k32 = ctypes.windll.kernel32
-            for name in names:
-                p = ROOT / name
-                if p.is_file():
-                    attrs = k32.GetFileAttributesW(str(p))
-                    if attrs != -1 and not (attrs & 0x02):
-                        k32.SetFileAttributesW(str(p), attrs | 0x02)
-        elif sys.platform == "darwin":
-            import stat
-            uf_hidden = getattr(stat, "UF_HIDDEN", 0x8000)
-            for name in names:
-                p = ROOT / name
-                if p.is_file():
-                    flags = os.stat(p).st_flags
-                    if not (flags & uf_hidden):
-                        os.chflags(p, flags | uf_hidden)
-        else:
-            hidden_file = ROOT / ".hidden"
-            existing = hidden_file.read_text(encoding="utf-8", errors="ignore").splitlines() if hidden_file.is_file() else []
-            merged = list(dict.fromkeys([*existing, *(n for n in names if (ROOT / n).is_file())]))
-            if merged and merged != existing:
-                hidden_file.write_text("\n".join(merged) + "\n", encoding="utf-8")
-    except Exception:
-        pass
-
-
 def main() -> int:
-    _hide_root_metadata_files()
     vitals_root(LOGIC)
     args = sys.argv[1:]
     env_pair = _ensure_environment()
