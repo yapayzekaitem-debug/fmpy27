@@ -783,17 +783,32 @@ def _resolve_direct_venv_launch(venv_exe: Path, venv_dir: Path) -> tuple[Path, d
 
 
 def _hide_root_metadata_files() -> None:
-    if os.name != "nt":
-        return
+    names = ("AGENTS.md", "LOCAL-UPDATES.md", "README.md", "VERSION")
     try:
-        import ctypes
-        k32 = ctypes.windll.kernel32
-        for name in ("AGENTS.md", "LOCAL-UPDATES.md", "README.md", "VERSION"):
-            p = ROOT / name
-            if p.is_file():
-                attrs = k32.GetFileAttributesW(str(p))
-                if attrs != -1 and not (attrs & 0x02):
-                    k32.SetFileAttributesW(str(p), attrs | 0x02)
+        if os.name == "nt":
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            for name in names:
+                p = ROOT / name
+                if p.is_file():
+                    attrs = k32.GetFileAttributesW(str(p))
+                    if attrs != -1 and not (attrs & 0x02):
+                        k32.SetFileAttributesW(str(p), attrs | 0x02)
+        elif sys.platform == "darwin":
+            import stat
+            uf_hidden = getattr(stat, "UF_HIDDEN", 0x8000)
+            for name in names:
+                p = ROOT / name
+                if p.is_file():
+                    flags = os.stat(p).st_flags
+                    if not (flags & uf_hidden):
+                        os.chflags(p, flags | uf_hidden)
+        else:
+            hidden_file = ROOT / ".hidden"
+            existing = hidden_file.read_text(encoding="utf-8", errors="ignore").splitlines() if hidden_file.is_file() else []
+            merged = list(dict.fromkeys([*existing, *(n for n in names if (ROOT / n).is_file())]))
+            if merged and merged != existing:
+                hidden_file.write_text("\n".join(merged) + "\n", encoding="utf-8")
     except Exception:
         pass
 
