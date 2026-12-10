@@ -164,7 +164,7 @@ def check_github_release(
             "release_name": "",
             "release_notes": "",
             "status": "placeholder",
-            "message": "GitHub repository placeholder â€” set GITHUB_REPO in logic/updater.py.",
+            "message": "GitHub repository placeholder Ã¢â‚¬â€ set GITHUB_REPO in logic/updater.py.",
         }
 
     repo_url = f"https://github.com/{clean_repo}"
@@ -190,8 +190,8 @@ def check_github_release(
             rel_notes = rel_notes[:1200].rstrip() + "..."
         rel_url = str(rdata.get("html_url") or releases_url)
         if rel_ver:
-            archive_name = f"FMPY27-v{rel_ver}.zip"
-            app_update_name = f"FMPY27-v{rel_ver}{_APP_UPDATE_SUFFIX}"
+            archive_name = "FMPY27.zip" if "FMPY27.zip" in {a.get("name") for a in rdata.get("assets", [])} else f"FMPY27-v{rel_ver}.zip"
+            app_update_name = f"FMPY27{_APP_UPDATE_SUFFIX}" if f"FMPY27{_APP_UPDATE_SUFFIX}" in {a.get("name") for a in rdata.get("assets", [])} else f"FMPY27-v{rel_ver}{_APP_UPDATE_SUFFIX}"
             asset_names = {asset.get("name") for asset in rdata.get("assets", [])}
             if app_update_name in asset_names:
                 rel_app_update = f"{repo_url}/releases/download/{tag}/{app_update_name}"
@@ -588,7 +588,7 @@ def _safe_extract_zip(
         return entries[0]
     if (dest_resolved / "app.py").is_file():
         return dest_resolved
-    raise RuntimeError("Update archive is missing app.py â€” aborting update cleanly.")
+    raise RuntimeError("Update archive is missing app.py Ã¢â‚¬â€ aborting update cleanly.")
 
 
 def _atomic_copy_file(src: Path, dst: Path) -> None:
@@ -733,7 +733,7 @@ def _apply_update_source(
     dst_logic.mkdir(parents=True, exist_ok=True)
     files_updated = 0
 
-    # 1. Sync root files (app.py, VERSION, README.md, etc.) â€” never touch hidden dirs/files like .git
+    # 1. Sync root files (app.py, VERSION, README.md, etc.) Ã¢â‚¬â€ never touch hidden dirs/files like .git
     for item in src_root.iterdir():
         if item.name == "VERSION" or item.name in _NEVER_TOUCH_ROOT_NAMES or item.name.startswith("."):
             continue
@@ -776,7 +776,7 @@ def _apply_update_source(
     elif dst_webui.is_dir():
         shutil.rmtree(dst_webui, ignore_errors=True)
 
-    # 4. Preserve user folders â€” only add missing bundled defaults
+    # 4. Preserve user folders Ã¢â‚¬â€ only add missing bundled defaults
     for rel_merge in _PRESERVE_MERGE_DIRS:
         files_updated += _merge_missing_tree(src_root / rel_merge, app_root / rel_merge)
 

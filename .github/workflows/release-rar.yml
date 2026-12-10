@@ -130,9 +130,9 @@ jobs:
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "zip=FMPY27-${TAG}.zip" >> "$GITHUB_OUTPUT"
+          echo "zip=FMPY27.zip" >> "$GITHUB_OUTPUT"
           echo "app_update=FMPY27-v${TAG#v}.app-update" >> "$GITHUB_OUTPUT"
-          echo "rar=FMPY27-${TAG}.rar" >> "$GITHUB_OUTPUT"
+          echo "rar=FMPY27.rar" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
         uses: actions/checkout@v4
