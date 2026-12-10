@@ -782,7 +782,24 @@ def _resolve_direct_venv_launch(venv_exe: Path, venv_dir: Path) -> tuple[Path, d
     return venv_exe, {}
 
 
+def _hide_root_metadata_files() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        for name in ("AGENTS.md", "LOCAL-UPDATES.md", "README.md", "VERSION"):
+            p = ROOT / name
+            if p.is_file():
+                attrs = k32.GetFileAttributesW(str(p))
+                if attrs != -1 and not (attrs & 0x02):
+                    k32.SetFileAttributesW(str(p), attrs | 0x02)
+    except Exception:
+        pass
+
+
 def main() -> int:
+    _hide_root_metadata_files()
     vitals_root(LOGIC)
     args = sys.argv[1:]
     env_pair = _ensure_environment()
