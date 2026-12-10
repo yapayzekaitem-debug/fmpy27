@@ -55,7 +55,7 @@ def parse_version(raw: str | None) -> tuple[int, ...]:
 
 def read_local_app_version(app_root: Path = APP_ROOT) -> str:
     try:
-        ver = (app_root / "VERSION").read_text(encoding="utf-8").strip()
+        ver = (app_root / "VERSION").read_text(encoding="utf-8-sig").strip()
     except OSError:
         return ""
     return ver.removeprefix("v") if parse_version(ver) else ""
@@ -164,7 +164,7 @@ def check_github_release(
             "release_name": "",
             "release_notes": "",
             "status": "placeholder",
-            "message": "GitHub repository placeholder — set GITHUB_REPO in logic/updater.py.",
+            "message": "GitHub repository placeholder â€” set GITHUB_REPO in logic/updater.py.",
         }
 
     repo_url = f"https://github.com/{clean_repo}"
@@ -588,7 +588,7 @@ def _safe_extract_zip(
         return entries[0]
     if (dest_resolved / "app.py").is_file():
         return dest_resolved
-    raise RuntimeError("Update archive is missing app.py — aborting update cleanly.")
+    raise RuntimeError("Update archive is missing app.py â€” aborting update cleanly.")
 
 
 def _atomic_copy_file(src: Path, dst: Path) -> None:
@@ -733,7 +733,7 @@ def _apply_update_source(
     dst_logic.mkdir(parents=True, exist_ok=True)
     files_updated = 0
 
-    # 1. Sync root files (app.py, VERSION, README.md, etc.) — never touch hidden dirs/files like .git
+    # 1. Sync root files (app.py, VERSION, README.md, etc.) â€” never touch hidden dirs/files like .git
     for item in src_root.iterdir():
         if item.name == "VERSION" or item.name in _NEVER_TOUCH_ROOT_NAMES or item.name.startswith("."):
             continue
@@ -776,7 +776,7 @@ def _apply_update_source(
     elif dst_webui.is_dir():
         shutil.rmtree(dst_webui, ignore_errors=True)
 
-    # 4. Preserve user folders — only add missing bundled defaults
+    # 4. Preserve user folders â€” only add missing bundled defaults
     for rel_merge in _PRESERVE_MERGE_DIRS:
         files_updated += _merge_missing_tree(src_root / rel_merge, app_root / rel_merge)
 
