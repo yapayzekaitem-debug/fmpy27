@@ -1,5 +1,7 @@
 # FMPY27 local updates
 
+FMPY27 updates recognized older FM View Exporter DLLs when it opens. A locked DLL is retried at the next launch.
+
 FMPY27 checks GitHub and the local update folder when it opens. **Check for Updates** runs the same check. The app offers the newest version and asks before installing it. FMSave, BepInEx, and FM View Exporter still install from bundled files.
 
 ## Install or update FMPY27

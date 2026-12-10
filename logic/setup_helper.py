@@ -47,7 +47,6 @@ _BUNDLED_BEPINEX_SHA256 = {
     "linux-x64": "b83bfeaf736f4b4807d08b50f3c62910c8d765b0e37ce7909edefbca1f21615c",
     "macos-x64": "0e9147d0d3ca88607bfc11b771a771ac2c83224d349ede2c12aed8859172349e",
 }
-_UID_FIX_APP_VERSION = "1.0.20"
 FACE_EXTS = (".png", ".webp", ".jpg", ".jpeg")
 FACE_MIME = {
     ".png": "image/png",
@@ -893,14 +892,9 @@ def upgrade_bundled_exporter(fm_game_dir: str | Path | None = None) -> bool:
 
 
 def refresh_bundled_exporter(fm_game_dir: str | Path | None = None) -> None:
-    """Run the Unique ID migration once for the app release that shipped it."""
-    marker = LOGIC_DIR / ".fmviewexporter-uid-fix-1.0.20"
+    """Apply the bundled exporter update to recognized older DLLs on startup."""
     try:
-        if marker.exists() or (APP_ROOT / "VERSION").read_text(encoding="utf-8").strip() != _UID_FIX_APP_VERSION:
-            return
-        upgraded = upgrade_bundled_exporter(fm_game_dir)
-        marker.touch()
-        if upgraded:
+        if upgrade_bundled_exporter(fm_game_dir):
             print(f"[FMPY27] Updated FM View Exporter to {_BUNDLED_EXPORTER_VERSION}.", flush=True)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"[FMPY27] Exporter update will be retried next launch: {exc}", file=sys.stderr, flush=True)
