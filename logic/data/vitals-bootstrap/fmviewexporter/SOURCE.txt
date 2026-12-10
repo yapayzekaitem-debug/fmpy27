@@ -1,6 +1,0 @@
-FM View Exporter 1.0.2
-
-Upstream source: https://github.com/ElectroHugin/FM-View-Exporter/tree/2ed5898f6e3b8597b6b8ec5401f41d16b961cdfd
-Decompress FMViewExporter-v1.0.2-cross-platform.patch.gz and apply the patch to that source.
-Build: dotnet build src/FMViewExporter -c Release
-See LICENSE.txt for the exporter license.

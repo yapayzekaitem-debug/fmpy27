@@ -47,6 +47,14 @@ _BUNDLED_BEPINEX_SHA256 = {
     "linux-x64": "b83bfeaf736f4b4807d08b50f3c62910c8d765b0e37ce7909edefbca1f21615c",
     "macos-x64": "0e9147d0d3ca88607bfc11b771a771ac2c83224d349ede2c12aed8859172349e",
 }
+_BUNDLED_BEPINEX_URLS = {
+    "win-x64": "https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.755%2B3fab71a.zip",
+    "linux-x64": "https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-linux-x64-6.0.0-be.755%2B3fab71a.zip",
+    "macos-x64": "https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-macos-x64-6.0.0-be.755%2B3fab71a.zip",
+}
+_BUNDLED_EXPORTER_URL = "https://raw.githubusercontent.com/yapayzekaitem-debug/fmpy27/main/logic/data/vitals-bootstrap/fmviewexporter/FMViewExporter.dll"
+_BUNDLED_UNITY_LIBS_URL = "https://unity.bepinex.dev/libraries/6000.3.18.zip"
+_BUNDLED_UNITY_LIBS_SHA256 = "e84bedd41486a682cf3482e7dd029eca950f733b0f193c7d4581eab875adcc9e"
 FACE_EXTS = (".png", ".webp", ".jpg", ".jpeg")
 FACE_MIME = {
     ".png": "image/png",
@@ -785,9 +793,9 @@ def check_local_exporter(fm_game_dir: str | Path | None = None) -> dict[str, Any
     loader_ready = bool(
         archive_key in _BUNDLED_BEPINEX_SHA256
         and (windows_game or platform.machine().lower() in ("amd64", "x86_64"))
-        and (assets / "bepinex" / f"{archive_key}.zip").is_file()
+        and ((assets / "bepinex" / f"{archive_key}.zip").is_file() or archive_key in _BUNDLED_BEPINEX_URLS)
     )
-    exporter_ready = (assets / "fmviewexporter" / "FMViewExporter.dll").is_file()
+    exporter_ready = (assets / "fmviewexporter" / "FMViewExporter.dll").is_file() or bool(_BUNDLED_EXPORTER_URL)
 
     build = None
     plugin_hash = ""
@@ -826,12 +834,24 @@ def check_local_exporter(fm_game_dir: str | Path | None = None) -> dict[str, Any
     }
 
 
+def _download_verified_bytes(url: str, expected_sha256: str, label: str) -> bytes:
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "FMPY27"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = resp.read()
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f"{label} checksum mismatch")
+    return data
+
+
 def _read_bundled_exporter() -> bytes:
     dll = vitals_root(LOGIC_DIR) / "fmviewexporter" / "FMViewExporter.dll"
-    replacement = dll.read_bytes()
-    if hashlib.sha256(replacement).hexdigest() != _BUNDLED_EXPORTER_SHA256:
-        raise ValueError("Bundled FM View Exporter checksum mismatch")
-    return replacement
+    if dll.is_file():
+        replacement = dll.read_bytes()
+        if hashlib.sha256(replacement).hexdigest() != _BUNDLED_EXPORTER_SHA256:
+            raise ValueError("Bundled FM View Exporter checksum mismatch")
+        return replacement
+    return _download_verified_bytes(_BUNDLED_EXPORTER_URL, _BUNDLED_EXPORTER_SHA256, "FM View Exporter")
 
 
 def is_football_manager_running() -> bool:
@@ -926,7 +946,14 @@ def refresh_bundled_exporter(fm_game_dir: str | Path | None = None) -> None:
     try:
         if upgrade_bundled_exporter(fm_game_dir):
             print(f"[FMPY27] Updated FM View Exporter to {_BUNDLED_EXPORTER_VERSION}.", flush=True)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except OSError as exc:
+        print(
+            f"[FMPY27] You are on a broken/older FM View Exporter (<= v1.0.1). "
+            f"Please get an internet connection and restart the app to update to v{_BUNDLED_EXPORTER_VERSION}. ({exc})",
+            file=sys.stderr,
+            flush=True,
+        )
+    except (RuntimeError, ValueError) as exc:
         print(f"[FMPY27] Exporter update will be retried next launch: {exc}", file=sys.stderr, flush=True)
 
 
@@ -1024,22 +1051,34 @@ def auto_install_bepinex(
             raise RuntimeError("The bundled native BepInEx loader requires an x64 game process. Use an existing compatible BepInEx loader for this FM installation.")
         archive_key = "win-x64" if windows_game else f"{key}-x64"
         archive = vitals_root(LOGIC_DIR) / "bepinex" / f"{archive_key}.zip"
-        try:
+        if archive.is_file():
             zip_bytes = archive.read_bytes()
-        except OSError as exc:
-            raise FileNotFoundError(f"Bundled BepInEx loader missing: {archive}") from exc
-        if hashlib.sha256(zip_bytes).hexdigest() != _BUNDLED_BEPINEX_SHA256[archive_key]:
-            raise ValueError(f"Bundled BepInEx checksum mismatch: {archive.name}")
+            if hashlib.sha256(zip_bytes).hexdigest() != _BUNDLED_BEPINEX_SHA256[archive_key]:
+                raise ValueError(f"Bundled BepInEx checksum mismatch: {archive.name}")
+        else:
+            _emit("Downloading BepInEx loader…", 35)
+            zip_bytes = _download_verified_bytes(
+                _BUNDLED_BEPINEX_URLS[archive_key],
+                _BUNDLED_BEPINEX_SHA256[archive_key],
+                f"BepInEx ({archive_key})",
+            )
         _emit("Installing bundled BepInEx loader…", 78)
         files_extracted = _safe_extract_zip_bytes(
             zip_bytes, root, skip_rel_paths={BEPINEX_CFG_REL.as_posix()}, on_progress=_emit,
         )
         unity_archive = vitals_root(LOGIC_DIR) / "bepinex" / "unity" / "6000.3.18.zip"
         unity_cache = root / "BepInEx" / "unity-libs" / unity_archive.name
-        if unity_archive.is_file() and not unity_cache.exists():
-            unity_bytes = unity_archive.read_bytes()
-            if hashlib.sha256(unity_bytes).hexdigest() != "e84bedd41486a682cf3482e7dd029eca950f733b0f193c7d4581eab875adcc9e":
-                raise ValueError("Bundled Unity base libraries checksum mismatch")
+        if not unity_cache.exists():
+            if unity_archive.is_file():
+                unity_bytes = unity_archive.read_bytes()
+                if hashlib.sha256(unity_bytes).hexdigest() != _BUNDLED_UNITY_LIBS_SHA256:
+                    raise ValueError("Bundled Unity base libraries checksum mismatch")
+            else:
+                unity_bytes = _download_verified_bytes(
+                    _BUNDLED_UNITY_LIBS_URL,
+                    _BUNDLED_UNITY_LIBS_SHA256,
+                    "Unity base libraries",
+                )
             unity_cache.parent.mkdir(parents=True, exist_ok=True)
             with unity_cache.open("xb") as stream:
                 stream.write(unity_bytes)

@@ -69,12 +69,15 @@ def check_local_fmsave(logic_dir: Path) -> dict[str, str | bool]:
 def offline_fmsave_install_command(python: Path, logic_dir: Path) -> list[str]:
     wheels = vitals_root(logic_dir) / "fmsave"
     version = bundled_fmsave_version(logic_dir)
-    if not version:
-        raise FileNotFoundError(f"FMSave wheel missing from {wheels}")
+    if version:
+        return [
+            str(python), "-B", "-m", "pip", "--isolated", "install",
+            "--disable-pip-version-check", "--no-index", "--no-cache-dir",
+            "--only-binary=:all:", "--find-links", str(wheels), f"fmsave=={version}",
+        ]
     return [
         str(python), "-B", "-m", "pip", "--isolated", "install",
-        "--disable-pip-version-check", "--no-index", "--no-cache-dir",
-        "--only-binary=:all:", "--find-links", str(wheels), f"fmsave=={version}",
+        "--disable-pip-version-check", "--no-cache-dir", "fmsave>=0.18.1",
     ]
 
 
