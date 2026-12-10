@@ -507,14 +507,18 @@ def _install_requirements(venv_py: Path) -> bool:
 
     qt_version = ".".join(str(n) for n in _required_min_versions()["PySide6-Essentials"])
     wheelhouse = vitals_root(LOGIC) / "qt"
-    if not wheelhouse.is_dir():
-        _show_error("PySide6-Essentials Missing", f"Place compatible PySide6-Essentials and shiboken6 wheels in {wheelhouse}, then run app.py again.")
-        return False
-    cmd = [
-        str(venv_py), "-B", "-m", "pip", "--isolated", "install", "--no-index",
-        "--disable-pip-version-check", "--only-binary=:all:", "--no-cache-dir",
-        "--find-links", str(wheelhouse), f"PySide6-Essentials>={qt_version}",
-    ]
+    if wheelhouse.is_dir():
+        cmd = [
+            str(venv_py), "-B", "-m", "pip", "--isolated", "install", "--no-index",
+            "--disable-pip-version-check", "--only-binary=:all:", "--no-cache-dir",
+            "--find-links", str(wheelhouse), f"PySide6-Essentials>={qt_version}",
+        ]
+    else:
+        cmd = [
+            str(venv_py), "-B", "-m", "pip", "--isolated", "install",
+            "--disable-pip-version-check", "--only-binary=:all:", "--no-cache-dir",
+            f"PySide6-Essentials>={qt_version}",
+        ]
     print("[FMPY27] Installing PySide6-Essentials from local wheels...", flush=True)
     tail_lines: list[str] = []
     proc = None
