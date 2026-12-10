@@ -85,9 +85,12 @@ class LocalUpdatesTests(unittest.TestCase):
         finished = threading.Event()
         manager = updater.UpdateManager(app_root=self.root)
         manager.set_on_status_changed(lambda _: finished.set())
-        with patch.object(updater, "_fetch_json", side_effect=[release, {}, release, {}]), patch.object(
-            updater, "_download_github_update", side_effect=lambda _, path: path.write_bytes(payload),
-        ) as download:
+        branch = {"sha": "a" * 40}
+        with (
+            patch.object(updater, "_fetch_json", side_effect=[release, branch, release, branch]),
+            patch.object(updater, "_fetch_text", return_value="1.0.22"),
+            patch.object(updater, "_download_github_update", side_effect=lambda _, path: path.write_bytes(payload)) as download,
+        ):
             manager.check_once_async()
             self.assertTrue(finished.wait(3))
             self.assertEqual(manager.status()["app"]["source"], "release")

@@ -296,7 +296,7 @@ def check_github_release(
     branch_newer = bool(parse_version(branch_ver) > parse_version(cur_ver))
 
     # Prefer whichever published source is strictly newest
-    if branch_newer and (not rel_newer or is_newer_version(branch_ver, rel_ver)):
+    if branch_newer and (not rel_newer or parse_version(branch_ver) > parse_version(rel_ver)):
         short = branch_sha[:7]
         return {
             "configured": True,
