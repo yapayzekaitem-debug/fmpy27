@@ -6079,7 +6079,7 @@ function renderUpdatesModal(upd) {
 
   const app = upd.app || {};
   const appMessage = document.getElementById("updAppMsg");
-  if (appMessage) appMessage.textContent = app.message || "Checking local files…";
+  if (appMessage) appMessage.textContent = app.message || "Checking GitHub and local files…";
   const installed = document.getElementById("updAppCur");
   if (installed) installed.textContent = app.current_version || "Missing";
   const staged = document.getElementById("updAppLatest");

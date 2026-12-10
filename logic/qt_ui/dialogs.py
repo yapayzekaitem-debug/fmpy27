@@ -6716,7 +6716,7 @@ class UpdatesDialog(QDialog):
 
     def __init__(self, state: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Local Updates")
+        self.setWindowTitle("FMPY27 Updates")
         self.resize(580, 300)
         self.state = state
         self._worker: _UpdateTaskWorker | None = None
@@ -6754,8 +6754,8 @@ class UpdatesDialog(QDialog):
         self.lbl_status.setWordWrap(True)
         layout.addWidget(self.lbl_status)
         footer = QHBoxLayout()
-        self.btn_check = QPushButton("Check Local Files", self)
-        self.btn_check.clicked.connect(lambda: self._run_bg("check", "Checking local files…", self.state.check_updates_now))
+        self.btn_check = QPushButton("Check for Updates", self)
+        self.btn_check.clicked.connect(lambda: self._run_bg("check", "Checking GitHub and local files…", self.state.check_updates_now))
         self.btn_restart = QPushButton("Restart FMPY27", self)
         self.btn_restart.clicked.connect(self.restartRequested.emit)
         close = QPushButton("Close", self)
@@ -6777,7 +6777,10 @@ class UpdatesDialog(QDialog):
         message = app.get("message") or "Checking local files…"
         self.app_status.setText(f"FMPY27 {version}\n{message}")
         self.btn_install_app.setVisible(bool(app.get("update_available")) and not snapshot.get("restart_recommended"))
-        self.btn_install_app.setText("Install Local FMPY27 Update" if app.get("installed") else "Install FMPY27 from Local ZIP")
+        if app.get("download_url"):
+            self.btn_install_app.setText("Install GitHub Update")
+        else:
+            self.btn_install_app.setText("Install Local FMPY27 Update" if app.get("installed") else "Install FMPY27 from Local ZIP")
         self.btn_restart.setVisible(bool(snapshot.get("restart_recommended")))
 
         dependencies = snapshot.get("dependencies", {})
@@ -6816,7 +6819,7 @@ class UpdatesDialog(QDialog):
     def _finished(self, task: str, result: Any) -> None:
         self._worker = None
         messages = {
-            "install_app": "Local update installed. Restart FMPY27 to load it.",
+            "install_app": "Update installed. Restart FMPY27 to load it.",
             "install_fmsave": "FMSave installed from local files.",
             "install_exporter": "Exporter setup complete. Restart FM27 to load it.",
         }
@@ -6837,9 +6840,10 @@ class UpdatesDialog(QDialog):
     def _install_app(self) -> None:
         app = self.state.updates_status().get("app", {})
         package = app.get("archive_name", "")
-        answer = QMessageBox.question(self, "Install Local Update", f"Apply {package} to FMPY27?")
+        action = "Download and install" if app.get("download_url") else "Install"
+        answer = QMessageBox.question(self, "Install FMPY27 Update", f"{action} {package}?")
         if answer == QMessageBox.StandardButton.Yes:
-            self._run_bg("install_app", "Applying local FMPY27 update…", self.state.install_app_update)
+            self._run_bg("install_app", "Installing FMPY27 update…", self.state.install_app_update)
 
     def closeEvent(self, event) -> None:
         if self._worker is not None:

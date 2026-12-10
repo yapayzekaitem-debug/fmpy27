@@ -1555,7 +1555,7 @@ class ScoutMainWindow(QMainWindow):
         else:
             self.btn_updates.setText("Updates")
             self.btn_updates.setStyleSheet("")
-            self.btn_updates.setToolTip("Check local update and dependency files")
+            self.btn_updates.setToolTip("Check GitHub releases, local update ZIPs, and dependencies")
 
     def _show_startup_update_notice(self, upd: dict[str, Any]) -> None:
         parts: list[str] = []

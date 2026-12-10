@@ -1,8 +1,9 @@
-"""Local-only FMPY27 updates and app restart support."""
+"""GitHub and local FMPY27 updates and app restart support."""
 
 from __future__ import annotations
 
 import copy
+import json
 import os
 from pathlib import Path
 import re
@@ -13,9 +14,14 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
 import zipfile
 
 APP_ROOT = Path(__file__).resolve().parent.parent
+GITHUB_REPO = "yapayzekaitem-debug/fmpy27"
+_HTTP_TIMEOUT_S = 4.0
 _MAX_ZIP_BYTES = 120 * 1024 * 1024
 _MAX_EXTRACT_BYTES = 512 * 1024 * 1024
 _SYNC_LOGIC_DIRS = ("qt_ui", "data", "guide", "views", "tests", "vitals")
@@ -92,6 +98,272 @@ def check_local_app_update(app_root: Path = APP_ROOT) -> dict[str, Any]:
         "status": "update_available" if available else ("up_to_date" if name else "no_package"),
         "message": message,
     }
+
+
+def _user_agent() -> str:
+    return f"FMPY27/{read_local_app_version()}"
+
+
+def _fetch_json(url: str, timeout: float = _HTTP_TIMEOUT_S) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _user_agent(),
+            "Accept": "application/vnd.github+json, application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(262_144)
+    data = json.loads(raw.decode("utf-8", errors="replace"))
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected JSON payload")
+    return data
+
+
+def _fetch_text(url: str, timeout: float = _HTTP_TIMEOUT_S) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(16_384).decode("utf-8", errors="replace").strip()
+
+
+def check_github_release(
+    repo: str = GITHUB_REPO,
+    current_version: str | None = None,
+    *,
+    app_root: Path = APP_ROOT,
+) -> dict[str, Any]:
+    """Check GitHub for newer GitHub releases and version bumps on the default branch."""
+    cur_ver = str(current_version or read_local_app_version(app_root)).strip().lstrip("vV") or "1.0.0"
+    clean_repo = str(repo or "").strip().strip("/")
+    is_placeholder = (
+        not clean_repo
+        or "/" not in clean_repo
+        or clean_repo.upper().startswith("OWNER/")
+        or "PLACEHOLDER" in clean_repo.upper()
+    )
+    if is_placeholder:
+        return {
+            "configured": False,
+            "repo": clean_repo,
+            "current_version": cur_ver,
+            "latest_version": "",
+            "update_available": False,
+            "source": "",
+            "download_url": "",
+            "target_sha": "",
+            "release_url": "",
+            "release_name": "",
+            "release_notes": "",
+            "status": "placeholder",
+            "message": "GitHub repository placeholder — set GITHUB_REPO in logic/updater.py.",
+        }
+
+    repo_url = f"https://github.com/{clean_repo}"
+    releases_url = f"{repo_url}/releases"
+
+    rel_ver = ""
+    rel_name = ""
+    rel_notes = ""
+    rel_url = releases_url
+    rel_zip = ""
+    rel_404 = False
+    http_err_code: int | None = None
+
+    # 1. Check latest GitHub Release (if published)
+    try:
+        rdata = _fetch_json(f"https://api.github.com/repos/{clean_repo}/releases/latest")
+        tag = str(rdata.get("tag_name") or "").strip()
+        rel_ver = tag.removeprefix("v") if parse_version(tag) else ""
+        rel_name = str(rdata.get("name") or tag or (f"v{rel_ver}" if rel_ver else ""))
+        rel_notes = str(rdata.get("body") or "").strip()
+        if len(rel_notes) > 1200:
+            rel_notes = rel_notes[:1200].rstrip() + "..."
+        rel_url = str(rdata.get("html_url") or releases_url)
+        if rel_ver:
+            archive_name = f"FMPY27-v{rel_ver}.zip"
+            if any(asset.get("name") == archive_name for asset in rdata.get("assets", [])):
+                rel_zip = f"{repo_url}/releases/download/{tag}/{archive_name}"
+            else:
+                rel_zip = f"https://api.github.com/repos/{clean_repo}/zipball/{tag}"
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code == 404:
+            rel_404 = True
+        else:
+            http_err_code = code
+    except Exception as exc:
+        return {
+            "configured": True,
+            "repo": clean_repo,
+            "current_version": cur_ver,
+            "latest_version": "",
+            "update_available": False,
+            "source": "",
+            "download_url": "",
+            "target_sha": "",
+            "release_url": releases_url,
+            "release_name": "",
+            "release_notes": "",
+            "status": "offline",
+            "message": f"Could not reach GitHub ({exc.__class__.__name__}).",
+        }
+
+    # 2. Check default branch HEAD commit + exact-SHA VERSION file (catches pushes to main with 0s CDN delay!)
+    branch_sha = ""
+    branch_ver = ""
+    branch_msg = ""
+    branch_url = repo_url
+    branch_404 = False
+
+    if http_err_code is None:
+        try:
+            cdata = _fetch_json(f"https://api.github.com/repos/{clean_repo}/commits/HEAD")
+            branch_sha = str(cdata.get("sha") or "").strip()
+            branch_url = str(cdata.get("html_url") or repo_url)
+            commit_obj = cdata.get("commit") if isinstance(cdata.get("commit"), dict) else {}
+            branch_msg = str(commit_obj.get("message") or "").strip()
+            if len(branch_msg) > 1200:
+                branch_msg = branch_msg[:1200].rstrip() + "..."
+            if re.fullmatch(r"[0-9a-f]{40}", branch_sha):
+                try:
+                    raw_v = _fetch_text(f"https://raw.githubusercontent.com/{clean_repo}/{branch_sha}/VERSION")
+                    branch_ver = raw_v.splitlines()[0].strip().lstrip("vV") if raw_v else ""
+                except Exception:
+                    branch_ver = ""
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code == 404:
+                branch_404 = True
+            elif rel_404:
+                http_err_code = code
+        except Exception:
+            # If release check succeeded, ignore transient branch-check failure
+            if rel_404:
+                return {
+                    "configured": True,
+                    "repo": clean_repo,
+                    "current_version": cur_ver,
+                    "latest_version": "",
+                    "update_available": False,
+                    "source": "",
+                    "download_url": "",
+                    "target_sha": "",
+                    "release_url": releases_url,
+                    "release_name": "",
+                    "release_notes": "",
+                    "status": "offline",
+                    "message": "Could not reach GitHub.",
+                }
+
+    if http_err_code is not None and not rel_ver and not branch_sha:
+        return {
+            "configured": True,
+            "repo": clean_repo,
+            "current_version": cur_ver,
+            "latest_version": "",
+            "update_available": False,
+            "source": "",
+            "download_url": "",
+            "target_sha": "",
+            "release_url": releases_url,
+            "release_name": "",
+            "release_notes": "",
+            "status": "error",
+            "message": f"GitHub check failed (HTTP {http_err_code}).",
+        }
+
+    if rel_404 and branch_404:
+        return {
+            "configured": True,
+            "repo": clean_repo,
+            "current_version": cur_ver,
+            "latest_version": "",
+            "update_available": False,
+            "source": "",
+            "download_url": "",
+            "target_sha": "",
+            "release_url": repo_url,
+            "release_name": "",
+            "release_notes": "",
+            "status": "not_published",
+            "message": "GitHub repository is not published yet (or is private).",
+        }
+
+    branch_zip = f"https://api.github.com/repos/{clean_repo}/zipball/{branch_sha}" if branch_sha else ""
+    rel_newer = bool(parse_version(rel_ver) > parse_version(cur_ver))
+    branch_newer = bool(parse_version(branch_ver) > parse_version(cur_ver))
+
+    # Prefer whichever published source is strictly newest
+    if branch_newer and (not rel_newer or is_newer_version(branch_ver, rel_ver)):
+        short = branch_sha[:7]
+        return {
+            "configured": True,
+            "repo": clean_repo,
+            "current_version": cur_ver,
+            "latest_version": branch_ver,
+            "update_available": True,
+            "source": "branch",
+            "download_url": branch_zip,
+            "target_sha": branch_sha,
+            "release_url": branch_url,
+            "release_name": f"v{branch_ver} ({short})" if short else f"v{branch_ver}",
+            "release_notes": branch_msg,
+            "status": "update_available",
+            "message": f"New version v{branch_ver} available on GitHub.",
+        }
+
+    if rel_newer:
+        return {
+            "configured": True,
+            "repo": clean_repo,
+            "current_version": cur_ver,
+            "latest_version": rel_ver,
+            "update_available": True,
+            "source": "release",
+            "download_url": rel_zip,
+            "target_sha": branch_sha if (branch_ver == rel_ver) else "",
+            "release_url": rel_url,
+            "release_name": rel_name or f"v{rel_ver}",
+            "release_notes": rel_notes,
+            "status": "update_available",
+            "message": f"New release v{rel_ver} available on GitHub.",
+        }
+
+    latest_known = rel_ver or branch_ver or cur_ver
+    return {
+        "configured": True,
+        "repo": clean_repo,
+        "current_version": cur_ver,
+        "latest_version": latest_known,
+        "update_available": False,
+        "source": "release" if rel_ver else ("branch" if branch_sha else ""),
+        "download_url": "",
+        "target_sha": branch_sha,
+        "release_url": rel_url if rel_ver else repo_url,
+        "release_name": rel_name,
+        "release_notes": "",
+        "status": "up_to_date",
+        "message": f"Up to date (v{cur_ver}).",
+    }
+
+
+def _download_github_update(url: str, archive: Path) -> None:
+    request = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
+    with urllib.request.urlopen(request, timeout=60) as response, archive.open("wb") as out:
+        target = urlsplit(response.geturl())
+        if target.scheme != "https" or target.hostname not in {
+            "github.com", "api.github.com", "codeload.github.com",
+            "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+        }:
+            raise ValueError("GitHub returned an unexpected update download location.")
+        size = 0
+        while chunk := response.read(65536):
+            size += len(chunk)
+            if size > _MAX_ZIP_BYTES:
+                raise ValueError("GitHub update ZIP exceeds the 120 MiB limit.")
+            out.write(chunk)
 
 
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
@@ -240,6 +512,10 @@ def apply_local_update(archive: Path, *, app_root: Path = APP_ROOT, expected_ver
     archive = archive.resolve()
     if archive.parent != update_folder(app_root).resolve() or archive.suffix.lower() != ".zip":
         raise ValueError("Select a ZIP from the FMPY27 local update folder.")
+    return _apply_update_archive(archive, app_root=app_root, expected_version=expected_version)
+
+
+def _apply_update_archive(archive: Path, *, app_root: Path, expected_version: str) -> dict[str, Any]:
     old_ver = read_local_app_version(app_root)
     new_ver = _archive_version(archive)
     if expected_version and new_ver != expected_version:
@@ -506,7 +782,7 @@ def spawn_restarted_app(app_root: Path = APP_ROOT) -> None:
 
 
 class UpdateManager:
-    """Check staged app archives and local dependencies, with one startup check."""
+    """Check GitHub releases, staged app archives, and local dependencies."""
 
     def __init__(
         self, *, app_root: Path = APP_ROOT,
@@ -539,6 +815,15 @@ class UpdateManager:
                 self._snapshot["checking"] = True
             try:
                 app = check_local_app_update(self._app_root)
+                github = check_github_release(app_root=self._app_root)
+                if github["update_available"] and (
+                    not app["update_available"]
+                    or parse_version(github["latest_version"]) > parse_version(app["latest_version"])
+                ):
+                    app.update(github)
+                    app["archive_name"] = f'FMPY27-v{github["latest_version"]}.zip'
+                elif not app["update_available"]:
+                    app["message"] = f'{github["message"]} {app["message"]}'
                 dependencies = self._dependency_status()
                 with self._lock:
                     self._snapshot.update({
@@ -562,7 +847,7 @@ class UpdateManager:
                 return
             self._started_once = True
             self._snapshot["checking"] = True
-        threading.Thread(target=self.check_now, daemon=True, name="fm27-local-update-check").start()
+        threading.Thread(target=self.check_now, daemon=True, name="fm27-update-check").start()
 
     def manual_install_app_update(self) -> dict[str, Any]:
         if self.status().get("restart_recommended"):
@@ -571,11 +856,16 @@ class UpdateManager:
         if not selected.get("update_available"):
             selected = self.check_now()["app"]
         if not selected["update_available"]:
-            raise ValueError("No newer local FMPY27 ZIP is available.")
-        result = apply_local_update(
-            update_folder(self._app_root) / selected["archive_name"],
-            app_root=self._app_root, expected_version=selected["latest_version"],
-        )
+            raise ValueError("No newer FMPY27 update is available.")
+        version = selected["latest_version"]
+        if download_url := selected.get("download_url"):
+            with tempfile.TemporaryDirectory(prefix="fmpy27-github-download-") as scratch:
+                archive = Path(scratch) / selected["archive_name"]
+                _download_github_update(download_url, archive)
+                result = _apply_update_archive(archive, app_root=self._app_root, expected_version=version)
+        else:
+            archive = update_folder(self._app_root) / selected["archive_name"]
+            result = apply_local_update(archive, app_root=self._app_root, expected_version=version)
         with self._lock:
             self._snapshot["restart_recommended"] = True
         return {**result, "updates": self.check_now()}

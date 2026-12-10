@@ -6,6 +6,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -46,7 +47,7 @@ class LocalUpdatesTests(unittest.TestCase):
         inventory = {"fmsave": {"installed": False}, "bepinex": {"installed": True}}
         manager = updater.UpdateManager(app_root=self.root, dependency_status=lambda: inventory.copy())
         manager.set_on_status_changed(lambda _: finished.set())
-        with patch("urllib.request.urlopen", side_effect=AssertionError("network call")):
+        with patch("urllib.request.urlopen", side_effect=URLError("offline")):
             manager.check_once_async()
             self.assertTrue(finished.wait(3))
             self.assertEqual(manager.status()["app"]["latest_version"], "1.0.21")
@@ -62,8 +63,8 @@ class LocalUpdatesTests(unittest.TestCase):
         qt.mkdir()
         (qt / "keep.whl").touch()
         manager = updater.UpdateManager(app_root=self.root)
-        manager.check_now()
-        with patch("urllib.request.urlopen", side_effect=AssertionError("network call")):
+        with patch("urllib.request.urlopen", side_effect=URLError("offline")):
+            manager.check_now()
             result = manager.manual_install_app_update()
         self.assertEqual(result["new_version"], "1.0.21")
         self.assertTrue(result["updates"]["restart_recommended"])
@@ -74,6 +75,26 @@ class LocalUpdatesTests(unittest.TestCase):
         self.assertTrue((qt / "keep.whl").is_file())
         with self.assertRaisesRegex(ValueError, "newer"):
             updater.apply_local_update(archive, app_root=self.root)
+
+    def test_startup_selects_newer_github_release_and_installs_it(self):
+        local = self.stage("local.zip", "1.0.21")
+        remote_archive = self.stage("mock-download.zip", "1.0.22")
+        payload = remote_archive.read_bytes()
+        remote_archive.unlink()
+        release = {"tag_name": "v1.0.22", "assets": [{"name": "FMPY27-v1.0.22.zip"}]}
+        finished = threading.Event()
+        manager = updater.UpdateManager(app_root=self.root)
+        manager.set_on_status_changed(lambda _: finished.set())
+        with patch.object(updater, "_fetch_json", side_effect=[release, {}, release, {}]), patch.object(
+            updater, "_download_github_update", side_effect=lambda _, path: path.write_bytes(payload),
+        ) as download:
+            manager.check_once_async()
+            self.assertTrue(finished.wait(3))
+            self.assertEqual(manager.status()["app"]["source"], "release")
+            self.assertEqual(manager.manual_install_app_update()["new_version"], "1.0.22")
+            download.assert_called_once()
+        self.assertTrue(local.exists())
+        self.assertEqual((self.root / "logic/config.json").read_text(), '{"personal": true}')
 
     def test_partial_install_is_detected_and_can_install_from_zip(self):
         (self.root / "logic/ui.py").unlink()
