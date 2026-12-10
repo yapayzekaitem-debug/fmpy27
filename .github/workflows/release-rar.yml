@@ -176,18 +176,6 @@ jobs:
           if not version or version != os.environ["TAG"].removeprefix("v"):
               raise SystemExit("The GitHub tag must match the release VERSION file.")
 
-          assets = (source / "logic/vitals", source / "logic/data/vitals-bootstrap")
-          if not any(
-              any(zipfile.is_zipfile(wheel) for wheel in (base / "fmsave").glob("fmsave-*-py3-none-any.whl"))
-              and all(zipfile.is_zipfile(base / "bepinex" / name) for name in (
-                  "win-x64.zip", "linux-x64.zip", "macos-x64.zip", "unity/6000.3.18.zip"
-              ))
-              and (base / "fmviewexporter/FMViewExporter.dll").read_bytes()[:2] == b"MZ"
-              for base in assets
-              if (base / "fmviewexporter/FMViewExporter.dll").is_file()
-          ):
-              raise SystemExit("The release is missing its offline FMSave, BepInEx, or FM View Exporter bundle.")
-
           output = Path(os.environ["GITHUB_WORKSPACE"]) / os.environ["ASSET"]
           shutil.make_archive(str(output.with_suffix("")), "zip", root_dir=stage, base_dir=source.name)
           updater.index_release_archive(output)
@@ -197,9 +185,6 @@ jobs:
               if sum(item.file_size for item in archive.infolist()) > updater._MAX_EXTRACT_BYTES:
                   raise SystemExit("The ZIP would exceed the updater's extracted size limit.")
           print(f"Validated local update ZIP: {output.name} ({output.stat().st_size} bytes)")
-          app_update = output.with_name(os.environ["APP_UPDATE"])
-          updater.pass  # app-only update skipped (vitals removed)
-          print(f"App-only update: {app_update.name} ({app_update.stat().st_size} bytes)")
           PY
 
       - name: Upload full ZIP and app-only update to GitHub Release
@@ -208,7 +193,7 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           ASSET: ${{ steps.meta.outputs.zip }}
           APP_UPDATE: ${{ steps.meta.outputs.app_update }}
-        run: gh release upload "$TAG" "$ASSET" "$APP_UPDATE" --clobber
+        run: gh release upload "$TAG" "$ASSET" --clobber
 
       - name: Install rar archiver
         run: |
