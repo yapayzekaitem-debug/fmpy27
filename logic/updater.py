@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,14 @@ GITHUB_REPO = "yapayzekaitem-debug/fmpy27"
 _HTTP_TIMEOUT_S = 4.0
 _MAX_ZIP_BYTES = 120 * 1024 * 1024
 _MAX_EXTRACT_BYTES = 512 * 1024 * 1024
+_APP_UPDATE_SUFFIX = ".app-update"
+_RELEASE_INDEX = b"FMPY27 release file SHA-256\n"
+_GITHUB_DOWNLOAD_HOSTS = frozenset({
+    "github.com", "api.github.com", "codeload.github.com",
+    "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+})
+_APP_UPDATE_MANIFEST = b"FMPY27 offline bundle SHA-256\n"
+_BUNDLE_LAYOUTS = (Path("logic/vitals"), Path("logic/data/vitals-bootstrap"))
 _SYNC_LOGIC_DIRS = ("qt_ui", "data", "guide", "views", "tests", "vitals")
 _PRESERVE_MERGE_DIRS = ("exports", "exported_weighings", "logic/profiles", "logic/quick_filters")
 _NEVER_TOUCH_ROOT_NAMES = frozenset({".git", "__pycache__"})
@@ -166,6 +175,7 @@ def check_github_release(
     rel_notes = ""
     rel_url = releases_url
     rel_zip = ""
+    rel_app_update = ""
     rel_404 = False
     http_err_code: int | None = None
 
@@ -181,7 +191,11 @@ def check_github_release(
         rel_url = str(rdata.get("html_url") or releases_url)
         if rel_ver:
             archive_name = f"FMPY27-v{rel_ver}.zip"
-            if any(asset.get("name") == archive_name for asset in rdata.get("assets", [])):
+            app_update_name = f"FMPY27-v{rel_ver}{_APP_UPDATE_SUFFIX}"
+            asset_names = {asset.get("name") for asset in rdata.get("assets", [])}
+            if app_update_name in asset_names:
+                rel_app_update = f"{repo_url}/releases/download/{tag}/{app_update_name}"
+            if archive_name in asset_names:
                 rel_zip = f"{repo_url}/releases/download/{tag}/{archive_name}"
             else:
                 rel_zip = f"https://api.github.com/repos/{clean_repo}/zipball/{tag}"
@@ -323,6 +337,7 @@ def check_github_release(
             "update_available": True,
             "source": "release",
             "download_url": rel_zip,
+            "app_update_url": rel_app_update,
             "target_sha": branch_sha if (branch_ver == rel_ver) else "",
             "release_url": rel_url,
             "release_name": rel_name or f"v{rel_ver}",
@@ -349,14 +364,168 @@ def check_github_release(
     }
 
 
+def _offline_bundle_root(app_root: Path) -> Path:
+    installed, bootstrap = (app_root / path for path in _BUNDLE_LAYOUTS)
+    if (installed / "fmsave").is_dir() or not bootstrap.is_dir():
+        return installed
+    return bootstrap
+
+
+def _offline_bundle_hashes(root: Path) -> dict[str, str]:
+    hashes = {}
+    for folder, dirs, files in os.walk(root):
+        directory = Path(folder)
+        if directory == root:
+            dirs[:] = [name for name in dirs if name not in {"updates", "qt"}]
+        for name in files:
+            path = directory / name
+            with path.open("rb") as stream:
+                hashes[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashes
+
+
+def build_app_update_archive(source: Path, output: Path) -> None:
+    """Package app files with checksums for the offline setup files they require."""
+    hashes = _offline_bundle_hashes(_offline_bundle_root(source))
+    if not hashes:
+        raise ValueError("An app-only update requires a complete source bundle.")
+    manifest = _APP_UPDATE_MANIFEST + json.dumps(hashes, sort_keys=True).encode("utf-8")
+    if len(manifest) > zipfile.ZIP_MAX_COMMENT:
+        raise ValueError("The offline bundle manifest exceeds the ZIP comment limit.")
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for folder, dirs, files in os.walk(source):
+            directory = Path(folder)
+            dirs[:] = [name for name in dirs if (directory / name).relative_to(source) not in _BUNDLE_LAYOUTS]
+            for name in files:
+                path = directory / name
+                archive.write(path, path.relative_to(source.parent).as_posix())
+        archive.comment = manifest
+
+
+def _app_update_matches_bundle(archive: Path, app_root: Path, version: str) -> bool:
+    if _archive_version(archive) != version:
+        return False
+    with zipfile.ZipFile(archive) as package:
+        comment = package.comment
+    if not comment.startswith(_APP_UPDATE_MANIFEST):
+        return False
+    hashes = json.loads(comment[len(_APP_UPDATE_MANIFEST):])
+    return bool(hashes and hashes == _offline_bundle_hashes(_offline_bundle_root(app_root)))
+
+
+def index_release_archive(archive_path: Any) -> None:
+    """Record the content hash of each ZIP member for selective GitHub downloads."""
+    with zipfile.ZipFile(archive_path, "a") as package:
+        hashes = {}
+        for info in package.infolist():
+            if not info.is_dir():
+                with package.open(info) as stream:
+                    hashes[info.filename] = hashlib.file_digest(stream, "sha256").hexdigest()
+        manifest = _RELEASE_INDEX + json.dumps(hashes, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        if len(manifest) <= zipfile.ZIP_MAX_COMMENT:
+            package.comment = manifest
+
+
+class _GitHubZipRanges:
+    """Read ZIP metadata and selected ZIP members using HTTP byte ranges."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.position = 0
+        self.size = 0
+        self.window_offset, self.window = self._range("-65557")
+        if self.window_offset + len(self.window) != self.size:
+            raise ValueError("GitHub returned an incomplete ZIP tail.")
+        self.tail_offset, self.tail = self.window_offset, self.window
+
+    def _range(self, span: str) -> tuple[int, bytes]:
+        request = urllib.request.Request(self.url, headers={
+            "User-Agent": _user_agent(), "Range": f"bytes={span}", "Accept-Encoding": "identity",
+        })
+        with urllib.request.urlopen(request, timeout=30) as response:
+            target = urlsplit(response.geturl())
+            if target.scheme != "https" or target.hostname not in _GITHUB_DOWNLOAD_HOSTS:
+                raise ValueError("GitHub returned an unexpected update download location.")
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+            if response.status != 206 or not match:
+                raise ValueError("The GitHub ZIP does not support selective downloads.")
+            start, end, size = map(int, match.groups())
+            if not 0 <= start <= end < size <= _MAX_ZIP_BYTES or (self.size and self.size != size):
+                raise ValueError("The GitHub ZIP changed during the download.")
+            if (span.startswith("-") and start != max(0, size - int(span[1:]))) or (
+                not span.startswith("-") and span != f"{start}-{end}"
+            ):
+                raise ValueError("GitHub returned unexpected ZIP bytes.")
+            body = response.read(end - start + 2)
+            if len(body) != end - start + 1:
+                raise ValueError("GitHub returned an incomplete ZIP range.")
+            self.size = size
+            return start, body
+
+    def tell(self) -> int:
+        return self.position
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        origin = {0: 0, 1: self.position, 2: self.size}[whence]
+        self.position = origin + offset
+        if self.position < 0:
+            raise OSError("Negative ZIP seek.")
+        return self.position
+
+    def read(self, size: int = -1) -> bytes:
+        start = self.position
+        end = self.size if size < 0 else min(self.size, start + size)
+        if end <= start:
+            return b""
+        self.position = end
+        for offset, data in ((self.window_offset, self.window), (self.tail_offset, self.tail)):
+            if offset <= start and end <= offset + len(data):
+                return data[start - offset:end - offset]
+        return self._range(f"{start}-{end - 1}")[1]
+
+    def prefetch_member(self, info: zipfile.ZipInfo) -> None:
+        start = info.header_offset
+        self.seek(start)
+        header = self.read(30)
+        if len(header) != 30 or header[:4] != b"PK\x03\x04":
+            raise zipfile.BadZipFile("Invalid ZIP member header.")
+        extra = int.from_bytes(header[-4:-2], "little") + int.from_bytes(header[-2:], "little")
+        end = start + 30 + extra + info.compress_size
+        if end > self.size:
+            raise zipfile.BadZipFile("Incomplete ZIP member.")
+        self.window_offset, self.window = self._range(f"{start}-{end - 1}")
+        self.seek(start)
+
+
+def _reusable_file(app_root: Path, member_name: str, digest: str, size: int) -> bytes | None:
+    # Release archives use FMPY27/ as the top-level directory.
+    root, slash, path = member_name.partition("/")
+    if root != "FMPY27" or not slash:
+        return None
+    relative = Path(path)
+    local = app_root / relative
+    bootstrap = _BUNDLE_LAYOUTS[1]
+    if relative.is_relative_to(bootstrap):
+        installed = app_root / _BUNDLE_LAYOUTS[0] / relative.relative_to(bootstrap)
+        if installed.is_file():
+            local = installed
+    try:
+        if not local.resolve().is_relative_to(app_root.resolve()) or local.stat().st_size != size:
+            return None
+        data = local.read_bytes()
+    except OSError:
+        return None
+    return data if hashlib.sha256(data).hexdigest() == digest else None
+
+
 def _download_github_update(url: str, archive: Path) -> None:
     request = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
     with urllib.request.urlopen(request, timeout=60) as response, archive.open("wb") as out:
         target = urlsplit(response.geturl())
-        if target.scheme != "https" or target.hostname not in {
-            "github.com", "api.github.com", "codeload.github.com",
-            "release-assets.githubusercontent.com", "objects.githubusercontent.com",
-        }:
+        if target.scheme != "https" or target.hostname not in _GITHUB_DOWNLOAD_HOSTS:
             raise ValueError("GitHub returned an unexpected update download location.")
         size = 0
         while chunk := response.read(65536):
@@ -366,11 +535,20 @@ def _download_github_update(url: str, archive: Path) -> None:
             out.write(chunk)
 
 
-def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
+def _safe_extract_zip(
+    zip_path: Path | _GitHubZipRanges, dest_dir: Path, *, reuse_app_root: Path | None = None,
+) -> Path:
     """Safely extract a local update ZIP (preventing zip-slip and zip bombs) and return its root folder."""
     dest_resolved = dest_dir.resolve()
     total_written = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
+        hashes = {}
+        if reuse_app_root is not None:
+            if not zf.comment.startswith(_RELEASE_INDEX):
+                raise ValueError("The release has no selective download index.")
+            hashes = json.loads(zf.comment[len(_RELEASE_INDEX):])
+            if not isinstance(hashes, dict) or set(hashes) != {i.filename for i in zf.infolist() if not i.is_dir()}:
+                raise ValueError("The release index does not match its ZIP.")
         for info in zf.infolist():
             name = info.filename.replace("\\", "/")
             if not name or name.startswith("/") or ".." in Path(name).parts:
@@ -384,16 +562,26 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
             else:
+                total_written += info.file_size
+                if total_written > _MAX_EXTRACT_BYTES:
+                    raise RuntimeError("Update archive exceeds maximum safe extracted size limit.")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src, open(target, "wb") as dst:
-                    while True:
-                        chunk = src.read(65536)
-                        if not chunk:
-                            break
-                        total_written += len(chunk)
-                        if total_written > _MAX_EXTRACT_BYTES:
-                            raise RuntimeError("Update archive exceeds maximum safe extracted size limit.")
-                        dst.write(chunk)
+                digest = hashes.get(info.filename)
+                if reuse_app_root is not None:
+                    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        raise ValueError("Invalid release file checksum.")
+                    existing = _reusable_file(reuse_app_root, name, digest, info.file_size)
+                    if existing is not None:
+                        target.write_bytes(existing)
+                        continue
+                if isinstance(zip_path, _GitHubZipRanges):
+                    zip_path.prefetch_member(info)
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=65536)
+                if digest is not None:
+                    with target.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                            raise ValueError(f"Release file checksum mismatch: {name}")
 
     entries = [p for p in dest_resolved.iterdir() if p.is_dir()]
     if len(entries) == 1 and (entries[0] / "app.py").is_file():
@@ -515,76 +703,89 @@ def apply_local_update(archive: Path, *, app_root: Path = APP_ROOT, expected_ver
     return _apply_update_archive(archive, app_root=app_root, expected_version=expected_version)
 
 
-def _apply_update_archive(archive: Path, *, app_root: Path, expected_version: str) -> dict[str, Any]:
-    old_ver = read_local_app_version(app_root)
+def _apply_update_archive(
+    archive: Path, *, app_root: Path, expected_version: str, app_only: bool = False,
+) -> dict[str, Any]:
     new_ver = _archive_version(archive)
     if expected_version and new_ver != expected_version:
         raise ValueError("The staged update has changed. Check again before installing.")
+    with zipfile.ZipFile(archive) as package:
+        if package.comment.startswith(_APP_UPDATE_MANIFEST) and not app_only:
+            raise ValueError("Use Check for Updates for an app-only download, or stage the full release ZIP.")
+    with tempfile.TemporaryDirectory(prefix="fmpy27-local-update-") as scratch:
+        src_root = _safe_extract_zip(archive, Path(scratch))
+        return _apply_update_source(src_root, app_root=app_root, new_ver=new_ver, app_only=app_only)
+
+
+def _apply_update_source(
+    src_root: Path, *, app_root: Path, new_ver: str, app_only: bool = False,
+) -> dict[str, Any]:
+    old_ver = read_local_app_version(app_root)
     current_installed = (app_root / "app.py").is_file() and (app_root / "logic/ui.py").is_file()
     if current_installed and parse_version(new_ver) <= parse_version(old_ver):
         raise ValueError("The local ZIP must have a newer FMPY27 version.")
-    with tempfile.TemporaryDirectory(prefix="fmpy27-local-update-") as scratch:
-        src_root = _safe_extract_zip(archive, Path(scratch))
-        src_logic = src_root / "logic"
-        if read_local_app_version(src_root) != new_ver or not (src_logic / "ui.py").is_file():
-            raise ValueError("The local update archive is incomplete or changed while being read.")
-        dst_logic = app_root / "logic"
-        dst_logic.mkdir(parents=True, exist_ok=True)
-        files_updated = 0
+    src_logic = src_root / "logic"
+    if app_only and any((src_root / path).exists() for path in _BUNDLE_LAYOUTS):
+        raise ValueError("An app-only update cannot replace the offline bundle.")
+    if read_local_app_version(src_root) != new_ver or not (src_logic / "ui.py").is_file():
+        raise ValueError("The local update archive is incomplete or changed while being read.")
+    dst_logic = app_root / "logic"
+    dst_logic.mkdir(parents=True, exist_ok=True)
+    files_updated = 0
 
-        # 1. Sync root files (app.py, VERSION, README.md, etc.) — never touch hidden dirs/files like .git
-        for item in src_root.iterdir():
-            if item.name == "VERSION" or item.name in _NEVER_TOUCH_ROOT_NAMES or item.name.startswith("."):
-                continue
-            if item.is_file():
-                _atomic_copy_file(item, app_root / item.name)
-                files_updated += 1
+    # 1. Sync root files (app.py, VERSION, README.md, etc.) — never touch hidden dirs/files like .git
+    for item in src_root.iterdir():
+        if item.name == "VERSION" or item.name in _NEVER_TOUCH_ROOT_NAMES or item.name.startswith("."):
+            continue
+        if item.is_file():
+            _atomic_copy_file(item, app_root / item.name)
+            files_updated += 1
 
-        # 2. Sync direct files in logic/ (*.py, requirements.txt, README.md) and prune obsolete .py files
-        new_logic_py: set[str] = set()
-        for item in src_logic.iterdir():
-            if item.name in _NEVER_TOUCH_LOGIC_NAMES or item.name.startswith("."):
-                continue
-            if item.is_file():
-                if item.suffix == ".py":
-                    new_logic_py.add(item.name)
-                _atomic_copy_file(item, dst_logic / item.name)
-                files_updated += 1
-        for existing in dst_logic.iterdir():
-            if existing.is_file() and existing.suffix == ".py" and existing.name not in new_logic_py:
-                try:
-                    existing.unlink()
-                except OSError:
-                    pass
+    # 2. Sync direct files in logic/ (*.py, requirements.txt, README.md) and prune obsolete .py files
+    new_logic_py: set[str] = set()
+    for item in src_logic.iterdir():
+        if item.name in _NEVER_TOUCH_LOGIC_NAMES or item.name.startswith("."):
+            continue
+        if item.is_file():
+            if item.suffix == ".py":
+                new_logic_py.add(item.name)
+            _atomic_copy_file(item, dst_logic / item.name)
+            files_updated += 1
+    for existing in dst_logic.iterdir():
+        if existing.is_file() and existing.suffix == ".py" and existing.name not in new_logic_py:
+            try:
+                existing.unlink()
+            except OSError:
+                pass
 
-        # 3. Mirror strictly app-owned subdirectories inside logic/ (and prune deleted files)
-        for sub in _SYNC_LOGIC_DIRS:
-            src_sub = src_logic / sub
-            dst_sub = dst_logic / sub
-            if sub == "vitals" and not src_sub.is_dir():
-                src_sub = src_logic / "data" / "vitals-bootstrap"
-            if src_sub.is_dir():
-                keep = {"data": ("vitals-bootstrap",), "vitals": ("updates", "qt")}.get(sub, ())
-                files_updated += _sync_managed_tree(src_sub, dst_sub, keep=keep)
+    # 3. Mirror strictly app-owned subdirectories inside logic/ (and prune deleted files)
+    for sub in _SYNC_LOGIC_DIRS:
+        src_sub = src_logic / sub
+        dst_sub = dst_logic / sub
+        if sub == "vitals" and not src_sub.is_dir():
+            src_sub = src_logic / "data" / "vitals-bootstrap"
+        if src_sub.is_dir():
+            keep = {"data": ("vitals-bootstrap",), "vitals": ("updates", "qt")}.get(sub, ())
+            files_updated += _sync_managed_tree(src_sub, dst_sub, keep=keep)
 
-        # Sync or remove logic/ui/ matching upstream cleanly
-        src_webui = src_logic / "ui"
-        dst_webui = dst_logic / "ui"
-        if src_webui.is_dir():
-            files_updated += _sync_managed_tree(src_webui, dst_webui)
-        elif dst_webui.is_dir():
-            shutil.rmtree(dst_webui, ignore_errors=True)
+    # Sync or remove logic/ui/ matching upstream cleanly
+    src_webui = src_logic / "ui"
+    dst_webui = dst_logic / "ui"
+    if src_webui.is_dir():
+        files_updated += _sync_managed_tree(src_webui, dst_webui)
+    elif dst_webui.is_dir():
+        shutil.rmtree(dst_webui, ignore_errors=True)
 
-        # 4. Preserve user folders — only add missing bundled defaults
-        for rel_merge in _PRESERVE_MERGE_DIRS:
-            files_updated += _merge_missing_tree(src_root / rel_merge, app_root / rel_merge)
+    # 4. Preserve user folders — only add missing bundled defaults
+    for rel_merge in _PRESERVE_MERGE_DIRS:
+        files_updated += _merge_missing_tree(src_root / rel_merge, app_root / rel_merge)
 
-        # 5. Clean any stray __pycache__ inside app_root/logic (never touching .venv)
-        for pyc in (app_root / "__pycache__", dst_logic / "__pycache__"):
-            if pyc.is_dir():
-                shutil.rmtree(pyc, ignore_errors=True)
+    # 5. Clean any stray __pycache__ inside app_root/logic (never touching .venv)
+    for pyc in (app_root / "__pycache__", dst_logic / "__pycache__"):
+        if pyc.is_dir():
+            shutil.rmtree(pyc, ignore_errors=True)
 
-        _atomic_copy_file(src_root / "VERSION", app_root / "VERSION")
+    _atomic_copy_file(src_root / "VERSION", app_root / "VERSION")
     return {
         "ok": True, "old_version": old_ver, "new_version": new_ver,
         "files_updated": files_updated + 1, "restart_recommended": True,
@@ -825,12 +1026,14 @@ class UpdateManager:
                 elif not app["update_available"]:
                     app["message"] = f'{github["message"]} {app["message"]}'
                 dependencies = self._dependency_status()
+                update_count = int(app["update_available"]) + int(bool(
+                    dependencies.get("exporter", {}).get("update_available")
+                ))
                 with self._lock:
                     self._snapshot.update({
                         "checked": True, "checked_at": int(time.time()),
-                        "has_updates": app["update_available"],
-                        "update_count": int(app["update_available"]),
-                        "app": app, "dependencies": dependencies,
+                        "has_updates": bool(update_count), "update_count": update_count,
+                        "app": app, "dependencies": dependencies, "github_status": github["status"],
                     })
             finally:
                 with self._lock:
@@ -860,9 +1063,33 @@ class UpdateManager:
         version = selected["latest_version"]
         if download_url := selected.get("download_url"):
             with tempfile.TemporaryDirectory(prefix="fmpy27-github-download-") as scratch:
-                archive = Path(scratch) / selected["archive_name"]
-                _download_github_update(download_url, archive)
-                result = _apply_update_archive(archive, app_root=self._app_root, expected_version=version)
+                prepared = None
+                if selected.get("installed") and selected.get("source") == "release":
+                    try:
+                        prepared = _safe_extract_zip(
+                            _GitHubZipRanges(download_url), Path(scratch) / "selective", reuse_app_root=self._app_root,
+                        )
+                        if read_local_app_version(prepared) != version or not (prepared / "logic/ui.py").is_file():
+                            prepared = None
+                    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+                        pass
+                if prepared is not None:
+                    result = _apply_update_source(prepared, app_root=self._app_root, new_ver=version)
+                else:
+                    archive = Path(scratch) / selected["archive_name"]
+                    candidate = Path(scratch) / "app-only.zip"
+                    if selected.get("installed") and (app_update_url := selected.get("app_update_url")):
+                        try:
+                            _download_github_update(app_update_url, candidate)
+                            if _app_update_matches_bundle(candidate, self._app_root, version):
+                                archive = candidate
+                        except (OSError, ValueError, zipfile.BadZipFile):
+                            pass
+                    if archive != candidate:
+                        _download_github_update(download_url, archive)
+                    result = _apply_update_archive(
+                        archive, app_root=self._app_root, expected_version=version, app_only=archive == candidate,
+                    )
         else:
             archive = update_folder(self._app_root) / selected["archive_name"]
             result = apply_local_update(archive, app_root=self._app_root, expected_version=version)

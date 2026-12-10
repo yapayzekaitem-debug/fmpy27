@@ -1,10 +1,12 @@
 # FMPY27 local updates
 
-FMPY27 updates recognized older FM View Exporter DLLs when it opens. A locked DLL is retried at the next launch.
+FMPY27 shows an update for recognized older FM View Exporter DLLs. Close Football Manager and select **Update FM View Exporter** in **Updates**. FMPY27 shows progress and reports the result before you reopen the game.
 
 FMPY27 checks GitHub and the local update folder when it opens. **Check for Updates** runs the same check. The app offers the newest version and asks before installing it. FMSave, BepInEx, and FM View Exporter still install from bundled files.
 
 ## Install or update FMPY27
+
+GitHub updates reuse local files that match the release checksums and download only missing or changed files when the release server supports byte ranges. When selective downloads are unavailable, the updater can use an app-only download if the offline setup files match. Complete ZIPs remain available for fresh installations and as a fallback.
 
 If you already installed v1.0.20, download the v1.0.21 ZIP and install it once using the local instructions below. After you restart, GitHub update detection resumes.
 

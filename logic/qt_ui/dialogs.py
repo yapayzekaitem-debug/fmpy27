@@ -1,6 +1,8 @@
 # language: Python 3.11+, file: logic/qt_ui/dialogs.py, target: Native Qt6 dialogs for MultiSelect, Quick & Advanced Filters (with Quick Filter Filters), Edit Columns, Configs Manager, 3-Step Setup Wizard (with Step 2 auto-install UID view + logic/views), and Updates
 from __future__ import annotations
 
+import threading
+
 import copy
 import html as _html
 import math
@@ -6713,6 +6715,7 @@ class _UpdateTaskWorker(QThread):
 
 class UpdatesDialog(QDialog):
     restartRequested = Signal()
+    _exporter_progress = Signal(str, bool)
 
     def __init__(self, state: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -6720,6 +6723,9 @@ class UpdatesDialog(QDialog):
         self.resize(580, 300)
         self.state = state
         self._worker: _UpdateTaskWorker | None = None
+        self._cancel_exporter_wait: threading.Event | None = None
+        self._waiting_for_game = False
+        self._exporter_progress.connect(self._show_exporter_progress)
 
         layout = QVBoxLayout(self)
         self.app_status = QLabel(self)
@@ -6745,31 +6751,37 @@ class UpdatesDialog(QDialog):
         self.exporter_status.setWordWrap(True)
         layout.addWidget(self.exporter_status)
         self.btn_exporter = QPushButton("Install Missing Exporter Components", self)
-        self.btn_exporter.clicked.connect(
-            lambda: self._run_bg("install_exporter", "Installing bundled exporter…", self.state.install_local_exporter)
-        )
+        self.btn_exporter.clicked.connect(self._install_exporter)
         layout.addWidget(self.btn_exporter)
 
         self.lbl_status = QLabel(self)
         self.lbl_status.setWordWrap(True)
         layout.addWidget(self.lbl_status)
+        self.progress = QProgressBar(self)
+        self.progress.setRange(0, 0)
+        self.progress.hide()
+        layout.addWidget(self.progress)
         footer = QHBoxLayout()
         self.btn_check = QPushButton("Check for Updates", self)
         self.btn_check.clicked.connect(lambda: self._run_bg("check", "Checking GitHub and local files…", self.state.check_updates_now))
         self.btn_restart = QPushButton("Restart FMPY27", self)
         self.btn_restart.clicked.connect(self.restartRequested.emit)
-        close = QPushButton("Close", self)
-        close.clicked.connect(self.accept)
+        self.btn_close = QPushButton("Close", self)
+        self.btn_close.clicked.connect(self._close_or_cancel)
         footer.addWidget(self.btn_check)
         footer.addStretch()
         footer.addWidget(self.btn_restart)
-        footer.addWidget(close)
+        footer.addWidget(self.btn_close)
         layout.addLayout(footer)
 
         current = self.state.updates_status()
         self._render(current)
         if not current.get("checked") and not current.get("checking"):
-            self._run_bg("check", "Checking local files…", self.state.check_updates_now)
+            self._run_bg("check", "Checking GitHub and local files…", self.state.check_updates_now)
+
+    def refresh_snapshot(self, snapshot: dict[str, Any]) -> None:
+        if self._worker is None:
+            self._render(snapshot)
 
     def _render(self, snapshot: dict[str, Any]) -> None:
         app = snapshot.get("app", {})
@@ -6792,17 +6804,29 @@ class UpdatesDialog(QDialog):
         bepinex = dependencies.get("bepinex", {})
         exporter = dependencies.get("exporter", {})
         missing = bool(exporter) and not (bepinex.get("installed") and exporter.get("installed"))
-        self.exporter_status.setVisible(missing)
-        self.btn_exporter.setVisible(missing)
-        if missing:
-            self.exporter_status.setText("FM View Exporter is missing." if bepinex.get("installed") else "BepInEx is missing.")
-            self.btn_exporter.setEnabled(bool(exporter.get("can_install")))
+        outdated = bool(exporter.get("update_available"))
+        self.exporter_status.setVisible(missing or outdated)
+        self.btn_exporter.setVisible(missing or outdated)
+        self.btn_exporter.setEnabled(bool(exporter.get("can_install")))
+        if outdated:
+            version = exporter.get("bundled_version", "")
+            self.exporter_status.setText(f"FM View Exporter {version} is ready. Close Football Manager before updating.")
+            self.btn_exporter.setText("Update FM View Exporter")
+        elif missing:
+            message = "FM View Exporter is missing." if bepinex.get("installed") else "BepInEx is missing."
             if not exporter.get("can_install"):
-                self.exporter_status.setText(self.exporter_status.text() + " Select the FM27 folder in Setup and check the local bundle.")
+                message += " Select the FM27 folder in Setup and check the local bundle."
+            self.exporter_status.setText(message)
+            self.btn_exporter.setText("Install Missing Exporter Components")
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
-        for button in (self.btn_check, self.btn_install_app, self.btn_fmsave, self.btn_exporter, self.btn_restart):
+        for button in (self.btn_check, self.btn_install_app, self.btn_fmsave, self.btn_exporter, self.btn_restart, self.btn_close):
             button.setEnabled(not busy)
+        self.progress.setVisible(busy)
+        if not busy:
+            self._waiting_for_game = False
+            self._cancel_exporter_wait = None
+            self.btn_close.setText("Close")
         self.lbl_status.setText(message)
 
     def _run_bg(self, task: str, message: str, work: Any) -> None:
@@ -6821,15 +6845,58 @@ class UpdatesDialog(QDialog):
         messages = {
             "install_app": "Update installed. Restart FMPY27 to load it.",
             "install_fmsave": "FMSave installed from local files.",
-            "install_exporter": "Exporter setup complete. Restart FM27 to load it.",
+            "install_exporter": "FM View Exporter is ready. You can open Football Manager now.",
         }
+        snapshot = result.get("updates", result)
+        if result.get("cancelled"):
+            messages[task] = "Exporter update cancelled."
+        if task == "check":
+            if snapshot.get("has_updates"):
+                messages["check"] = "Check complete. Updates are available."
+            elif snapshot.get("github_status") == "up_to_date":
+                messages["check"] = "Check complete. You’re up to date."
+            else:
+                messages["check"] = "Local check complete. See the GitHub status above."
         self._set_busy(False, messages.get(task, ""))
-        self._render(result.get("updates", result))
+        self._render(snapshot)
 
     def _failed(self, task: str, error: str) -> None:
         self._worker = None
         self._set_busy(False, error)
         self._render(self.state.updates_status())
+
+    def _install_exporter(self) -> None:
+        exporter = self.state.updates_status().get("dependencies", {}).get("exporter", {})
+        if exporter.get("update_available"):
+            cancel = threading.Event()
+            self._cancel_exporter_wait = cancel
+            self._run_bg(
+                "install_exporter", "Checking whether Football Manager is open…",
+                lambda: self.state.install_local_exporter(on_progress=self._exporter_progress.emit, cancel_wait=cancel),
+            )
+        else:
+            self._run_bg("install_exporter", "Installing FM View Exporter…", self.state.install_local_exporter)
+
+    def _show_exporter_progress(self, message: str, waiting: bool) -> None:
+        if self._worker is not None:
+            self._waiting_for_game = waiting
+            self.btn_close.setText("Cancel" if waiting else "Close")
+            self.btn_close.setEnabled(waiting)
+            self.lbl_status.setText(message)
+
+    def _close_or_cancel(self) -> None:
+        if self._waiting_for_game and self._cancel_exporter_wait is not None:
+            self._cancel_exporter_wait.set()
+            self.btn_close.setEnabled(False)
+            self.lbl_status.setText("Cancelling exporter update…")
+        elif self._worker is None:
+            self.accept()
+
+    def reject(self) -> None:
+        if self._waiting_for_game:
+            self._close_or_cancel()
+        elif self._worker is None:
+            super().reject()
 
     def _open_folder(self) -> None:
         try:

@@ -115,6 +115,7 @@ from setup_helper import (
     clean_path_text,
     detect_fm_game_dir,
     install_uid_view,
+    is_football_manager_running,
     normalize_fm_game_dir,
     open_folder_in_os,
     pick_folder,
@@ -122,6 +123,7 @@ from setup_helper import (
     resolve_app_path,
     resolve_exports_dir,
     resolve_games_dir,
+    upgrade_bundled_exporter,
     write_bepinex_cfg,
 )
 
@@ -1637,14 +1639,6 @@ class AnalyzerState:
     def start_startup_update_check(self) -> None:
         self._updater.check_once_async()
         self._auto_slim_venv_once_async()
-        from setup_helper import refresh_bundled_exporter
-
-        threading.Thread(
-            target=refresh_bundled_exporter,
-            args=(self.config.get("fm_game_dir"),),
-            daemon=True,
-            name="fm27-exporter-upgrade",
-        ).start()
         threading.Thread(
             target=self._run_startup_parser_compat_check_bg,
             daemon=True,
@@ -1929,9 +1923,25 @@ class AnalyzerState:
             install_missing_fmsave(Path(sys.executable), LOGIC_DIR)
         return {"updates": self._updater.check_now()}
 
-    def install_local_exporter(self) -> dict[str, Any]:
+    def install_local_exporter(
+        self, *, on_progress: Callable[[str, bool], None] | None = None,
+        cancel_wait: threading.Event | None = None,
+    ) -> dict[str, Any]:
         snapshot = self._local_dependencies()
         if snapshot["bepinex"]["installed"] and snapshot["exporter"]["installed"]:
+            if snapshot["exporter"]["update_available"]:
+                if on_progress is not None and cancel_wait is not None:
+                    if is_football_manager_running():
+                        on_progress("Save and close Football Manager. The exporter update will start when it exits.", True)
+                        while not cancel_wait.wait(2):
+                            if not is_football_manager_running():
+                                break
+                    if cancel_wait.is_set():
+                        return {"updates": self._updater.status(), "cancelled": True}
+                    on_progress("Updating FM View Exporter. Please wait…", False)
+                changed = upgrade_bundled_exporter(self.config.get("fm_game_dir"))
+                if not changed and self._local_dependencies()["exporter"]["update_available"]:
+                    raise RuntimeError("FMPY27 could not safely identify the installed exporter DLL. Check the FM27 folder in Setup.")
             return {"updates": self._updater.check_now()}
         install = self.auto_install_bepinex({})
         return {**install, "updates": self._updater.check_now()}

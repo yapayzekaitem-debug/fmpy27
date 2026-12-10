@@ -131,6 +131,7 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "zip=FMPY27-${TAG}.zip" >> "$GITHUB_OUTPUT"
+          echo "app_update=FMPY27-v${TAG#v}.app-update" >> "$GITHUB_OUTPUT"
           echo "rar=FMPY27-${TAG}.rar" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
@@ -155,11 +156,12 @@ jobs:
           rm -rf "$STAGE/FMPY27/.github" "$STAGE/FMPY27/.gitattributes"
           echo "path=$STAGE" >> "$GITHUB_OUTPUT"
 
-      - name: Build and validate the local update ZIP
+      - name: Build the full release ZIP and app-only update
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           STAGE: ${{ steps.stage.outputs.path }}
           ASSET: ${{ steps.meta.outputs.zip }}
+          APP_UPDATE: ${{ steps.meta.outputs.app_update }}
         run: |
           PYTHONPATH="$STAGE/FMPY27/logic" python3 -B - <<'PY'
           import os
@@ -189,20 +191,25 @@ jobs:
 
           output = Path(os.environ["GITHUB_WORKSPACE"]) / os.environ["ASSET"]
           shutil.make_archive(str(output.with_suffix("")), "zip", root_dir=stage, base_dir=source.name)
+          updater.index_release_archive(output)
           if updater._archive_version(output) != version:
               raise SystemExit("The update ZIP version does not match the release.")
           with zipfile.ZipFile(output) as archive:
               if sum(item.file_size for item in archive.infolist()) > updater._MAX_EXTRACT_BYTES:
                   raise SystemExit("The ZIP would exceed the updater's extracted size limit.")
           print(f"Validated local update ZIP: {output.name} ({output.stat().st_size} bytes)")
+          app_update = output.with_name(os.environ["APP_UPDATE"])
+          updater.build_app_update_archive(source, app_update)
+          print(f"App-only update: {app_update.name} ({app_update.stat().st_size} bytes)")
           PY
 
-      - name: Upload ZIP to GitHub Release
+      - name: Upload full ZIP and app-only update to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           ASSET: ${{ steps.meta.outputs.zip }}
-        run: gh release upload "$TAG" "$ASSET" --clobber
+          APP_UPDATE: ${{ steps.meta.outputs.app_update }}
+        run: gh release upload "$TAG" "$ASSET" "$APP_UPDATE" --clobber
 
       - name: Install rar archiver
         run: |

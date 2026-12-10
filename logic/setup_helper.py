@@ -808,6 +808,7 @@ def check_local_exporter(fm_game_dir: str | Path | None = None) -> dict[str, Any
                 except OSError:
                     pass
 
+    upgrade_available = bool(exporter_ready and plugin_hash in _UPGRADABLE_EXPORTER_SHA256)
     return {
         "bepinex": {
             "installed": core, "installed_build": build, "available": loader_ready,
@@ -817,8 +818,10 @@ def check_local_exporter(fm_game_dir: str | Path | None = None) -> dict[str, Any
         "exporter": {
             "installed": plugin, "available": exporter_ready,
             "bundled_version": _BUNDLED_EXPORTER_VERSION if exporter_ready else "",
-            "update_available": bool(exporter_ready and plugin_hash in _UPGRADABLE_EXPORTER_SHA256),
-            "can_install": bool(valid_game and (core or loader_ready) and exporter_ready and not (core and plugin)),
+            "update_available": upgrade_available,
+            "can_install": bool(valid_game and (core or loader_ready) and exporter_ready and (
+                upgrade_available or not (core and plugin)
+            )),
         },
     }
 
@@ -829,6 +832,28 @@ def _read_bundled_exporter() -> bytes:
     if hashlib.sha256(replacement).hexdigest() != _BUNDLED_EXPORTER_SHA256:
         raise ValueError("Bundled FM View Exporter checksum mismatch")
     return replacement
+
+
+def is_football_manager_running() -> bool:
+    try:
+        if os.name == "nt":
+            result = subprocess.run(
+                [str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tasklist.exe"),
+                 "/FI", "IMAGENAME eq fm.exe", "/FO", "CSV", "/NH"],
+                check=True, capture_output=True, text=True, errors="replace", timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return any(line.casefold().startswith('"fm.exe",') for line in result.stdout.splitlines())
+        result = subprocess.run(
+            ["ps", "-A", "-o", "comm="],
+            check=True, capture_output=True, text=True, errors="replace", timeout=5,
+        )
+        return any(
+            Path(line.strip()).name.casefold() in {"fm", "fm.exe", "football manager 27"}
+            for line in result.stdout.splitlines()
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"FMPY27 could not check whether Football Manager is running. {exc}") from exc
 
 
 def upgrade_bundled_exporter(fm_game_dir: str | Path | None = None) -> bool:
@@ -865,6 +890,8 @@ def upgrade_bundled_exporter(fm_game_dir: str | Path | None = None) -> bool:
         installed_hash = hashlib.sha256(installed).hexdigest()
         if installed_hash not in _UPGRADABLE_EXPORTER_SHA256:
             return False
+        if is_football_manager_running():
+            raise RuntimeError("Close Football Manager completely, then click Update FM View Exporter again.")
         replacement = _read_bundled_exporter()
 
         backup = destination.with_name(f"{destination.name}.fmpy27-{installed_hash[:12]}.bak")
@@ -885,7 +912,10 @@ def upgrade_bundled_exporter(fm_game_dir: str | Path | None = None) -> bool:
                 # An external installer may have updated the DLL while this copy was staged.
                 if destination.read_bytes() != installed:
                     return False
-                pending.replace(destination)
+                try:
+                    pending.replace(destination)
+                except PermissionError as exc:
+                    raise RuntimeError(f"FM View Exporter could not be replaced. Close Football Manager and retry. {exc}") from exc
             finally:
                 pending.unlink(missing_ok=True)
     return True

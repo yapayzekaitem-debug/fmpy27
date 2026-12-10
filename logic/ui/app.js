@@ -6097,8 +6097,9 @@ function renderUpdatesModal(upd) {
   const exporter = dependencies.exporter;
   const installExporter = document.getElementById("updInstallExporter");
   if (installExporter) {
-    installExporter.hidden = !exporter || (exporter.installed && dependencies.bepinex?.installed);
+    installExporter.hidden = !exporter || (!exporter.update_available && exporter.installed && dependencies.bepinex?.installed);
     installExporter.disabled = !exporter?.can_install;
+    installExporter.textContent = exporter?.update_available ? "Update FM View Exporter" : "Install Missing Exporter Components";
   }
   const restart = document.getElementById("updRestartNote");
   if (restart) restart.hidden = !upd.restart_recommended;
@@ -6126,7 +6127,7 @@ async function localUpdateAction(action) {
   const actions = ["btnCheckUpdatesNow", "updInstallApp", "updInstallFmsave", "updInstallExporter"]
     .map(id => document.getElementById(id)).filter(Boolean);
   actions.forEach(button => { button.disabled = true; });
-  if (meta) meta.textContent = "Reading local files…";
+  if (meta) meta.textContent = action === "check" ? "Checking GitHub and local files…" : "Applying update. Please wait…";
   let result = null;
   try {
     result = await api("/api/updates/" + action, {});
@@ -6135,7 +6136,9 @@ async function localUpdateAction(action) {
         install_app: "Local update applied.",
         install_fmsave: "Bundled FMSave installed.",
         install_exporter: "Exporter setup complete. Restart FM27.",
-      })[action] || "";
+      })[action] || (result.has_updates ? "Check complete. Updates are available."
+        : result.github_status === "up_to_date" ? "Check complete. You’re up to date."
+        : "Local check complete. See the GitHub status above.");
     }
   } catch (err) {
     if (meta) meta.textContent = err.message;

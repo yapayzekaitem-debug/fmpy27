@@ -617,6 +617,8 @@ class ScoutMainWindow(QMainWindow):
 
         # Event-driven once-per-launch update status hook (zero polling timers, 0% idle CPU!)
         self._startup_update_notified = False
+        self._prompted_for_exporter_update = False
+        self._updates_dialog: UpdatesDialog | None = None
         self._last_update_snap: dict[str, Any] = {}
         self._updatesChangedSignal.connect(self._on_updates_status_changed)
         if hasattr(self.state, "set_on_updates_changed"):
@@ -1505,6 +1507,12 @@ class ScoutMainWindow(QMainWindow):
             return
         self._last_update_snap = upd
         self._sync_update_indicator(upd)
+        if self._updates_dialog is not None:
+            self._updates_dialog.refresh_snapshot(upd)
+        exporter = (upd.get("dependencies") or {}).get("exporter", {})
+        if exporter.get("update_available") and not self._prompted_for_exporter_update:
+            self._prompted_for_exporter_update = True
+            QTimer.singleShot(0, self._open_updates)
         if upd.get("checked") and upd.get("has_updates") and not self._startup_update_notified:
             self._startup_update_notified = True
             self._show_startup_update_notice(upd)
@@ -1534,6 +1542,8 @@ class ScoutMainWindow(QMainWindow):
             if app_info.get("update_available"):
                 rel = app_info.get("release_name") or f"v{app_info.get('latest_version', '')}"
                 lines.append(f"• FMPY27: v{app_info.get('current_version', '')} → {rel}")
+            if (upd.get("dependencies") or {}).get("exporter", {}).get("update_available"):
+                lines.append("• FM View Exporter update available. Close Football Manager before installing.")
             for lib in upd.get("libraries") or []:
                 if lib.get("update_available"):
                     lines.append(f"• {lib.get('name')}: {lib.get('installed')} → {lib.get('latest')}")
@@ -1563,6 +1573,8 @@ class ScoutMainWindow(QMainWindow):
         if app_info.get("update_available"):
             rel = str(app_info.get("release_name") or f"v{app_info.get('latest_version', '')}").strip()
             parts.append(f"FMPY27 {rel}")
+        if (upd.get("dependencies") or {}).get("exporter", {}).get("update_available"):
+            parts.append("FM View Exporter update ready. Close Football Manager to install.")
         lib_names = [
             f"{lib.get('name')} {lib.get('latest')}"
             for lib in (upd.get("libraries") or [])
@@ -3504,12 +3516,16 @@ class ScoutMainWindow(QMainWindow):
             self._show_toast("Setup paths saved — choose a .fm save to load")
 
     def _open_updates(self) -> None:
+        if self._updates_dialog is not None:
+            return
         self.update_banner.dismiss()
         dlg = UpdatesDialog(self.state, self)
+        self._updates_dialog = dlg
         dlg.restartRequested.connect(self._restart_app_now)
         try:
             dlg.exec()
         finally:
+            self._updates_dialog = None
             self._dispose_dialog(dlg)
         self._sync_update_indicator(self.state.updates_status())
 
