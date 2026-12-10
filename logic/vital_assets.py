@@ -1,4 +1,4 @@
-"""Local dependency assets shipped with FMPY27."""
+﻿"""Local dependency assets shipped with FMPY27."""
 
 from __future__ import annotations
 
@@ -75,9 +75,17 @@ def offline_fmsave_install_command(python: Path, logic_dir: Path) -> list[str]:
             "--disable-pip-version-check", "--no-index", "--no-cache-dir",
             "--only-binary=:all:", "--find-links", str(wheels), f"fmsave=={version}",
         ]
+    import tempfile, urllib.request
+    base_url = "https://raw.githubusercontent.com/yapayzekaitem-debug/fmpy27/18aca40/logic/data/vitals-bootstrap/fmsave"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="fmpy27-fmsave-"))
+    whl = "fmsave-0.18.1-py3-none-any.whl"
+    req = urllib.request.Request(f"{base_url}/{whl}", headers={"User-Agent": "FMPY27"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        (tmp_dir / whl).write_bytes(r.read())
     return [
         str(python), "-B", "-m", "pip", "--isolated", "install",
-        "--disable-pip-version-check", "--no-cache-dir", "fmsave>=0.18.1",
+        "--disable-pip-version-check", "--no-index", "--no-cache-dir",
+        "--only-binary=:all:", "--find-links", str(tmp_dir), "fmsave==0.18.1",
     ]
 
 

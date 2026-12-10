@@ -1,4 +1,4 @@
-# language: Python 3.11+, file: logic/setup_helper.py, target: Cross-platform OS path detection, BepInEx FM View Exporter config, and tutorial video helper
+﻿# language: Python 3.11+, file: logic/setup_helper.py, target: Cross-platform OS path detection, BepInEx FM View Exporter config, and tutorial video helper
 from __future__ import annotations
 
 import hashlib
@@ -52,7 +52,7 @@ _BUNDLED_BEPINEX_URLS = {
     "linux-x64": "https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-linux-x64-6.0.0-be.755%2B3fab71a.zip",
     "macos-x64": "https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-macos-x64-6.0.0-be.755%2B3fab71a.zip",
 }
-_BUNDLED_EXPORTER_URL = "https://raw.githubusercontent.com/yapayzekaitem-debug/fmpy27/main/logic/data/vitals-bootstrap/fmviewexporter/FMViewExporter.dll"
+_BUNDLED_EXPORTER_URL = "https://raw.githubusercontent.com/yapayzekaitem-debug/fmpy27/18aca40/logic/data/vitals-bootstrap/fmviewexporter/FMViewExporter.dll"
 _BUNDLED_UNITY_LIBS_URL = "https://unity.bepinex.dev/libraries/6000.3.18.zip"
 _BUNDLED_UNITY_LIBS_SHA256 = "e84bedd41486a682cf3482e7dd029eca950f733b0f193c7d4581eab875adcc9e"
 FACE_EXTS = (".png", ".webp", ".jpg", ".jpeg")
@@ -257,7 +257,7 @@ class FacepackResolver:
                     continue
                 for rel_from, uid_str in _FACE_CFG_RE.findall(txt):
                     rel_clean = rel_from.replace("\\", "/").lstrip("/")
-                    # Skip identity root mappings (<uid> / r-<uid>) — _probe_direct already resolves them in O(1) with 0 RAM!
+                    # Skip identity root mappings (<uid> / r-<uid>) â€” _probe_direct already resolves them in O(1) with 0 RAM!
                     if not prefix and (rel_clean == uid_str or rel_clean == f"r-{uid_str}"):
                         continue
                     parts = rel_clean.split("/")
@@ -1007,7 +1007,7 @@ def _safe_extract_zip_bytes(
             extracted += 1
             if on_progress is not None and total_files > 0 and (extracted == total_files or extracted % 15 == 0):
                 pct = 78 + int(round((extracted / float(total_files)) * 14))
-                on_progress(f"Extracting BepInEx & FMViewExporter ({extracted}/{total_files} files)…", pct)
+                on_progress(f"Extracting BepInEx & FMViewExporter ({extracted}/{total_files} files)â€¦", pct)
         return extracted
 
 
@@ -1038,7 +1038,7 @@ def auto_install_bepinex(
     windows_game = _windows_game_runtime(fm_game_dir, key)
     root = _loader_root(fm_game_dir, key)
     has_core = has_bepinex_core(root)
-    _emit("Checking bundled FM View Exporter…", 8)
+    _emit("Checking bundled FM View Exporterâ€¦", 8)
     plugin_target = root / BEPINEX_PLUGIN_REL
     if not has_fmviewexporter_plugin(root):
         replacement = _read_bundled_exporter()
@@ -1056,13 +1056,13 @@ def auto_install_bepinex(
             if hashlib.sha256(zip_bytes).hexdigest() != _BUNDLED_BEPINEX_SHA256[archive_key]:
                 raise ValueError(f"Bundled BepInEx checksum mismatch: {archive.name}")
         else:
-            _emit("Downloading BepInEx loader…", 35)
+            _emit("Downloading BepInEx loaderâ€¦", 35)
             zip_bytes = _download_verified_bytes(
                 _BUNDLED_BEPINEX_URLS[archive_key],
                 _BUNDLED_BEPINEX_SHA256[archive_key],
                 f"BepInEx ({archive_key})",
             )
-        _emit("Installing bundled BepInEx loader…", 78)
+        _emit("Installing bundled BepInEx loaderâ€¦", 78)
         files_extracted = _safe_extract_zip_bytes(
             zip_bytes, root, skip_rel_paths={BEPINEX_CFG_REL.as_posix()}, on_progress=_emit,
         )
@@ -1087,7 +1087,7 @@ def auto_install_bepinex(
             script.chmod(script.stat().st_mode | stat.S_IXUSR)
 
     if replacement is not None:
-        _emit("Installing bundled FM View Exporter…", 93)
+        _emit("Installing bundled FM View Exporterâ€¦", 93)
         plugin_target.parent.mkdir(parents=True, exist_ok=True)
         try:
             with plugin_target.open("xb") as stream:
@@ -1097,13 +1097,13 @@ def auto_install_bepinex(
         else:
             files_extracted += 1
 
-    _emit("Writing FM View Exporter config…", 94)
+    _emit("Writing FM View Exporter configâ€¦", 94)
     cfg_path = write_bepinex_cfg(fm_game_dir, exports_dir, hotkey=hotkey, os_key=key)
 
     view_installed = False
     view_path_str = ""
     if install_view and cfg is not None and UID_VIEW_SRC.is_file():
-        _emit("Installing 1-Column Unique ID View into FM27 views folder…", 97)
+        _emit("Installing 1-Column Unique ID View into FM27 views folderâ€¦", 97)
         try:
             gdir = resolve_games_dir(cfg, key)
             if gdir.is_dir() or gdir.parent.is_dir():
